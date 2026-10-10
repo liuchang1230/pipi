@@ -34,6 +34,11 @@
  * `navigate_tree` RPC), so the extension must exist on the machine that runs
  * pi, not just the app's local install — hence the four transports.
  *
+ * pipi-context-guard rides the same transports for the same reason, and one more:
+ * the fix it carries (recompute the request's max_tokens against a CJK-aware
+ * prompt estimate) cannot live in pi's settings.json, because ADR 0009 never
+ * carries that file to a remote — so the policy has to travel as code.
+ *
  * Source of truth: src/main/extensions/ and src/main/agents/, embedded at build
  * time via Vite `?raw` imports (no packaging/asar concerns).
  *
@@ -63,6 +68,7 @@ import treeNavSource from "./extensions/pipi-tree-nav.ts?raw";
 import modelSyncSource from "./extensions/pipi-model-sync.ts?raw";
 import approvalGateSource from "./extensions/pipi-approval-gate.ts?raw";
 import askUserQuestionSource from "./extensions/pipi-ask-user-question.ts?raw";
+import contextGuardSource from "./extensions/pipi-context-guard.ts?raw";
 import analystAgentSource from "./agents/analyst.md?raw";
 
 const AGENT_HOME = join(homedir(), ".pi", "agent");
@@ -85,6 +91,7 @@ export const SHIPPED_EXTENSIONS: ShippedExtension[] = [
   { fileName: "pipi-model-sync.ts", content: modelSyncSource },
   { fileName: "pipi-approval-gate.ts", content: approvalGateSource },
   { fileName: "pipi-ask-user-question.ts", content: askUserQuestionSource },
+  { fileName: "pipi-context-guard.ts", content: contextGuardSource },
 ];
 
 /** Everything the app installs into <agentHome>/extensions: our own extension
