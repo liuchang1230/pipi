@@ -337,12 +337,68 @@ export default function (pi: ExtensionAPI) {
 		return Promise.race([ui, new Promise<void>((resolve) => setTimeout(resolve, NOTIFY_TIMEOUT_MS))]);
 	}
 
+	/* ── D. 孤儿 tool 修复（用户 2026-10-10 实锤）────────────────────────── */
+
+	/**
+	 * pi 的 `context_edit`（会话树里删一条消息）可以删掉一条**带 toolCall 的 assistant**，
+	 * 而它的 toolResult 留在窗口里（实测：删 8902625a 后，其 toolResult 83590fd7 仍在）。
+	 * 发出的请求里就有一条 role:"tool"，前面不是带 tool_calls 的 assistant —— DeepSeek
+	 * 严格校验直接拒：`Messages with role 'tool' must be a response to a preceding
+	 * message with 'tool_calls'`（GLM 宽容，所以"换模型就好了"是假象）。compaction
+	 * 切点、分支裁剪理论上也能产生同类形状。
+	 *
+	 * 修法：发请求前剔掉无主的 tool 消息 —— 它的调用方已被删除，模型本来就不该看到它。
+	 * 实测同一份上下文：孤儿在场 → 400；剔除 → 200。
+	 *
+	 * 时序：本 handler 在 openai-completions 的 buildParams **之后**跑
+	 * （transformProviderPayload），所以看到的是 wire 格式（role:"tool" /
+	 * assistant.tool_calls），不是 pi 的 toolResult 块；responses-API 走 input 数组，
+	 * 结构不同 → 没有 messages 就不动。
+	 */
+	function stripOrphanToolMessages(body: Record<string, unknown>): number {
+		const messages = body.messages;
+		if (!Array.isArray(messages)) return 0;
+		/** 本请求里 assistant 承诺过的 tool_call id（出现过即「有主」） */
+		const promised = new Set<string>();
+		for (const m of messages) {
+			const calls = (m as { tool_calls?: Array<{ id?: unknown }> }).tool_calls;
+			if (Array.isArray(calls)) for (const c of calls) if (typeof c?.id === "string") promised.add(c.id);
+		}
+		let removed = 0;
+		const kept: unknown[] = [];
+		for (const m of messages) {
+			const role = (m as { role?: unknown }).role;
+			const callId = (m as { tool_call_id?: unknown }).tool_call_id;
+			if (role === "tool" && typeof callId === "string" && !promised.has(callId)) {
+				removed++;
+				debug(`orphan-tool 剔除 tool_call_id=${String(callId).slice(0, 24)}…（其 assistant 已被删除/不在窗口）`);
+				continue;
+			}
+			kept.push(m);
+		}
+		if (removed > 0) body.messages = kept;
+		return removed;
+	}
+
 	/* A. 请求侧：重算输出预算，保证真实请求不越窗口 ────────────────────── */
 
 	pi.on("before_provider_request", async (event, ctx) => {
 		const payload = event.payload;
 		if (!payload || typeof payload !== "object") return;
 		const body = payload as Record<string, unknown>;
+
+		// D. 孤儿 tool 剔除：放在估算/夹取之前（剔除会改变 payload，估算应对真正
+		// 要发的内容做）。绝不能因它阻塞请求 —— 它是修复，不能变成新的故障点。
+		let orphans = 0;
+		try {
+			orphans = stripOrphanToolMessages(body);
+		} catch (error) {
+			debug(`orphan-tool 检查失败（不阻塞请求）: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (orphans > 0 && Date.now() - lastCapNoticeAt > NOTIFY_INTERVAL_MS) {
+			lastCapNoticeAt = Date.now();
+			await notify(ctx, `上下文守卫：剔除 ${orphans} 条无主工具结果（调用方已被删除），否则会被 DeepSeek 拒收`, "warning");
+		}
 
 		// openai-completions 用 max_tokens 或 max_completion_tokens（由 compat 决定）
 		const key =

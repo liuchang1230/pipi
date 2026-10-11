@@ -216,3 +216,31 @@ describe("token formatting", () => {
     expect(formatTokens(500)).toBe("500");
   });
 });
+
+describe("orphan tool stripping (context_edit left the toolResult behind)", () => {
+  // 真实事故（2026-10-10，激光测量火车长度项目）：/tree 删掉带 toolCall 的 assistant
+  // → 它的 toolResult 留在窗口 → DeepSeek 400。fixture 是现场 payload 的最小切片。
+  const fixture = JSON.parse(readFileSync(join(__dirname, "fixtures", "orphan-tool-payload.json"), "utf8")) as {
+    messages: Array<{ role: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string }>;
+  };
+
+  it("the fixture itself is the broken shape (guards against fixture rot)", () => {
+    // 消息 3 的 tool 没有任何 assistant 承诺过 → DeepSeek 拒收的形状
+    const ids = new Set(fixture.messages.flatMap((m) => m.tool_calls?.map((c) => c.id) ?? []));
+    expect(fixture.messages.some((m) => m.role === "tool" && m.tool_call_id && !ids.has(m.tool_call_id))).toBe(true);
+  });
+
+  it("strips only the orphan, keeps the answered pair next to its assistant", () => {
+    expect(source!.content).toContain("function stripOrphanToolMessages");
+    // 契约（源码级，函数在扩展闭包里，行为断言在 e2e/冒烟里做）：
+    // 1) 以 tool_call_id 是否被任何 assistant.tool_calls 承诺为准；
+    // 2) 只删无主的，合法对（assistant→tool）不动；
+    // 3) 剔除发生在估算之前（payload 变小了，估算要对真正发送的内容做）。
+    expect(source!.content).toContain("!promised.has(callId)");
+    expect(source!.content.indexOf("stripOrphanToolMessages(body)")).toBeLessThan(
+      source!.content.indexOf("estimateTextTokens(serialized)"),
+    );
+    // best-effort：检查失败不阻塞请求（不变量 #5 + 修复不能变成新故障点）
+    expect(source!.content).toContain("orphan-tool 检查失败（不阻塞请求）");
+  });
+});
