@@ -9,6 +9,9 @@
 
 ## 硬规则（无日期，长期有效）
 
+- **扩展的 UI 调用按 `void | Promise` 处理，且不得排在必须生效的动作之前**：上游 `ExtensionUIContext.notify` 的签名是 `void`，本地 SDK worker（`chat-backend/sdk-worker.ts`）与远端 `pi --mode rpc`（`rpc-mode.js`）都只发一帧就返回 `undefined` —— 所以 `ctx.ui.notify(...).catch(...)` 必然抛 `TypeError: Cannot read properties of undefined (reading 'catch')`。任何 `ctx.ui.*` 的返回值都要按「void 或 promise 或抛异常」三种形态处理（写成一个永不抛的 helper），且扩展里**改 payload / 夹取 / 剔除**这类必须生效的动作一律排在通知之前：2026-10-12 事故里那条 TypeError 出现在夹取**之前**的通知分支，于是 pi 只收到一条 `extension_error`，**夹取整段没执行**。守住：`src/main/__tests__/context-guard-runtime.test.ts`（在真 handler 上跑）+ `context-guard-extension.test.ts` 的源码顺序断言。来由与现场证据：`docs/diagnosis/2026-10-12.md`。
+- **正确性不得挂在可被手改/猜出来的数字上**：凡是「还剩多少资源」的决策（输出预算、超时、重试上限）都不能只用本地配置值，必须与**上游/对端的权威事实**取保守值 —— 上游报错文案里的数字优先（如上下文窗口），配置只当上界。来由：2026-10-12 的 400 就是 `models.json` 写了 1,310,720 而上游只给 1,048,576（`docs/diagnosis/2026-10-12.md` §二）。
+
 **新增代码违反下列任一规则，在评审里按 bug 处理。** 每条都对应一次真实故障，证据在 `docs/diagnosis/`。
 
 - 点击会话 → 中间页显示的路径上，主进程不允许出现同步全量 JSONL 解析（会阻塞全部 IPC，包括终端流）。一切会话列表读取必须走 SessionIndex（异步 + 缓存 + 增量）。

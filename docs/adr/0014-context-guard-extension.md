@@ -33,3 +33,14 @@ Status: **accepted**（2026-10-11）。补充 `docs/adr/0009-no-chase-latest.md`
 - **坏数字的源头还在**：远端那台 `~/.pi/agent/models.json` 的 `maxTokens: 163840`（本机 grep 为 0）没定位；夹取会兜住它，但它是这类事故的输入。相关的还有 `src/main/specs-lookup.ts`——它用 OpenRouter 公共目录按 id 后缀匹配写 `contextWindow/maxTokens`，属于"猜出来的数字"，写入校验（拒绝 `maxTokens > contextWindow`、标注出处）是另一拍。
 - **验证**：A/B 真机（`PIPI_CONTEXT_GUARD=off`，窗口临时 80,000，5 轮推到 ~60k）全程 0 个 400，夹取按预期生效（`18632→16384`）、pi 自己的阈值线触发、我们的摘要 `chunks=1 parts=1 failures=0`、压缩后 `stop=stop`；本轮改完复跑冒烟仍加载并生效（`est=11648 pessimistic=13395 room=1003723 requested=131072 next=131072 → 放行`）；`context-guard-extension.test.ts` 21 例（不变式扫描、事故算术、触发线/下限金标、分块上限、分发契约：与磁盘源码逐字一致 + 命令名 + 四个挂钩点 + `notify` 必须 await + 每个 `catch` 必须留痕）；全量 1498 passed | 4 skipped，node/web `typecheck` 干净。
 - **顺带纠正一条仓库内的错误认知**：我以为 `pi-api-stub.d.ts` 是死代码（第一次负控改坏 `hasUI` 没报错），实际是**权威**的——`hasUI` 没被任何 shipped 扩展用到，所以改了也不报错；补 `pipi-context-guard` 的类型时立刻报出「模块没有导出 `DEFAULT_COMPACTION_SETTINGS`」等一串错，证明扩展只看到 stub 声明的表面。stub 头部已补上这个验证方法。
+
+## 更新（2026-10-12）：保证只和"配置的窗口"一样好 —— 学上游的真实窗口
+
+事故复发的形状和上一版**完全不同**，所以这一版补了两条契约。诊断与现场数字：`docs/diagnosis/2026-10-12.md`。
+
+- **新增：`effectiveWindow = min(配置窗口, 从上游报错文案学到的窗口)`。** 夹取的数学（`真实prompt + max_tokens ≤ window − margin`）是对的，但 `window` 是**配置值**，而配置可以被手改：本机 `models.json` 给 `crscu/deepseek-flash` 写了 1,310,720，上游网关实际只给 1,048,576 → 守卫算出 433k 输出空间，"理直气壮"放行 393,216 → `728,613 + 393,216 = 1,121,829` → 400。**当"配置"与"上游事实"是两份真相时，正确性不能挂在配置上。** 上游的 400 文案自带权威数字（`maximum context length is N tokens`），所以 `windowFromOverflowError()` 从 assistant 的 `errorMessage` 里读它（只读 assistant 报错、只扫投影尾部 40 条、只学一次），夹取与压缩触发线都改用 `min`。已知边界：只覆盖两种文案（OpenAI/网关口径 + Anthropic 口径），且**学到的时机是"第一次 400 之后"**——首撞无法避免，这也是为什么同时把数据改对了。
+- **新增：`before_provider_request` 里"先改 payload、通知排最后"是顺序契约。** 守卫的 `notify()` 曾写成 `ctx.ui.notify(...).catch(...)`，而两个后端的 `notify` 都返回 `void`（上游签名就是 `notify(...): void`）→ 必然 `TypeError`。它出现在孤儿 tool 提醒分支里，于是 pi 只收到一条 `extension_error`，**同一 handler 里后面的夹取整段不执行**——一个"提示"把"安全机制"变成了失效点。现在 `notify()` 吃下 void/promise/抛异常三种形态且永不抛、永不挂，handler 里的 payload 改动全部排在通知之前（源码级测试断言 `budget.write` 早于第一个 `await notify`）。
+- **新增：payload 的输出预算字段四种形状全认**（`max_tokens` / `max_completion_tokens` / `max_output_tokens` / `generationConfig.maxOutputTokens`），认不出/拿不到窗口时 debug 留痕 + 每进程提示一次。旧版只认两种，Responses/Gemini 形状会**静默不夹**——"少一个形状就等于少一个目标上的守卫，而静默是这个仓库最贵的失败模式"。
+- **配套（不在本 ADR 范围内但同因）**：`extension_error` 不再被渲染层当成"模型失败"（写 `lastError` + `turn.phase="failed"` 会让一轮正常回答画成失败），改走 `failureStore`；重试横幅不再叫「模型错误」（`src/shared/retry-message.ts`）。
+
+**验证（2026-10-12）**：`context-guard-runtime.test.ts` 4 例（void notify 不许 reject、夹取必须生效、notify 抛异常不许 reject、无需夹取时原样放行）+ `context-guard-extension.test.ts` 的源码顺序契约与 `windowFromOverflowError`/`findOutputBudget` 金标（含用事故数字重放的算术：配置 1,310,720 时放行 393,216，换成 1,048,576 后夹到 171,850 且 `728,613 + 171,850 ≤ 1,048,576`）；全量 1522 passed | 4 skipped，node/web `typecheck` 干净。会话树的真机回归（打包版 + CDP）见 `docs/diagnosis/2026-10-12.md` §四。
