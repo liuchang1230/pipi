@@ -3205,19 +3205,29 @@ textarea:focus-visible,
   color: var(--accent);
   font-weight: 600;
 }
-/* Branch mark: its OWN fixed-width column, present on every row (blank when the
-   row has no mark). Keeping it out of the indentation is what lets a marked row
-   start at the same x as any other row of its level. */
-.tree-marker {
+/* Connector gutter: the hierarchy, drawn as real lanes. Each lane is a fixed
+   12px column and the gutter's TOTAL width is one shared value per dialog
+   (`--gutter-lanes`, set from the widest row actually rendered) — so the text
+   column never shifts, and a session with no branch does not pay for lanes it
+   does not use. One lane per BRANCHING ancestor (see treeGutters), never one per
+   depth, so a linear session renders with no lines at all. */
+.tree-gutter {
   flex: 0 0 auto;
+  display: flex;
+  width: calc(var(--gutter-lanes, 0) * 12px);
+  overflow: hidden;
+}
+.tree-lane {
+  flex: 0 0 12px;
   width: 12px;
   text-align: center;
+  font-style: normal;
   color: color-mix(in srgb, var(--text-dim) 75%, transparent);
 }
 /* Indentation: one fixed-width column per conversation level (one `.tree-rail`
    per level, 14px — the step scripts/diagnose-tree-rows.mjs measures). Alignment is
    geometric, not typographic — the columns carry no lines, because a "level" is a
-   speaker, not a nesting depth. */
+   speaker, not a nesting depth. The LINES live in `.tree-gutter` above. */
 .tree-rails {
   flex: 0 0 auto;
   display: flex;

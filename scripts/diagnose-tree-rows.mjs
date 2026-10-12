@@ -228,12 +228,15 @@ try {
         const rb = el.getBoundingClientRect();
         return { level: i, x: Math.round(rb.left * 10) / 10, w: Math.round(rb.width * 10) / 10 };
       });
-      // The glyph must be the one the row's data-marker names (MARKER_GLYPH in
-      // TreeDialog.tsx — kept in sync by hand; a mismatch fails loudly below).
-      const GLYPHS = { '': '', 'branch-mid': '\u251c', 'branch-last': '\u2514', 'continuation': '\u2502' };
-      const marker = r.getAttribute('data-marker') ?? '';
-      const glyph = (r.querySelector('.tree-marker')?.textContent ?? '').trim();
-      return { id: r.getAttribute('data-row-id'), top: Math.round(b.top), bottom: Math.round(b.bottom), h: Math.round(b.height), overflow, indent: Number(r.getAttribute('data-indent') ?? -1), contentLeft: content.getBoundingClientRect().left, marker, glyph, expectedGlyph: GLYPHS[marker] ?? '?', rails, selected: r.getAttribute('data-selected') === '1' };
+      // The connector gutter: the lanes the DOM draws must be exactly the ones
+      // data-gutter names (TreeGutterLane in tree-layout.ts), and its WIDTH
+      // must be one shared value for the whole dialog — that is what keeps the
+      // text column from shifting as branch nesting deepens (「同一层一定要对齐」).
+      const gutterEl = r.querySelector('.tree-gutter');
+      const gutter = gutterEl?.getAttribute('data-gutter') ?? '';
+      const lanes = [...r.querySelectorAll('.tree-lane')].map((el) => (el.textContent ?? '').replace(/\u00a0/g, ' '));
+      const gutterWidth = Math.round((gutterEl?.getBoundingClientRect().width ?? 0) * 10) / 10;
+      return { id: r.getAttribute('data-row-id'), top: Math.round(b.top), bottom: Math.round(b.bottom), h: Math.round(b.height), overflow, indent: Number(r.getAttribute('data-indent') ?? -1), contentLeft: content.getBoundingClientRect().left, gutter, laneText: lanes.join(''), gutterWidth, rails, selected: r.getAttribute('data-selected') === '1' };
     });
     let overlaps = 0;
     let worst = 0;
@@ -304,11 +307,15 @@ try {
         for (let i = 1; i < lv.length; i += 1) steps.push(Math.round((left[String(lv[i])] - left[String(lv[i - 1])]) * 10) / 10);
         return steps;
       })(),
-      glyphMismatch: rows.filter((r) => r.glyph !== r.expectedGlyph).length,
-      markers: rows.reduce((m, r) => { const k = r.marker || 'none'; m[k] = (m[k] || 0) + 1; return m; }, {}),
+      laneMismatch: rows.filter((r) => r.laneText !== r.gutter).length,
+      // One shared gutter width for the whole dialog is the contract that keeps
+      // the text column from shifting as branch nesting deepens.
+      gutterWidths: [...new Set(rows.map((r) => r.gutterWidth))],
+      lanes: rows.reduce((m, r) => { for (const ch of r.gutter) m[ch] = (m[ch] || 0) + 1; return m; }, {}),
+
       // A few rows as the eye sees them: catches "the rows are not the ones I
       // think they are" (wrong session, a filter hiding the branch, …).
-      sample: rows.slice(0, 6).map((r) => [r.indent, r.marker || '-', (() => { const t = document.querySelector('.tree-dialog .tree-scroll [data-row-id=\"' + r.id + '\"] .tree-entrytext'); return t ? t.textContent.trim().slice(0, 14) : '?'; })()]),
+      sample: rows.slice(0, 6).map((r) => [r.indent, r.gutter || '-', (() => { const t = document.querySelector('.tree-dialog .tree-scroll [data-row-id=\"' + r.id + '\"] .tree-entrytext'); return t ? t.textContent.trim().slice(0, 14) : '?'; })()]),
       indentCounts: rows.reduce((m, r) => { m[r.indent] = (m[r.indent] || 0) + 1; return m; }, {}),
       scrollTop: Math.round(el.scrollTop),
       scrollHeight: Math.round(el.scrollHeight),
@@ -358,14 +365,15 @@ try {
   })()`, true);
   const head = await evaluateNamed(ws, "measure-head", measure, true);
   console.log("at head:", JSON.stringify(head));
-  console.log("branch marks:", JSON.stringify(head.markers ?? "n/a"));
-  // A seeded session with two forks must show branch glyphs — this is the check
-  // that would have caught the elbow the old gutter scheme silently dropped.
+  console.log("connector lanes:", JSON.stringify(head.lanes ?? "n/a"));
+  // A seeded session with two forks must show connectors AND continuing lanes —
+  // this is the check that would have caught both the elbow the old gutter
+  // scheme silently dropped and the single-glyph marker that replaced it.
   {
-    const marks = head.markers ?? {};
-    const branches = (marks["branch-mid"] ?? 0) + (marks["branch-last"] ?? 0);
-    if (!head.error && (branches === 0 || (marks.continuation ?? 0) === 0)) {
-      console.log(`FAIL: the seeded session forks twice but the rows draw no branch marks: ${JSON.stringify(marks)}`);
+    const lanes = head.lanes ?? {};
+    const branches = (lanes["├"] ?? 0) + (lanes["└"] ?? 0);
+    if (!head.error && (branches === 0 || (lanes["│"] ?? 0) === 0)) {
+      console.log(`FAIL: the seeded session forks twice but the rows draw no connector lanes: ${JSON.stringify(lanes)}`);
       console.log("      (if the rows are a plain chain, pi migrated the seed file as v1 — the header needs `version: 3`)");
       structuralFailure = true;
     }
@@ -389,6 +397,20 @@ try {
   }
   // Every mounted row of every snapshot must carry exactly one level column per
   // indent — a row that lost one would put its content in the wrong column.
+  const laneMismatch = report.reduce((n, r) => n + (r.laneMismatch ?? 0), 0);
+  if (laneMismatch > 0) {
+    console.log(`FAIL: ${laneMismatch} rows draw different lanes than data-gutter names (the gutter is the hierarchy — it must not lie)`);
+    structuralFailure = true;
+  }
+  {
+    // One gutter width for the whole dialog. If rows disagreed, the text column
+    // would shift with branch nesting and same-level alignment would be broken.
+    const widths = [...new Set(report.flatMap((r) => r.gutterWidths ?? []))];
+    if (widths.length > 1) {
+      console.log(`FAIL: the connector gutter is not one shared width: ${JSON.stringify(widths)}`);
+      structuralFailure = true;
+    }
+  }
   const railMismatch = report.reduce((n, r) => n + (r.railCountMismatch ?? 0), 0);
   if (railMismatch > 0) {
     console.log(`FAIL: ${railMismatch} rows carry a different number of level columns than their indent`);
@@ -584,9 +606,14 @@ try {
   if (contractBad) {
     console.log(`FAIL: the level step ${JSON.stringify(railSteps)} does not match the .tree-rail width ${JSON.stringify(railWidths)} → indent × step is not the content column`);
   }
-  const glyphBad = report.reduce((n, r) => n + (r.glyphMismatch ?? 0), 0);
+  const glyphBad = report.reduce((n, r) => n + (r.laneMismatch ?? 0), 0);
   if (glyphBad > 0) {
-    console.log(`FAIL: ${glyphBad} rows draw a glyph that is not MARKER_GLYPH[data-marker]`);
+    console.log(`FAIL: ${glyphBad} rows draw lanes that differ from data-gutter (the gutter IS the hierarchy — it must not lie)`);
+    structuralFailure = true;
+  }
+  const gutterWidths = [...new Set(report.flatMap((r) => r.gutterWidths ?? []))];
+  if (gutterWidths.length > 1) {
+    console.log(`FAIL: the connector gutter is not one shared width across rows: ${JSON.stringify(gutterWidths)}`);
     structuralFailure = true;
   }
   console.log(`max content overflow past its row: ${maxOverflow}px (≤2 = nothing can paint over a neighbour)`);
@@ -613,17 +640,18 @@ try {
   const detected = overlaps > 0 || maxOverflow > 2 || wrongHeights.length > 0 || misalignments.length > 0 || railDrifts > 0;
   if (selfCheck) {
     console.log(detected ? "SELF-CHECK PASS: the probe detects the pre-fix geometry" : "SELF-CHECK FAIL: the probe did NOT detect the broken geometry");
-    // A structural failure (branch marks / glyphs / rail count wrong) still fails the
-    // run: --self-check injects geometry, it must not license a broken marker column.
+    // A structural failure (connector lanes / gutter width / rail count wrong) still
+    // fails the run: --self-check injects geometry, it must not license a broken
+    // gutter.
     // `contractBad` is deliberately NOT part of this: the injection shifts some rows'
     // padding, so the measured level step is expected to be off in self-check mode.
     process.exitCode = detected && !structuralFailure ? 0 : 1;
-    if (structuralFailure) console.log("SELF-CHECK: but the marker column itself failed — not a pass");
+    if (structuralFailure) console.log("SELF-CHECK: but the connector gutter itself failed — not a pass");
   } else if (detected || structuralFailure || contractBad || blanks > 0 || rowsWithError.length > 0) {
-    console.log("FAIL: the tree list has overlapping rows / blank viewports / a broken marker column");
+    console.log("FAIL: the tree list has overlapping rows / blank viewports / a broken connector gutter");
     process.exitCode = 1;
   } else {
-    console.log("PASS: no overlapping rows, no blank viewport, marker column intact");
+    console.log("PASS: no overlapping rows, no blank viewport, connector gutter intact");
   }
 } catch (e) {
   console.log("FAIL:", e instanceof Error ? e.message : String(e));

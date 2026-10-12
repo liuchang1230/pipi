@@ -1,6 +1,7 @@
-// The two tree complaints, pinned as pure logic:
+// The tree complaints, pinned as pure logic:
 //  * "I cannot find where the current conversation is" → onActivePath/isCurrent
 //  * "Jumping between branches is flaky" → the settle rule (target on the leaf's path)
+//  * "层级关系可视化不是很好" → treeGutters (real connector lanes, seen rows only)
 import { describe, expect, it } from "vitest";
 import { buildTreeFromEntries, type TreeEntry } from "../tree-build";
 import {
@@ -11,7 +12,10 @@ import {
   isNavigationSettled,
   isOnLeafPath,
   navigateLeafId,
+  MAX_GUTTER_LANES,
   nearestVisibleAncestor,
+  treeGutters,
+  type TreeGutterLane,
 } from "../tree-layout";
 
 /** A session with a branch: r → a → b → leaf, plus a sibling branch r → x. */
@@ -27,6 +31,17 @@ const ENTRIES: TreeEntry[] = [
 function flat(leafId: string | null) {
   const { tree } = buildTreeFromEntries(ENTRIES);
   return flattenTree(tree, leafId).flat;
+}
+
+/**
+ * Connector lanes for a session, as the dialog would compute them: over the
+ * RENDERED rows (here: all of them, `hide` lets a test drop some).
+ */
+function gutters(entries: TreeEntry[], leafId: string | null, hide: string[] = []): Map<string, TreeGutterLane[]> {
+  const { tree } = buildTreeFromEntries(entries);
+  const rows = flattenTree(tree, leafId).flat;
+  const visible = new Set(rows.map((r) => r.node.entry.id).filter((id) => !hide.includes(id)));
+  return treeGutters(rows, visible);
 }
 
 describe("flattenTree", () => {
@@ -154,12 +169,14 @@ describe("conversationLevel (the column a row belongs in)", () => {
     expect(rows.find((r) => r.node.entry.id === "b")?.indent).toBe(1);
     expect(rows.find((r) => r.node.entry.id === "a-tool")?.indent).toBe(2);
     expect(rows.find((r) => r.node.entry.id === "b-tool")?.indent).toBe(2);
-    // The branch itself is drawn in the marker column: a is not the last sibling.
-    expect(rows.find((r) => r.node.entry.id === "a")?.marker).toBe("branch-mid");
-    expect(rows.find((r) => r.node.entry.id === "b")?.marker).toBe("branch-last");
-    // …and the first branch stays open for its own descendants.
-    expect(rows.find((r) => r.node.entry.id === "a-tool")?.marker).toBe("continuation");
-    expect(rows.find((r) => r.node.entry.id === "b-tool")?.marker).toBe("none");
+    // The branch itself is drawn in the connector gutter: the two replies are a
+    // sibling group, so each carries its own connector at lane 0.
+    expect(gutters(branched, "a-tool").get("a")).toEqual(["├"]);
+    expect(gutters(branched, "a-tool").get("b")).toEqual(["└"]);
+    // …and the first branch stays open for its own descendants while the second
+    // one is closed, which is the whole point of the lane.
+    expect(gutters(branched, "a-tool").get("a-tool")).toEqual(["│"]);
+    expect(gutters(branched, "a-tool").get("b-tool")).toEqual([" "]);
   });
 
   it("marks a fork at a PROMPT without moving the prompt out of column 0", () => {
@@ -179,10 +196,11 @@ describe("conversationLevel (the column a row belongs in)", () => {
     expect(rows.find((r) => r.node.entry.id === "u3")?.indent).toBe(0);
     // The active branch is listed first, so u3 (which holds the leaf) is the
     // non-last sibling here.
-    expect(rows.find((r) => r.node.entry.id === "u3")?.marker).toBe("branch-mid");
-    expect(rows.find((r) => r.node.entry.id === "u2")?.marker).toBe("branch-last");
+    const g = gutters(forked, "a3");
+    expect(g.get("u3")).toEqual(["├"]);
+    expect(g.get("u2")).toEqual(["└"]);
     // u3 is an open branch, so its reply keeps the │ alive.
-    expect(rows.find((r) => r.node.entry.id === "a3")?.marker).toBe("continuation");
+    expect(g.get("a3")).toEqual(["│"]);
   });
 
   it("gives every row at one level the same indent, mark or no mark", () => {
@@ -204,7 +222,7 @@ describe("conversationLevel (the column a row belongs in)", () => {
     ]);
     // u2 is an open branch (u1 follows it), so its reply continues the │ — and
     // nothing inherits a line from u1, which has no children.
-    expect(rows.find((r) => r.node.entry.id === "a2")?.marker).toBe("continuation");
+    expect(gutters(forked, "a2").get("a2")).toEqual(["│"]);
   });
 
   it("lets several roots sit in their own level (no virtual offset column)", () => {
@@ -216,8 +234,8 @@ describe("conversationLevel (the column a row belongs in)", () => {
     const rows = flattenTree(tree, null).flat;
     expect(rows.find((r) => r.node.entry.id === "u")?.indent).toBe(0);
     expect(rows.find((r) => r.node.entry.id === "orphan")?.indent).toBe(1);
-    // A root is nobody's sibling child, so it is never marked as a branch.
-    expect(rows.every((r) => r.marker === "none")).toBe(true);
+    // A root is nobody's sibling child, so it never draws a connector.
+    for (const [, lanes] of gutters(roots, null)) expect(lanes).toEqual([]);
   });
 });
 
@@ -417,5 +435,120 @@ describe("nearestVisibleAncestor (where the selection moves when its row is hidd
       ["root", null],
     ]);
     expect(nearestVisibleAncestor(mixed, "leaf", (id) => id === "root")).toBe("root");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 「层级关系可视化不是很好」（2026-10-12）
+//
+// Before this, the branch was ONE 12px glyph (├/└/│) in its own column, computed
+// over the whole tree before the visibility filter. On the user's real session
+// that meant: a fork's siblings were separated from the fork by the entire active
+// subtree (8+ rows), nothing drew an actual continuous line, and a filtered-out
+// row could leave a ├ pointing at nothing. These are the goldens for the lanes.
+// ---------------------------------------------------------------------------
+describe("treeGutters (the connector lanes behind '层级关系可视化')", () => {
+  /** p → t → {b1 → {c1 → leaf, c2}, b2}: an outer fork and an inner one. */
+  const NESTED: TreeEntry[] = [
+    { type: "message", id: "p", parentId: null, message: { role: "user" } },
+    { type: "message", id: "t", parentId: "p", message: { role: "toolResult" } },
+    { type: "message", id: "b1", parentId: "t", message: { role: "user" } },
+    { type: "message", id: "c1", parentId: "b1", message: { role: "assistant" } },
+    { type: "message", id: "leaf", parentId: "c1", message: { role: "assistant" } },
+    { type: "message", id: "c2", parentId: "b1", message: { role: "assistant" } },
+    { type: "message", id: "b2", parentId: "t", message: { role: "user" } },
+  ];
+
+  /** The lanes exactly as the dialog renders them: `∅` = no gutter at all. */
+  function render(entries: TreeEntry[], leafId: string | null, hide: string[] = []): string {
+    const { tree } = buildTreeFromEntries(entries);
+    const rows = flattenTree(tree, leafId).flat;
+    const visibleIds = new Set(rows.map((r) => r.node.entry.id).filter((id) => !hide.includes(id)));
+    const lanes = treeGutters(rows, visibleIds);
+    return rows
+      .filter((r) => visibleIds.has(r.node.entry.id))
+      .map((r) => `${(lanes.get(r.node.entry.id) ?? []).map((l) => (l === " " ? "_" : l)).join("") || "∅"}  ${r.node.entry.id}`)
+      .join("\n");
+  }
+
+  it("ties a fork to its siblings with real lanes, nesting inner forks", () => {
+    // Outer fork `t`: b1 is not last → ├, and its lane stays │ all the way down.
+    // Inner fork `b1`: c1 is not last → its own lane, one column right.
+    expect(render(NESTED, "leaf")).toBe(
+      [
+        "∅  p",
+        "∅  t",
+        "├  b1",
+        "│├  c1",
+        "││  leaf",
+        "│└  c2",
+        "└  b2",
+      ].join("\n"),
+    );
+  });
+
+  it("draws nothing for a linear session (a lane means a fork, not a depth)", () => {
+    // The old depth-based gutter had to collapse single-child runs, or a 3000-row
+    // session would march off the right edge. Here a chain simply has no lanes.
+    const chain: TreeEntry[] = [
+      { type: "message", id: "u", parentId: null, message: { role: "user" } },
+      { type: "message", id: "a", parentId: "u", message: { role: "assistant" } },
+      { type: "message", id: "t", parentId: "a", message: { role: "toolResult" } },
+      { type: "message", id: "u2", parentId: "t", message: { role: "user" } },
+    ];
+    expect(render(chain, "u2")).toBe(["∅  u", "∅  a", "∅  t", "∅  u2"].join("\n"));
+  });
+
+  it("never points at a row the visibility filter removed", () => {
+    // Hiding b2 removes the outer fork entirely: no lane, no connector, and the
+    // inner fork's lines are simply re-based to the left.
+    expect(render(NESTED, "leaf", ["b2"])).toBe(
+      ["∅  p", "∅  t", "∅  b1", "├  c1", "│  leaf", "└  c2"].join("\n"),
+    );
+  });
+
+  it("keeps the chain intact when a row in the middle is hidden", () => {
+    // Hiding `b1` must not detach `c1`/`leaf` from `t`: the invisible ancestor
+    // still holds the ancestor chain together (the lane for the outer fork is
+    // gone, the inner one is drawn at the level that is actually on screen).
+    expect(render(NESTED, "leaf", ["b1"])).toBe(
+      // b2 is now t's ONLY visible child, so it gets no connector either —
+      // a connector means "one of several", and there is no group left to join.
+      ["∅  p", "∅  t", "├  c1", "│  leaf", "└  c2", "∅  b2"].join("\n"),
+    );
+  });
+
+  it("caps a pathological nest and says so with a … lane", () => {
+    // 8 nested forks: the outermost lanes collapse instead of pushing the text
+    // off-screen. The inner-most lanes (the ones near the row) are kept.
+    let parent: string | null = null;
+    const deep: TreeEntry[] = [];
+    for (let level = 0; level < 8; level += 1) {
+      const forkId = `f${level}`;
+      deep.push({ type: "message", id: forkId, parentId: parent, message: { role: "user" } });
+      const leafId = `${forkId}-a`;
+      deep.push({ type: "message", id: leafId, parentId: forkId, message: { role: "assistant" } });
+      const siblingId = `${forkId}-b`;
+      // the sibling stays a leaf so the fork really has two visible children
+      deep.push({ type: "message", id: siblingId, parentId: forkId, message: { role: "assistant" } });
+      parent = leafId;
+    }
+    const { tree } = buildTreeFromEntries(deep);
+    const rows = flattenTree(tree, parent).flat;
+    const lanes = treeGutters(rows, new Set(rows.map((r) => r.node.entry.id)));
+    const deepest = lanes.get(parent!) ?? [];
+    expect(deepest).toHaveLength(MAX_GUTTER_LANES);
+    expect(deepest[0]).toBe("…");
+  });
+
+  it("is a pure function of the rows it is given (stable across identical calls)", () => {
+    // The dialog memoizes on this identity; a new array per render would break
+    // TreeRow's memo and make scrolling sticky again.
+    const { tree } = buildTreeFromEntries(NESTED);
+    const rows = flattenTree(tree, "leaf").flat;
+    const ids = new Set(rows.map((r) => r.node.entry.id));
+    const first = treeGutters(rows, ids);
+    const second = treeGutters(rows, ids);
+    expect([...second.entries()]).toEqual([...first.entries()]);
   });
 });

@@ -1,9 +1,13 @@
 /**
  * Session tree dialog — aligned with pi's TUI /tree (TreeSelectorComponent):
- *  - branch marks (│/├/└), drawn in a fixed-width marker column of their own
- *    (_not_ inside the indentation — see TreeRowMarker in tree-layout.ts), plus
+ *  - branch marks (│/├/└), drawn in a fixed-width connector GUTTER of their own
+ *    (_not_ inside the indentation — see `treeGutters` in tree-layout.ts), plus
  *    fold markers (⊞/⊟, like the TUI), active-path stripes, branch labels and
  *    per-row timestamps (HH:MM today, M/D otherwise)
+ *    The gutter is derived from the rows that are actually RENDERED (filter and
+ *    fold included) and gives every BRANCHING ancestor its own lane, so a fork is
+ *    tied to its siblings by a real vertical line instead of one 12px glyph that
+ *    could point at a hidden row (2026-10-12: 「层级关系可视化不是很好」).
  *  - per-type entry labels (你/AI for messages, [tool]/[model]/[compaction]/… for
  *    the rest)
  *  - default view hides bookkeeping entries (label/model_change/…) and
@@ -12,9 +16,7 @@
  *  - folding hides descendants (a child whose parent is folded collapses
  *    into it, like the TUI's fold handling; the hidden set is resolved over the
  *    FULL flat list by `foldedAwayIds` in shared/tree-view.ts, because a row's
- *    immediate parent is often filtered out of the rendered list. Marks still come
- *    from `flattenTree` over the full tree, before the visibility filter, so a folded
- *    or filtered-away sibling can leave a ├ standing alone — cosmetic only)
+ *    immediate parent is often filtered out of the rendered list)
  *  - windowed rendering: only the rows around the viewport mount, so a
  *    thousand-entry session renders ~30 rows regardless of size
  *  - ONE view (导图/完整 merged 2026-09-28). The mind map hid tool rows, which
@@ -42,7 +44,7 @@
  * "（无匹配）". Identical snapshots (same entries + leaf) are dropped
  * instead of re-rendering — the poll costs nothing while nothing changes.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useUiStore } from "../stores/uiStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { useChatStore } from "../stores/chatStore";
@@ -51,7 +53,7 @@ import { indexToolCalls } from "../../../shared/tree-index";
 import { projectEntry, type SessionPageCursor, type SessionPageDegradation } from "../../../shared/session-page";
 import { restoreScrollTop, type ScrollAnchor } from "../../../shared/scroll-anchor";
 import { isInternalProbeId } from "../../../shared/transcript";
-import { flattenTree, isAlreadyAtTarget, isNavigationSettled, nearestVisibleAncestor, type TreeFlatRow, type TreeRowMarker } from "../../../shared/tree-layout";
+import { flattenTree, isAlreadyAtTarget, isNavigationSettled, nearestVisibleAncestor, treeGutters, type TreeFlatRow, type TreeGutterLane } from "../../../shared/tree-layout";
 import { activeFolds, applyVisibility, foldedAwayIds, formatEntryTime, type TreeFilterMode } from "../../../shared/tree-view";
 import { createEntriesSlot, ENTRIES_STALL_MS } from "./tree-poll-guard";
 import { parseEditArgs } from "../components/DiffView";
@@ -216,16 +218,11 @@ const FILTER_LABELS: Record<TreeFilterMode, string> = {
 
 /** Row window around the viewport — long sessions mount ~2×40 rows, not all. */
 const WINDOW_MARGIN = 20;
-/** The glyph per branch mark — see TreeRowMarker in tree-layout.ts. Drawn in the
- *  fixed-width `.tree-marker` column, never inside the indentation.
- *  (The one-level step is `.tree-rail { width }` in styles.css — scripts/diagnose-tree-rows.mjs
- *  measures the real slope against that element, so there is no constant here to drift.) */
-const MARKER_GLYPH: Record<TreeRowMarker, string> = {
-  none: "",
-  "branch-mid": "├",
-  "branch-last": "└",
-  continuation: "│",
-};
+/** The connector gutter per row: one lane per branching ancestor plus this
+ *  row's own connector. Computed from the rows that are actually RENDERED
+ *  (see treeGutters in src/shared/tree-layout.ts) — the old single-glyph mark
+ *  came from the full tree, so filtering could leave it pointing at nothing. */
+const NO_LANES: TreeGutterLane[] = [];
 /** `.tree-row` height from styles.css. One definition, because the window math
  *  and the spacer heights must agree or the scrollbar jitters. */
 const ROW_H = 24;
@@ -251,6 +248,7 @@ const TREE_NAV_PROBE_RETRY_MS = 1500;
  */
 const TreeRow = memo(function TreeRow({
   row,
+  lanes,
   toolCalls,
   selectedId,
   folded,
@@ -260,6 +258,9 @@ const TreeRow = memo(function TreeRow({
   onToggleFold,
 }: {
   row: TreeFlatRow;
+  /** Connector lanes (see treeGutters). Stable reference between renders, so
+   *  the memo below keeps working. */
+  lanes: TreeGutterLane[];
   toolCalls: Map<string, { name: string; args: unknown }>;
   selectedId: string | null;
   folded: Set<string>;
@@ -283,17 +284,22 @@ const TreeRow = memo(function TreeRow({
       // Measured by scripts/diagnose-tree-rows.mjs: same-level rows must share one
       // left offset, and a click must be visibly distinguishable.
       data-indent={row.indent}
-      data-marker={row.marker === "none" ? undefined : row.marker}
       data-selected={isSelected ? "1" : undefined}
       className={`tree-row${isSelected ? " selected" : ""}${row.onActivePath ? " on-active-path" : ""}${row.isCurrent ? " current" : ""}${leafId && !row.onActivePath ? " off-path" : ""}`}
       onClick={() => onSelect(e.id)}
       onDoubleClick={() => hasChildren && onToggleFold(e.id)}
       title={d.text || e.id}
     >
-      {/* Branch mark, in a column of its own that every row has, so drawing it
-          never shifts the text column (「同一层一定要对齐」). */}
-      <span className="tree-marker" aria-hidden="true">
-        {MARKER_GLYPH[row.marker]}
+      {/* Connector gutter: real lanes, so a fork and its siblings are tied
+          together by vertical lines instead of by one glyph that could point at
+          a filtered-out row. Fixed width per lane → the text column never
+          shifts (「同一层一定要对齐」). */}
+      <span className="tree-gutter" aria-hidden="true" data-gutter={lanes.join("")}>
+        {lanes.map((lane, i) => (
+          <i key={i} className="tree-lane">
+            {lane === " " ? "\u00a0" : lane}
+          </i>
+        ))}
       </span>
       {/* Indentation: one element per conversation level, each exactly one
           `.tree-rail` wide (14 px in styles.css), so a row's content starts at
@@ -777,6 +783,22 @@ export function TreeDialog({
     () => applyVisibility(flat, filterMode, query, leafId),
     [flat, filterMode, query, leafId],
   );
+
+  // Connector lanes are derived from the VISIBLE rows (not the full tree), so a
+  // marker can never point at a row the filter removed. Keyed by entry id: the
+  // arrays are stable between renders, which is what keeps TreeRow's memo alive
+  // while scrolling.
+  const lanesById = useMemo(
+    () => treeGutters(flat, new Set(visible.map((r) => r.node.entry.id))),
+    [flat, visible],
+  );
+  // One gutter width for the whole dialog (in lanes): all rows share it, so the
+  // text column stays aligned no matter how deep a row's branch nesting is.
+  const gutterLanes = useMemo(() => {
+    let max = 0;
+    for (const lanes of lanesById.values()) max = Math.max(max, lanes.length);
+    return max;
+  }, [lanesById]);
 
   // A fold only hides rows while its own row is rendered — see activeFolds.
   const folds = useMemo(() => activeFolds(visible, folded), [visible, folded]);
@@ -1527,7 +1549,7 @@ export function TreeDialog({
               {earlierPage.degraded === "window-too-large" && <span className="tree-earlier-note">更早处无法继续分段读取（超大条目，或读取期间会话文件被改写）</span>}
             </div>
           )}
-          <div className="tree-scroll" ref={scrollRef}>
+          <div className="tree-scroll" ref={scrollRef} style={{ "--gutter-lanes": gutterLanes } as CSSProperties}>
             {exited && filtered.length === 0 && (
               <div className="tree-empty">
                 pi 进程已退出，无法读取会话树。常见原因：远程密码认证失败（应用内保存的密码可能已过期/变更）或连接断开。请在「远程服务器」设置里更新密码，或切到终端视图确认登录状态。
@@ -1594,6 +1616,7 @@ export function TreeDialog({
                       <TreeRow
                         key={e.id}
                         row={f}
+                        lanes={lanesById.get(e.id) ?? NO_LANES}
                         toolCalls={toolCalls}
                         selectedId={selectedId}
                         folded={folded}
