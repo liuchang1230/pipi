@@ -3,6 +3,7 @@
 // assembled message list.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useChatStore } from "../chatStore";
+import { useFailureStore } from "../failureStore";
 
 const T = "tab-test";
 let previousWindow: unknown;
@@ -1373,5 +1374,43 @@ describe("compaction summary in the transcript", () => {
     expect(useChatStore.getState().states[T]!.lastCompactionSummary).toMatchObject({ before: 150000, after: 32000 });
     useChatStore.getState().initMessages(T, []);
     expect(useChatStore.getState().states[T]!.lastCompactionSummary).toBeUndefined();
+  });
+});
+
+describe("extension errors are host faults, not model failures (2026-10-12)", () => {
+  it("does not blame the model and does not fail a live turn — but does leave a trace", () => {
+    useFailureStore.getState().clearAll();
+    apply([{ type: "agent_start" }]);
+    useChatStore.getState().applyEvent(T, {
+      type: "extension_error",
+      extensionPath: "/home/u/.pi/agent/extensions/pipi-context-guard.ts",
+      event: "before_provider_request",
+      error: "Cannot read properties of undefined (reading 'catch')",
+    });
+
+    const st = useChatStore.getState().states[T]!;
+    // The red 「⚠ 模型错误」 banner must not be raised: the model never failed.
+    expect(st.lastError).toBeUndefined();
+    // The turn is still the agent's; marking it `failed` here is what made a
+    // perfectly good answer render as a failure once agent_settled arrived.
+    expect(st.turn.phase).not.toBe("failed");
+
+    // Invariant #5/#8: the failure must still be recorded, with where it happened.
+    const recorded = useFailureStore.getState().failures;
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]!.cause).toContain("reading 'catch'");
+    expect(recorded[0]!.title).toContain("pipi-context-guard.ts");
+    expect(recorded[0]!.title).toContain("before_provider_request");
+  });
+
+  it("a settled turn after an extension error still reports completed", () => {
+    useFailureStore.getState().clearAll();
+    apply([
+      { type: "agent_start" },
+      { type: "extension_error", extensionPath: "/x/e.ts", event: "turn_end", error: "boom" },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "答案" }], model: "m" } },
+      { type: "agent_settled" },
+    ]);
+    expect(useChatStore.getState().states[T]!.turn.phase).toBe("completed");
   });
 });

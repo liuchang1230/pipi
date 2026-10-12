@@ -27,11 +27,13 @@ import {
   compactTrigger,
   computeOutputRoom,
   estimateTextTokens,
+  findOutputBudget,
   formatTokens,
   outputMargin,
   pessimisticTokens,
   shouldCompactContext,
   splitByTokens,
+  windowFromOverflowError,
 } from "../extensions/pipi-context-guard";
 import { SHIPPED_EXTENSIONS } from "../extension-sync";
 
@@ -61,13 +63,20 @@ describe("pipi-context-guard shipped source", () => {
     }
   });
 
-  it("awaits every ctx.ui.notify (unawaited notify kills rpc-mode pi)", () => {
+  it("keeps every notify off the critical path and tolerant of void returns", () => {
     // 调用语句一律 await；唯一的非 await 形态是 helper 自己的实现。
     expect(source!.content.match(/^\s*notify\(/m)).toBeNull();
     expect((source!.content.match(/^\s*await notify\(/gm) ?? []).length).toBeGreaterThanOrEqual(6);
-    // 请求路径上的通知还要有超时：UI 不应答也不能把请求挂死。
+    // 请求路径上的通知要有超时，且三种返回形态都要吃下（void / promise / 抛异常）——
+    // 两个后端都返回 undefined，`.catch` 会抛 "reading 'catch'"（2026-10-12 事故）。
     expect(source!.content).toContain("NOTIFY_TIMEOUT_MS");
-    expect(source!.content.match(/Promise\.race\(\[ui,/)).not.toBeNull();
+    expect(source!.content).toContain("Promise.race([pending, timeout])");
+    expect(source!.content).toContain('typeof (result as { then?: unknown }).then === "function"');
+    // 顺序契约：夹取（budget.write）必须排在 handler 里第一个 await notify 之前 ——
+    // 事故就是通知先抛、夹取整段没执行。
+    const handler = source!.content.slice(source!.content.indexOf('pi.on("before_provider_request"'));
+    expect(handler.indexOf("budget.write(next)")).toBeGreaterThan(-1);
+    expect(handler.indexOf("budget.write(next)")).toBeLessThan(handler.indexOf("await notify("));
   });
 
   it("leaves a trace in every catch (invariant #5: no bare catch)", () => {
@@ -162,6 +171,60 @@ describe("output budget clamp (the 'no more 400' guarantee)", () => {
     // 本条是回归：早先版本用 max(floor, min(requested, room))，把扩展自己摘要调用的
     // 8,192 抬到了下限，白烧预算。顺序必须是 min(requested, max(floor, room))。
     expect(source!.content).toContain("Math.min(requested, Math.max(floor, room))");
+  });
+});
+
+describe("output budget field discovery (every API shape)", () => {
+  it("finds the budget in all four wire shapes pi can produce", () => {
+    expect(findOutputBudget({ max_tokens: 8 })?.label).toBe("max_tokens");
+    expect(findOutputBudget({ max_completion_tokens: 8 })?.label).toBe("max_completion_tokens");
+    expect(findOutputBudget({ max_output_tokens: 8 })?.label).toBe("max_output_tokens");
+    expect(findOutputBudget({ generationConfig: { maxOutputTokens: 8 } })?.label).toBe(
+      "generationConfig.maxOutputTokens",
+    );
+    expect(findOutputBudget({ messages: [] })).toBeUndefined();
+  });
+
+  it("writes through to the nested Gemini shape", () => {
+    const body: Record<string, unknown> = { generationConfig: { maxOutputTokens: 8 } };
+    const budget = findOutputBudget(body)!;
+    expect(budget.read()).toBe(8);
+    budget.write(3);
+    expect((body.generationConfig as { maxOutputTokens: number }).maxOutputTokens).toBe(3);
+  });
+});
+
+describe("learning the real window from the upstream rejection", () => {
+  it("reads the observed gateway wording (crscu / OpenAI-compatible)", () => {
+    const message =
+      '400: {"message":"This model\'s maximum context length is 1048576 tokens. However, you requested 1121829 tokens (728613 in the messages, 393216 in the completion). (request_id: 58b415ad-d5fa-4e59-920f-47090031df7d)","type":"invalid_request_error"}';
+    expect(windowFromOverflowError(message)).toBe(1_048_576);
+  });
+
+  it("reads the Anthropic wording, comma-grouped numbers included", () => {
+    expect(windowFromOverflowError("prompt is too long: 213456 tokens > 200,000 maximum")).toBe(200_000);
+  });
+
+  it("stays silent on unrelated errors and on implausible numbers", () => {
+    expect(windowFromOverflowError("terminated")).toBeNull();
+    expect(windowFromOverflowError("rate limit exceeded")).toBeNull();
+    expect(windowFromOverflowError("maximum context length is 512 tokens")).toBeNull();
+  });
+
+  it("reproduces the 2026-10-12 arithmetic: the mislabelled window is what let 393,216 through", () => {
+    // models.json said 1,310,720 for a gateway that enforces 1,048,576.
+    const wrongWindow = 1_310_720;
+    const realWindow = 1_048_576;
+    const realPrompt = 728_613;
+    const est = realPrompt; // CJK-heavy payload: the guard's estimate is close to the truth
+    const pessimistic = pessimisticTokens(est);
+    const roomWrong = computeOutputRoom(wrongWindow, pessimistic);
+    const roomReal = computeOutputRoom(realWindow, pessimistic);
+    expect(Math.min(393_216, Math.max(answerFloor({ reasoning: true }, wrongWindow), roomWrong))).toBe(393_216);
+    expect(roomReal).toBeLessThan(393_216);
+    // With the learned window the request fits: real prompt + clamped budget ≤ window.
+    const clamped = Math.min(393_216, Math.max(answerFloor({ reasoning: true }, realWindow), roomReal));
+    expect(realPrompt + clamped).toBeLessThanOrEqual(realWindow);
   });
 });
 

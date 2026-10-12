@@ -9,6 +9,7 @@
 import { create } from "zustand";
 import { isCancelledTurnMessage } from "../../../shared/abort-message";
 import { compactionSummaryOf } from "../../../shared/transcript";
+import { useFailureStore } from "./failureStore";
 
 /** Bash prints these for EVERY `bash -ic` exec without a pty. They say the
  *  command had no tty, not that anything failed, so they must never be shown
@@ -1476,9 +1477,27 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       return;
     }
     if (type === "extension_error") {
-      patch({
-        lastError: typeof event.error === "string" ? event.error : "扩展错误",
-        turn: { phase: "failed", lastActivityAt: Date.now(), detail: typeof event.error === "string" ? event.error : "扩展错误" },
+      // An extension error is a HOST-side fault: one of the shipped/user
+      // extensions threw inside a hook. The model never failed, so this must
+      // NOT become `lastError` (the red 「⚠ 模型错误」 banner) and must NOT put the
+      // turn in `failed` — `agent_settled` reads both, so a benign host fault
+      // used to paint a perfectly good answer as a failed model call, and the
+      // next user message looked like a retry of a dead turn.
+      //
+      // What it must do is leave a trace where failures belong (invariants #5/#8):
+      // the failure center, with WHERE it came from. 2026-10-12: the context
+      // guard's `ctx.ui.notify(...).catch(...)` threw on BOTH backends (notify
+      // returns void) and the only visible symptom was a red, unactionable
+      // 「模型错误」 that blamed the wrong component.
+      const where = [
+        typeof event.extensionPath === "string" ? event.extensionPath.split(/[/\\]/).pop() : undefined,
+        typeof event.event === "string" ? event.event : undefined,
+      ].filter(Boolean).join(" @ ");
+      const detail = typeof event.error === "string" ? event.error : "扩展错误";
+      useFailureStore.getState().report({
+        title: where ? `扩展执行出错（${where}）` : "扩展执行出错",
+        cause: detail,
+        target: { tabId },
       });
       return;
     }

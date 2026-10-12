@@ -50,8 +50,19 @@ import {
  * 该文件由主进程启动时写入 ~/.pi/agent/extensions/（见 extension-sync.ts），
  * 并随连接分发到远程/WSL（与 pipi-tree-nav 同机制）。
  *
+ * 两条**顺序契约**（都是 2026-10-12 事故换来的）：
+ *   1. `before_provider_request` 里先改 payload（孤儿剔除 + 夹取），**通知排在最后**：
+ *      通知抛异常时不能把后面的安全机制一并带走。
+ *   2. `notify()` 必须吃下 void / promise / 抛异常三种形态：上游签名是
+ *      `notify(...): void`，本地 SDK worker 与远端 rpc 都不返回 promise，
+ *      `ctx.ui.notify(...).catch(...)` 必然抛 "reading 'catch'"。
+ *
+ * 窗口校正：夹取的保证只与"配置的窗口"一样好，而 models.json 可以被人手改大
+ * （2026-10-12：crscu/deepseek-flash 配了 1,310,720，上游网关只给 1,048,576）。
+ * 所以从上游 400 文案里学真实窗口（`windowFromOverflowError`），与本机配置取小。
+ *
  * 设计决策与取舍：docs/adr/0014-context-guard-extension.md
- * 根因取证与实测数字：docs/diagnosis/2026-10-11.md
+ * 根因取证与实测数字：docs/diagnosis/2026-10-11.md、docs/diagnosis/2026-10-12.md
  */
 
 /* ── 模型参数 ─────────────────────────────────────────────────────────── */
@@ -193,6 +204,71 @@ export function computeOutputRoom(window: number, pessimisticPrompt: number): nu
 	return Math.floor(window - pessimisticPrompt - outputMargin(window));
 }
 
+/** 一个 payload 里承载输出预算的字段（读/写 + 人话名字）。 */
+export interface OutputBudget {
+	label: string;
+	read(): number;
+	write(value: number): void;
+}
+
+/**
+ * 找到「这次请求的输出预算字段」——**所有** API 形状，而不是只认两种。
+ *
+ * 历史版本只认 `max_tokens` / `max_completion_tokens`，其它形状（Responses API 的
+ * `max_output_tokens`、Gemini 的 `generationConfig.maxOutputTokens`）会静默走
+ * "没有可夹的字段 → 直接 return"：守卫看起来在工作，其实一次都没夹过。少一个形状
+ * 就等于少一个目标上的守卫，而**静默**是这个仓库最贵的失败模式（不变量 §诊断层）。
+ */
+export function findOutputBudget(body: Record<string, unknown>): OutputBudget | undefined {
+	for (const key of ["max_tokens", "max_completion_tokens", "max_output_tokens"] as const) {
+		if (typeof body[key] === "number") {
+			return {
+				label: key,
+				read: () => body[key] as number,
+				write: (value) => {
+					body[key] = value;
+				},
+			};
+		}
+	}
+	const generationConfig = body.generationConfig as { maxOutputTokens?: unknown } | undefined;
+	if (generationConfig && typeof generationConfig.maxOutputTokens === "number") {
+		return {
+			label: "generationConfig.maxOutputTokens",
+			read: () => generationConfig.maxOutputTokens as number,
+			write: (value) => {
+				generationConfig.maxOutputTokens = value;
+			},
+		};
+	}
+	return undefined;
+}
+
+/**
+ * 从上游的报错文案里读出**真实**窗口。
+ *
+ * 为什么需要它：夹取的数学保证是 `真实prompt + max_tokens ≤ 配置窗口 − margin`
+ * ——**它只和配置的窗口一样好**。2026-10-12 的事故里 `crscu/deepseek-flash` 在
+ * models.json 里写着 1,310,720（上游网关实际 1,048,576，报错原文自带这个数），
+ * 于是真实占用 728,613 时夹取"理直气壮"地认为还有 433k 空间：原样放行 393,216 的输出
+ * 预算 → 1,121,829 > 1,048,576 → 400。配置是人手改过的，app 不会验证，也不该假装知道；
+ * 但**上游的报错就是权威数字**，学到它之后同一个会话不会再犯。
+ */
+const WINDOW_ERROR_PATTERNS = [
+	/maximum context length is\s*([\d,]+)\s*tokens/i,
+	/prompt is too long:[\s\S]{0,80}?([\d,]+)\s*maximum/i,
+];
+
+export function windowFromOverflowError(text: string): number | null {
+	for (const pattern of WINDOW_ERROR_PATTERNS) {
+		const match = pattern.exec(text);
+		if (!match?.[1]) continue;
+		const value = Number(match[1].replace(/,/g, ""));
+		if (Number.isFinite(value) && value >= 1_000) return value;
+	}
+	return null;
+}
+
 /** 按模型类型与窗口取"回答预算下限"（推理模型的 thinking 也吃 max_tokens）。 */
 export function answerFloor(model: { reasoning?: boolean } | undefined, window: number): number {
 	const min = model?.reasoning ? ANSWER_FLOOR_REASONING_MIN : ANSWER_FLOOR_PLAIN_MIN;
@@ -301,6 +377,10 @@ export default function (pi: ExtensionAPI) {
 	let compacting = false;
 	let lastCapNoticeAt = 0;
 	let lastSkipNoticeAt = 0;
+	/** 上游报出的真实窗口（见 windowFromOverflowError）。null = 还没学到。 */
+	let learnedWindow: number | null = null;
+	/** 最近一次"守卫没生效"的原因；只播报一次，避免刷屏。 */
+	let unguardedReason: string | null = null;
 	let settingsCache: { at: number; prefs: { enabled: boolean; keepRecentTokens: number } } | null = null;
 
 	/** pi settings.json 里与本扩展有关的压缩偏好（用户关了自动压缩我们也不动）。 */
@@ -326,15 +406,70 @@ export default function (pi: ExtensionAPI) {
 		return prefs;
 	}
 
+	/** 上游报出的真实窗口与本机配置取小 —— 配置可以被手改成大于上游的值。 */
+	function effectiveWindow(ctx: ExtensionContext): number {
+		learnWindowFromOverflowErrors(ctx);
+		const configured = ctx.model?.contextWindow ?? 0;
+		if (learnedWindow === null) return configured;
+		return configured > 0 ? Math.min(configured, learnedWindow) : learnedWindow;
+	}
+
 	/**
-	 * rpc 模式下 `ctx.ui.notify` 是 extension_ui_request + 一个 pending promise：
-	 * 不 await 会在会话拆除时以 "Request already answered" 把进程带走
-	 * （pipi-model-sync 的教训）。所以统一 await —— 但本条通知可能落在**请求路径**上
-	 * （夹取提示），绝不能因为 UI 不应答就把请求挂死，因此再加一道超时。
+	 * 扫最近几十条投影表项里的 assistant 报错文案，学出上游真实窗口（best-effort）。
+	 *
+	 * 只看 assistant 的 `errorMessage`（不看正文）：用户可能把报错原文粘进对话、
+	 * 文件里也可能出现同样的句子，那些都不该被当成"上游在说话"。只扫尾部 + 只学一次，
+	 * 成本与"每个请求重建整个投影"无关。
+	 */
+	function learnWindowFromOverflowErrors(ctx: ExtensionContext): void {
+		if (learnedWindow !== null) return;
+		try {
+			const entries = ctx.sessionManager.buildSessionProjection().entries;
+			for (let i = entries.length - 1; i >= 0 && i >= entries.length - 40; i -= 1) {
+				for (const message of entries[i]!.messages) {
+					const msg = message as { role?: string; errorMessage?: unknown };
+					if (msg.role !== "assistant" || typeof msg.errorMessage !== "string") continue;
+					const found = windowFromOverflowError(msg.errorMessage);
+					if (found === null) continue;
+					learnedWindow = found;
+					debug(`learned window=${found} from upstream error（本机配置 ${ctx.model?.contextWindow ?? 0}）`);
+					return;
+				}
+			}
+		} catch (error) {
+			// best-effort：拿不到投影就用配置窗口（不影响夹取本身）
+			debug(`窗口自学习扫描失败: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	/**
+	 * 统一的通知出口：**永不抛、永不挂、吃下 void**。
+	 *
+	 * 上游 `ExtensionUIContext.notify` 的签名是 `notify(...): void`；本地 SDK worker
+	 * （`chat-backend/sdk-worker.ts`）与远端 `pi --mode rpc`（`rpc-mode.js`）都是
+	 * fire-and-forget 地发一帧就 `return undefined`。历史写法
+	 * `ctx.ui.notify(...).catch(...)` 因此必然抛
+	 * `TypeError: Cannot read properties of undefined (reading 'catch')`。
+	 *
+	 * 2026-10-12 事故：这条 TypeError 出现在 `before_provider_request` 的孤儿 tool 分支里，
+	 * 于是 **pi 收到 extension_error、而它后面的夹取整段没执行**（一个提示把安全机制变成
+	 * 了失效点）。所以这里把三种返回形态都当成"通知失败"（undefined / promise / 抛异常），
+	 * 并且**调用方必须把通知排在主逻辑之后**（见 before_provider_request）。
 	 */
 	function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error"): Promise<void> {
-		const ui = ctx.ui.notify(message, type).catch(() => undefined);
-		return Promise.race([ui, new Promise<void>((resolve) => setTimeout(resolve, NOTIFY_TIMEOUT_MS))]);
+		const timeout = new Promise<void>((resolve) => setTimeout(resolve, NOTIFY_TIMEOUT_MS));
+		let pending: Promise<unknown>;
+		try {
+			const result = ctx.ui.notify(message, type) as unknown;
+			pending =
+				result && typeof (result as { then?: unknown }).then === "function"
+					? (result as Promise<unknown>).catch(() => undefined)
+					: Promise.resolve();
+		} catch (error) {
+			debug(`notify 调用失败（不阻塞会话）: ${error instanceof Error ? error.message : String(error)}`);
+			pending = Promise.resolve();
+		}
+		return Promise.race([pending, timeout]).then(() => undefined);
 	}
 
 	/* ── D. 孤儿 tool 修复（用户 2026-10-10 实锤）────────────────────────── */
@@ -387,62 +522,70 @@ export default function (pi: ExtensionAPI) {
 		if (!payload || typeof payload !== "object") return;
 		const body = payload as Record<string, unknown>;
 
-		// D. 孤儿 tool 剔除：放在估算/夹取之前（剔除会改变 payload，估算应对真正
-		// 要发的内容做）。绝不能因它阻塞请求 —— 它是修复，不能变成新的故障点。
+		// 本 handler 分成两段，顺序是**契约**：
+		//   1) 改动 payload（孤儿剔除 + 输出预算夹取）—— 必须无条件发生；
+		//   2) 通知 —— 只解释发生了什么。
+		// 2026-10-12 事故：通知写在夹取之前，`ctx.ui.notify` 在两种后端都返回
+		// undefined，`.catch` 抛出 → pi 捕获后只发一条 extension_error，**后面的夹取
+		// 整段没执行**。一个提示把正确性机制变成失效点。顺序不可逆。
 		let orphans = 0;
 		try {
 			orphans = stripOrphanToolMessages(body);
 		} catch (error) {
 			debug(`orphan-tool 检查失败（不阻塞请求）: ${error instanceof Error ? error.message : String(error)}`);
 		}
+
+		const budget = findOutputBudget(body);
+		const window = effectiveWindow(ctx);
+		let capNotice: string | null = null;
+		let skipReason: string | null = null;
+		if (!budget) {
+			skipReason = "payload 里没有已知的输出预算字段（max_tokens / max_completion_tokens / max_output_tokens / generationConfig.maxOutputTokens）";
+		} else if (window <= 0) {
+			skipReason = "拿不到模型窗口（contextWindow 为空）";
+		} else {
+			let serialized: string | null = null;
+			try {
+				serialized = JSON.stringify(payload) ?? "";
+			} catch (error) {
+				// best-effort：序列化不了就不插手（循环引用等；留着 pi 自己的行为）
+				debug(`payload 序列化失败，跳过夹取: ${error instanceof Error ? error.message : String(error)}`);
+			}
+			if (serialized !== null) {
+				const estimated = estimateTextTokens(serialized);
+				const pessimistic = pessimisticTokens(estimated);
+				lastPromptTokens = pessimistic;
+
+				const requested = budget.read();
+				const room = computeOutputRoom(window, pessimistic);
+				const floor = answerFloor(ctx.model, window);
+				// 只收紧，绝不放大（`min(requested, …)`）。下限只在“确实有空间”时把预算托住，
+				// 不会把调用方（例如本扩展自己的摘要调用）显式要的小预算抬上去。
+				const next = Math.min(requested, Math.max(floor, room));
+				debug(
+					`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} configured=${ctx.model?.contextWindow ?? 0} learned=${learnedWindow ?? "-"} field=${budget.label} est=${Math.round(estimated)} pessimistic=${Math.round(pessimistic)} room=${room} floor=${floor} requested=${requested} next=${next}`,
+				);
+				if (next < requested) {
+					budget.write(next);
+					capNotice = `上下文守卫：输出预算 ${formatTokens(requested)} → ${formatTokens(next)}（窗口 ${formatTokens(window)}${learnedWindow !== null && learnedWindow < (ctx.model?.contextWindow ?? 0) ? "，已按上游报出的真实窗口修正" : ""}，本扩展估算 prompt ${formatTokens(estimated)}）`;
+				}
+			}
+		}
+
+		// ── 通知（排在最后；notify 已保证永不抛、永不挂）──────────────────
 		if (orphans > 0 && Date.now() - lastCapNoticeAt > NOTIFY_INTERVAL_MS) {
 			lastCapNoticeAt = Date.now();
 			await notify(ctx, `上下文守卫：剔除 ${orphans} 条无主工具结果（调用方已被删除），否则会被 DeepSeek 拒收`, "warning");
 		}
-
-		// openai-completions 用 max_tokens 或 max_completion_tokens（由 compat 决定）
-		const key =
-			typeof body.max_tokens === "number"
-				? "max_tokens"
-				: typeof body.max_completion_tokens === "number"
-					? "max_completion_tokens"
-					: undefined;
-		if (!key) return;
-
-		let serialized: string;
-		try {
-			serialized = JSON.stringify(payload) ?? "";
-		} catch (error) {
-			// best-effort：序列化不了就不插手（循环引用等；留着 pi 自己的行为）
-			debug(`payload 序列化失败，跳过夹取: ${error instanceof Error ? error.message : String(error)}`);
-			return;
-		}
-		const window = ctx.model?.contextWindow ?? 0;
-		if (window <= 0) return;
-
-		const estimated = estimateTextTokens(serialized);
-		const pessimistic = pessimisticTokens(estimated);
-		lastPromptTokens = pessimistic;
-
-		const requested = body[key] as number;
-		const room = computeOutputRoom(window, pessimistic);
-		const floor = answerFloor(ctx.model, window);
-		// 只收紧，绝不放大（`min(requested, …)`）。下限只在“确实有空间”时把预算托住，
-		// 不会把调用方（例如本扩展自己的摘要调用）显式要的小预算抬上去。
-		const next = Math.min(requested, Math.max(floor, room));
-		debug(
-			`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} est=${Math.round(estimated)} pessimistic=${Math.round(pessimistic)} room=${room} floor=${floor} requested=${requested} next=${next}`,
-		);
-		if (next >= requested) return; // 只收紧，绝不放大
-
-		body[key] = next;
-		if (Date.now() - lastCapNoticeAt > NOTIFY_INTERVAL_MS) {
+		if (capNotice && Date.now() - lastCapNoticeAt > NOTIFY_INTERVAL_MS) {
 			lastCapNoticeAt = Date.now();
-			await notify(
-				ctx,
-				`上下文守卫：输出预算 ${formatTokens(requested)} → ${formatTokens(next)}（窗口 ${formatTokens(window)}，本扩展估算 prompt ${formatTokens(estimated)}）`,
-				"warning",
-			);
+			await notify(ctx, capNotice, "warning");
+		}
+		if (skipReason && unguardedReason !== skipReason) {
+			// 静默是这里最贵的失败模式：守卫没生效必须能被用户看见（否则远端只能猜）。
+			unguardedReason = skipReason;
+			debug(`guard 未能生效：${skipReason}`);
+			await notify(ctx, `上下文守卫未能生效：${skipReason}`, "warning");
 		}
 		return body;
 	});
@@ -462,11 +605,14 @@ export default function (pi: ExtensionAPI) {
 
 		// pi 的估算偏乐观、本扩展的偏悲观，取大者当"至少占这么多"
 		const pessimistic = Math.max(lastPromptTokens, usage.tokens);
-		const trigger = compactTrigger(usage.contextWindow, ctx.model);
+		// 触发线也必须走**校正后**的窗口：配置比上游大时（手改过的 models.json），
+		// 拿配置窗口算触发线等于永不触发（2026-10-12 的 400 就是从这里漏过去的）。
+		const window = Math.min(usage.contextWindow, effectiveWindow(ctx) || usage.contextWindow);
+		const trigger = compactTrigger(window, ctx.model);
 		debug(
-			`guard piTokens=${usage.tokens} lastPayloadPessimistic=${Math.round(lastPromptTokens)} pessimistic=${Math.round(pessimistic)} trigger≈${Math.round(trigger)} window=${usage.contextWindow} → ${shouldCompactContext(usage.contextWindow, pessimistic, ctx.model) ? "压缩" : "放行"}`,
+			`guard piTokens=${usage.tokens} lastPayloadPessimistic=${Math.round(lastPromptTokens)} pessimistic=${Math.round(pessimistic)} trigger≈${Math.round(trigger)} window=${window} configured=${usage.contextWindow} learned=${learnedWindow ?? "-"} → ${shouldCompactContext(window, pessimistic, ctx.model) ? "压缩" : "放行"}`,
 		);
-		if (!shouldCompactContext(usage.contextWindow, pessimistic, ctx.model)) return;
+		if (!shouldCompactContext(window, pessimistic, ctx.model)) return;
 
 		// pi 自己的投影太小就压不出东西（Nothing to compact，切点落在开头），
 		// 因为它按自己的 chars/4 估算和 keepRecentTokens 决定切点。
@@ -477,7 +623,7 @@ export default function (pi: ExtensionAPI) {
 				lastSkipNoticeAt = Date.now();
 				await notify(
 					ctx,
-					`上下文守卫：请求体至少 ${formatTokens(pessimistic)}／窗口 ${formatTokens(usage.contextWindow)}，但 pi 的会话投影只有 ${formatTokens(piTokens)}（≤ keepRecentTokens ${formatTokens(keep)}），压缩无内容可压，本次跳过`,
+					`上下文守卫：请求体至少 ${formatTokens(pessimistic)}／窗口 ${formatTokens(window)}，但 pi 的会话投影只有 ${formatTokens(piTokens)}（≤ keepRecentTokens ${formatTokens(keep)}），压缩无内容可压，本次跳过`,
 					"warning",
 				);
 			}
@@ -487,7 +633,7 @@ export default function (pi: ExtensionAPI) {
 		compacting = true;
 		await notify(
 			ctx,
-			`上下文守卫：上下文至少 ${formatTokens(pessimistic)}／窗口 ${formatTokens(usage.contextWindow)}，留给回答的空间不足 ${formatTokens(answerFloor(ctx.model, usage.contextWindow))}，主动压缩`,
+			`上下文守卫：上下文至少 ${formatTokens(pessimistic)}／窗口 ${formatTokens(window)}，留给回答的空间不足 ${formatTokens(answerFloor(ctx.model, window))}，主动压缩`,
 			"warning",
 		);
 		ctx.compact({
@@ -607,22 +753,23 @@ export default function (pi: ExtensionAPI) {
 			const arg = args.trim().toLowerCase();
 			if (arg === "off" || arg === "on") {
 				guardEnabled = arg === "on";
-				await ctx.ui.notify(`上下文守卫已${guardEnabled ? "开启" : "关闭"}`, "info");
+				await notify(ctx, `上下文守卫已${guardEnabled ? "开启" : "关闭"}`, "info");
 				return;
 			}
 			const usage = ctx.getContextUsage();
 			const window = usage?.contextWindow ?? 0;
+			const effective = effectiveWindow(ctx);
 			const lines = [
 				`状态: ${guardEnabled ? "开启" : "关闭"}（pi compaction.enabled=${compactionPrefs(ctx.model).enabled ? "true" : "false"}）`,
 				`pi 会话投影估算: ${formatTokens(piConversationTokens(ctx))}／keepRecentTokens ${formatTokens(compactionPrefs(ctx.model).keepRecentTokens)}`,
-				`窗口: ${window > 0 ? formatTokens(window) : "未知"}`,
+				`窗口: ${window > 0 ? formatTokens(window) : "未知"}${learnedWindow !== null ? `（本机配置 ${formatTokens(ctx.model?.contextWindow ?? 0)}，已按上游报出的真实窗口修正）` : ""}`,
 				`pi 估算: ${usage?.tokens != null ? formatTokens(usage.tokens) : "未知"}`,
 				`本扩展悲观估算(上次请求): ${formatTokens(lastPromptTokens)}`,
-				`留给回答的空间: ${window > 0 ? formatTokens(computeOutputRoom(window, Math.max(lastPromptTokens, usage?.tokens ?? 0))) : "未知"}`,
-				`输出/触发下限: ${formatTokens(answerFloor(ctx.model, window || 128_000))}`,
-				`压缩触发线: ${window > 0 ? `${formatTokens(compactTrigger(window, ctx.model))}（估算口径占窗口 ${((compactTrigger(window, ctx.model) / window) * 100).toFixed(0)}%；若真实占用是估算的 1.15 倍则 ${((compactTrigger(window, ctx.model) * ESTIMATE_SLACK * 1.15) / window * 100).toFixed(0)}%）` : "未知"}`,
+				`留给回答的空间: ${effective > 0 ? formatTokens(computeOutputRoom(effective, Math.max(lastPromptTokens, usage?.tokens ?? 0))) : "未知"}`,
+				`输出/触发下限: ${formatTokens(answerFloor(ctx.model, effective || 128_000))}`,
+				`压缩触发线: ${effective > 0 ? `${formatTokens(compactTrigger(effective, ctx.model))}（估算口径占窗口 ${((compactTrigger(effective, ctx.model) / effective) * 100).toFixed(0)}%）` : "未知"}`,
 			];
-			await ctx.ui.notify(lines.join("\n"), "info");
+			await notify(ctx, lines.join("\n"), "info");
 		},
 	});
 

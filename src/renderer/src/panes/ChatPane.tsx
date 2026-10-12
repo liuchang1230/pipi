@@ -51,6 +51,7 @@ import {
 } from "./chat-transcript-wait";
 import { INITIAL_JUMP_STATE, nextJumpToNewest } from "./chat-scroll";
 import { isInternalProbeId } from "../../../shared/transcript";
+import { retryBannerText } from "../../../shared/retry-message";
 
 /** "65" → "1m 5s" (running-time display). */
 function fmtElapsed(s: number): string {
@@ -848,7 +849,7 @@ const ChatTimeline = memo(function ChatTimeline({
           </div>
         </div>
       )}
-      {timeline.retryInfo && <div className="chat-retry-banner">模型错误：{timeline.retryInfo.errorMessage} — 正在重试 {timeline.retryInfo.attempt}/{timeline.retryInfo.maxAttempts}（退避等待）…</div>}
+      {timeline.retryInfo && <div className="chat-retry-banner">{retryBannerText(timeline.retryInfo)}</div>}
       {compaction && !dismissedAt.includes(compaction.at) && (
         <div className="chat-compaction-done">
           <div className="chat-compaction-done-head">
