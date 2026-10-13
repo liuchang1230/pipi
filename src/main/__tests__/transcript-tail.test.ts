@@ -13,7 +13,16 @@
 import { describe, expect, it } from "vitest";
 import { ByteRangeUnsupported, createSessionPages, type ByteSource } from "../session-pages";
 import { rawCodec } from "../../shared/session-page";
-import { mergeRawEntries, resolveTranscriptAttempt, transcriptFromContent, transcriptTailFromSource, TRANSCRIPT_TAIL_MIN_MESSAGES, type TranscriptWindow } from "../transcript-from-file";
+import {
+  mergeRawEntries,
+  requestedMinMessages,
+  resolveTranscriptAttempt,
+  transcriptFromContent,
+  transcriptTailFromSource,
+  TRANSCRIPT_TAIL_MIN_MESSAGES,
+  type TranscriptWindow,
+} from "../transcript-from-file";
+import { TRANSCRIPT_WINDOW_MESSAGES } from "../../shared/transcript";
 import type { TranscriptEntry } from "../../shared/transcript";
 
 const line = (o: unknown) => JSON.stringify(o);
@@ -120,6 +129,41 @@ describe("transcriptTailFromSource", () => {
     expect(window.complete).toBe(true);
     expect(window.messages).toEqual(all);
     expect(window.entries[0]!.id).not.toBe("e0"); // the file start was NOT reached
+  });
+
+  it("stops the walk as soon as the window closes the context (pre-compaction bytes are not read)", async () => {
+    // 真机归因（2026-10-13，63MB 远程会话）：`pages=6 bytes=15000000 ms=14947 firstClose=0` ——
+    // 上下文只有 107 条（< min 120），于是「读到够」这个条件永远满足不了，一路翻到页上限，
+    // 把解析器注定丢掉的压缩前条目全读了一遍。这里用 2000 条压缩前 + 20 条压缩后来钉住：
+    // 第一页就该闭合上下文并停下。
+    const lines: string[] = [line({ type: "session", id: "s0", version: 3, cwd: "/tmp" })];
+    let parent = "s0";
+    for (let i = 0; i < 2000; i += 1) {
+      const e = userMsg(i, `old-${i}`);
+      e.parentId = parent;
+      parent = e.id;
+      lines.push(line(e));
+    }
+    lines.push(line({ type: "compaction", id: "c1", parentId: parent, summary: "so far", firstKeptEntryId: parent, tokensBefore: 999 }));
+    parent = "c1";
+    for (let i = 2000; i < 2020; i += 1) {
+      const e = userMsg(i);
+      e.parentId = parent;
+      parent = e.id;
+      lines.push(line(e));
+    }
+    const content = lines.join("\n") + "\n";
+    const source = countingSource(content);
+    const window = (await transcriptTailFromSource(reader(source), "s.jsonl", {
+      minMessages: TRANSCRIPT_TAIL_MIN_MESSAGES,
+      budget: { maxEntries: 100, maxBytes: 64_000, maxPageBytes: 64_000, hardMaxBytes: 256_000 },
+    }))!;
+    expect(window.complete).toBe(true);
+    expect(window.messages).toEqual((await transcriptFromContent(content))!); // 结果一模一样
+    expect(window.pages?.length).toBe(1); // 没有再往回翻
+    expect(window.pages?.[0]?.closes).toBe(true);
+    expect(source.bytes).toBeLessThan(Buffer.byteLength(content) / 4); // 只读了尾部那一点
+    expect(window.entries[0]!.id).not.toBe("e0"); // 而且没到文件头
   });
 
   it("does not call a DEGRADED window complete (a page with no cursor is not the file start)", async () => {
@@ -358,5 +402,29 @@ describe("mergeRawEntries", () => {
     const merged = mergeRawEntries(base, []);
     expect(merged).toEqual(base);
     expect(merged).not.toBe(base);
+  });
+});
+
+describe("窗口大小只有一个 owner：请求为准，默认值只做兜底", () => {
+  it("请求是正数就用请求（不再被主进程自己的默认值压住）", () => {
+    // 回归：handler 以前直接走默认 120，把渲染层请求的 tail 只用在最后那次 slice 上 ——
+    // 「请求 300」会静默只给 120，而 total 仍报全量。
+    expect(requestedMinMessages(300)).toBe(300);
+    expect(requestedMinMessages(TRANSCRIPT_WINDOW_MESSAGES)).toBe(TRANSCRIPT_WINDOW_MESSAGES);
+    expect(requestedMinMessages(12.7)).toBe(12);
+  });
+
+  it("没有请求或请求不是正数时才用默认值", () => {
+    expect(requestedMinMessages(undefined)).toBeUndefined();
+    expect(requestedMinMessages(0)).toBeUndefined();
+    expect(requestedMinMessages(-5)).toBeUndefined();
+  });
+
+  it("读窗口确实按请求值走（请求 300 就必须至少解析出 300 条）", async () => {
+    const content = chain(2_000);
+    const window = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", {
+      minMessages: requestedMinMessages(300)!,
+    }))!;
+    expect(window.messages.length).toBeGreaterThanOrEqual(300);
   });
 });

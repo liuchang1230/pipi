@@ -28,7 +28,7 @@ import { encodeCwd, listLocalProjects, parseSessionTextAsync, type SessionEntry 
 import { parseTreeFileAsync } from "./tree-from-file";
 import { createSessionPages, targetFsByteSource } from "./session-pages";
 import type { TreePageRequest } from "../shared/session-page";
-import { resolveTranscriptAttempt, transcriptFromContent, transcriptTailFromSource, type RawTranscriptEntry, type TranscriptTip } from "./transcript-from-file";
+import { requestedMinMessages, resolveTranscriptAttempt, transcriptFromContent, transcriptTailFromSource, type RawTranscriptEntry, type TranscriptTip } from "./transcript-from-file";
 import { parseRawEntry, rawCodec } from "../shared/session-page";
 import { sameSessionPaths } from "../shared/session-paths";
 import { pickWslEventTab } from "./wsl-event-tab";
@@ -2463,6 +2463,22 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     if (!tab.remote && !tab.wsl) return { ok: false, reason: "local tab" };
     const session = getRpcSession(tabId);
     if (!session) return { ok: false, reason: "no rpc session" };
+    // 覆盖「读文件」与「pi 启动」：标签是**带着 sessionPath** 创建的时候（「恢复一条会话」
+    // 这条常见路），路径在 `get_state` 回来之前就已知，而这两件事用的是**不同通道**
+    // （文件走 SFTP/ssh，`get_state` 走 RPC），所以可以并行 —— 省掉的正是实测 3.7s 的启动。
+    // 若 `get_state` 给出的是**另一条**会话文件（pi 自己导航了、或 tab.sessionPath 落后），
+    // 这次并行读会被丢掉（下面的路径比较）；代价是一次白读，换常见路径少等一个启动时间。
+    // 落盘落后由既有的 tip 探针（`get_entries {since}`）合并修复，与今天的时序无关。
+    const target = targetFromTab(tab);
+    const minMessages = requestedMinMessages(opts?.tail);
+    const readOpts = minMessages !== undefined ? { minMessages } : undefined;
+    const pages = target
+      ? createSessionPages(targetFsByteSource(targetFsFor(target)), { codec: rawCodec, wholeFileUncapped: true })
+      : null;
+    const readTail = (path: string) => transcriptTailFromSource(pages!, path, readOpts);
+    const earlyPath = pages ? (tab.sessionPath ?? null) : null;
+    const earlyRead = earlyPath ? readTail(earlyPath) : null;
+    if (earlyRead) void earlyRead.catch(() => undefined); // 孤儿 promise 不许变成未处理拒绝
     const state = await session.request<{ messageCount?: number; sessionFile?: string }>(
       { type: "get_state", id: `${INTERNAL_RPC_ID_PREFIX}get_state` },
       TRANSCRIPT_STATE_TIMEOUT_MS,
@@ -2473,10 +2489,11 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     const sessionPath = state.data?.sessionFile || tab.sessionPath || (await findRecentSessionFile(tab));
     if (!sessionPath) return { ok: false, reason: "no session file" };
     try {
-      const target = targetFromTab(tab);
-      if (target) {
-        const pages = createSessionPages(targetFsByteSource(targetFsFor(target)), { codec: rawCodec, wholeFileUncapped: true });
-        const win = await transcriptTailFromSource(pages, sessionPath);
+      if (target && pages) {
+        // The renderer's request is authoritative (see requestedMinMessages): its `tail`
+        // is how many messages the chat holds/display, and reading past it buys nothing.
+        // 路径一致时用并行读的结果（它已经在读了），否则按权威路径重读。
+        const win = earlyRead && earlyPath === sessionPath ? await earlyRead : await readTail(sessionPath);
         // ONE bounded probe for the tip: entries pi has after our newest one (usually
         // none) + its authoritative leaf id. This is what a window read can still prove.
         // It runs even for a window that looks complete: `complete` is judged with the FILE's
@@ -2511,7 +2528,9 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
           debugLog(
             "transcript",
             `tab ${tabId} from-file tail OK messages=${attempt.messages.length} total=${attempt.total}` +
-              ` window=${win?.entries.length ?? 0} complete=${win?.complete ?? false} tip=${tip ? tip.entries.length : "-"}${win?.degraded ? ` degraded=${win.degraded}` : ""}`,
+              ` window=${win?.entries.length ?? 0} complete=${win?.complete ?? false} tip=${tip ? tip.entries.length : "-"}${win?.degraded ? ` degraded=${win.degraded}` : ""}` +
+              // 页级明细：这条路全部代价在「往回翻了几页」，没有它就无法判断「为什么翻这么多」。
+              `${win?.pages ? ` pages=${win.pages.length} bytes=${win.pages.reduce((a, p) => a + p.bytes, 0)} ms=${win.pages.reduce((a, p) => a + p.ms, 0)} firstClose=${win.pages.findIndex((p) => p.closes)}` : ""}`,
           );
           return attempt;
         }

@@ -23,7 +23,7 @@
  *    messages. Measured on a real 62 MB / 900-message remote session, the whole-file read
  *    took 50 s over SFTP while the last 120 messages live in the last few percent of the
  *    bytes (docs/adr/0012-transcript-tail-window.md). The chat only ever renders the tail
- *    (`TRANSCRIPT_TAIL_MESSAGES` in ChatPane), so the rest was pure latency.
+ *    (`TRANSCRIPT_WINDOW_MESSAGES`, shared by both sides), so the rest was pure latency.
  *
  * The tail reader is honest about what it cannot see: whether older context exists beyond
  * the window (`complete`), and — because a window cannot be compared against pi's
@@ -31,7 +31,7 @@
  * with one bounded `get_entries {since}` probe (see index.ts).
  */
 import { parseTreeFileAsync } from "./tree-from-file";
-import { compactionClosesContext, sessionContextMessages, type TranscriptEntry } from "../shared/transcript";
+import { TRANSCRIPT_WINDOW_MESSAGES, compactionClosesContext, sessionContextMessages, type TranscriptEntry } from "../shared/transcript";
 import { PAGE_BUDGET, type SessionPageBudget, type SessionPageDegradation } from "../shared/session-page";
 import type { SessionPages } from "./session-pages";
 
@@ -46,9 +46,23 @@ export async function transcriptFromContent(content: string): Promise<unknown[] 
   return messages.length > 0 ? messages : null;
 }
 
-/** How many messages the chat view shows on open (ChatPane's TRANSCRIPT_TAIL_MESSAGES).
- *  Reading past it buys nothing: the renderer slices it off again. */
-export const TRANSCRIPT_TAIL_MIN_MESSAGES = 120;
+/**
+ * 默认读多少条（渲染层请求多少条就按请求来 —— 见 `TRANSCRIPT_WINDOW_MESSAGES` 的注释：
+ * 这个数以前在两个进程里各写一份，靠注释同值）。读超过请求值只是白读：渲染层会切掉。
+ */
+export const TRANSCRIPT_TAIL_MIN_MESSAGES = TRANSCRIPT_WINDOW_MESSAGES;
+
+/**
+ * 渲染层请求的窗口大小 → 实际用的下限：**请求为准**，没有请求（或不是正数）才用默认值。
+ *
+ * 这个转换单独存在是有来由的：它以前根本不存在 —— handler 直接调
+ * `transcriptTailFromSource(pages, path)`（走默认 120），把渲染层请求的 `tail` 只用在
+ * 最后那次 `slice` 上。于是「请求比默认大」会**静默少给**（`total` 仍报全量，界面表现
+ * 为历史莫名少一截），而「请求比默认小」会白读一倍（远程 SFTP 上的真实开销）。
+ */
+export function requestedMinMessages(tail?: number): number | undefined {
+  return tail !== undefined && tail > 0 ? Math.floor(tail) : undefined;
+}
 
 /** Ceiling for the backwards walk in PAGES (each ≤ PAGE_BUDGET). A session whose last 120
  *  messages span more than this stops here and shows what it has — the read stays bounded
@@ -85,6 +99,26 @@ export interface TranscriptWindow {
   /** Newest entry id in the window — the `since` cursor for the tip probe. */
   lastId: string | null;
   degraded?: SessionPageDegradation;
+  /**
+   * 每一页带回了什么（诊断用）。存在的理由：这条路的代价全在**往回翻了几页**上，
+   * 而在此之前日志只有一行结论（`window=2005 complete=true`）—— 「为什么翻这么多」
+   * 无从判断。`closes` 是 `compactionClosesContext` 在这一页之后的结果：一旦为真，
+   * 再往回翻只会读到解析器要丢掉的条目（2026-10-13 归因那条 20.4s 的远程读取）。
+   *
+   * `ms` 是 fetch+parse 的合计（页引擎两者都做了），只用于诊断，测试不必断言它。
+   */
+  pages?: TailPageTrace[];
+}
+
+export interface TailPageTrace {
+  /** 这一页带回来多少条目。 */
+  entries: number;
+  /** 这一页实际传输的字节数（`bytesRead`）。 */
+  bytes: number;
+  /** 这一页花了多久。 */
+  ms: number;
+  /** 这一页之后窗口是否已经闭合了上下文。 */
+  closes: boolean;
 }
 
 /**
@@ -92,6 +126,12 @@ export interface TranscriptWindow {
  * `minMessages` messages resolve, the file start is reached, a compaction boundary closes
  * the context, or a cap stops us. Returns `null` when the file yields no usable message
  * at all (empty/absent/unparsable) so the caller can fall back.
+ *
+ * **窗口一旦闭合了上下文就立刻停**（`compactionClosesContext`）—— 这一条不是优化，是必要性：
+ * 上下文比 `minMessages` 短的会话（压缩过、工具结果占字节大头的真实会话）永远满足不了那个预算，
+ * 于是「读到够」这个条件会把整份文件读完只为证明一件第一页就成立的事。真机实测（63MB 远程会话）：
+ * `pages=6 bytes=15000000 ms=14947 firstClose=0` —— 后 5 页读的全是解析器要丢掉的压缩前条目，
+ * 而窗口里的消息一条也不少。见 `docs/diagnosis/2026-10-13.md` §十。
  */
 export async function transcriptTailFromSource(
   pages: SessionPages<RawTranscriptEntry>,
@@ -103,14 +143,28 @@ export async function transcriptTailFromSource(
   const budget = opts?.budget ?? PAGE_BUDGET;
   const escalateMaxBytes = opts?.escalateMaxBytes ?? TRANSCRIPT_WINDOW_ESCALATE_MAX_BYTES;
 
+  const trace: TailPageTrace[] = [];
+  const leafOf = (list: RawTranscriptEntry[]): string | null => (list.length > 0 ? list[list.length - 1]!.id : null);
+  const at = () => Date.now();
+  const pageStart = at();
   const newest = await pages.tail(sessionPath, budget);
   if (newest.entries.length === 0) return null; // nothing usable → the caller falls back
   let entries = newest.entries;
+  let contextClosed = compactionClosesContext(entries, leafOf(entries));
+  trace.push({
+    entries: newest.entries.length,
+    bytes: newest.bytesRead ?? 0,
+    ms: at() - pageStart,
+    closes: contextClosed,
+  });
   let cursor = newest.cursor;
   let degraded = newest.degraded;
   let messages = resolve(entries);
   let pagesRead = 1;
-  while (messages.length < min && cursor && !degraded && pagesRead < maxPages) {
+  // `!contextClosed`：再往回翻只会读到解析器要丢掉的条目（见函数头）。少了这一条，压缩过、
+  // 上下文又比窗口短的会话会被整份读一遍。
+  while (messages.length < min && cursor && !degraded && pagesRead < maxPages && !contextClosed) {
+    const startedPage = at();
     const older = await pages.before(sessionPath, cursor, budget);
     pagesRead += 1;
     // Overwrite (not accumulate): any degraded page ends the walk right below, so the flag
@@ -123,6 +177,13 @@ export async function transcriptTailFromSource(
     entries = [...older.entries, ...entries];
     cursor = older.cursor;
     messages = resolve(entries);
+    contextClosed = compactionClosesContext(entries, leafOf(entries));
+    trace.push({
+      entries: older.entries.length,
+      bytes: older.bytesRead ?? 0,
+      ms: at() - startedPage,
+      closes: contextClosed,
+    });
   }
   // The bounded walk could not reach the message budget (a huge line it could not frame, or
   // very sparse messages). For a SMALL session, read it completely instead of showing a
@@ -149,6 +210,7 @@ export async function transcriptTailFromSource(
           messages: resolve(whole.entries),
           complete: whole.cursor === null, // `all` reads the file from 0: it is the context
           lastId: whole.entries[whole.entries.length - 1]!.id,
+          pages: trace,
         };
       }
     }
@@ -158,6 +220,7 @@ export async function transcriptTailFromSource(
     messages,
     complete: completeAlready,
     lastId: entries.length > 0 ? entries[entries.length - 1]!.id : null,
+    pages: trace,
     ...(degraded !== undefined ? { degraded } : {}),
   };
 
