@@ -24,6 +24,9 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 
 import {
   BIAS_ALPHA,
+  BIAS_MIN,
+  CLAMP_SAFETY,
+  clampPromptEstimate,
   CEILING_TRUST_MS,
   answerFloor,
   calibratedTokens,
@@ -305,7 +308,10 @@ describe("窗口占用校准：估算 vs 上游实报（2026-10-13 的 2.11×）
     const broken = foldEstimateBias(null, 300_000, 200_000, T0);
     expect(broken.raw).toBeCloseTo(1.5, 3);
     expect(broken.value).toBe(1); // 夹到 ≤1：夹取那份保证不能被学坏
-    expect(foldEstimateBias(null, 1, 1_000_000, T0).value).toBe(0.25); // 也不许被一次噪声拽飞
+    // 下限只是防呆：它曾是 0.25，结果在远程会话上成了天花板（真实比值 <0.25，学习被自己的
+    // 地板挡住 → 夹取把输出压到 floor）。现在是 0.05。
+    expect(BIAS_MIN).toBe(0.05);
+    expect(foldEstimateBias(null, 1, 1_000_000, T0).value).toBe(0.05);
   });
 
   it("后续样本走 EWMA（α=0.25），样本数累加", () => {
@@ -334,12 +340,45 @@ describe("窗口占用校准：估算 vs 上游实报（2026-10-13 的 2.11×）
   });
 });
 
+describe("夹取也要用校准后的占用（2026-10-13 远程现场）", () => {
+  // 现场（服务器上的守卫日志，`crscu/deepseek-flash`）：
+  //   window=1,280,000  est=1,606,209  pessimistic=1,847,141  room=-605,541
+  //   requested=163,840  next=25,600     ← 输出预算被压到 floor，因为占用按虚高的估算算
+  const WINDOW = 1_280_000;
+  const PESSIMISTIC = 1_847_141;
+  const REQUESTED = 163_840;
+  const REALITY = { value: 0.2, samples: 32, at: 0 }; // 学到的比值（守卫估算比上游实报高 ~5 倍）
+
+  it("未校准时与改动前逐值等价：同样的负数余量、同样压到 floor", () => {
+    const prompt = clampPromptEstimate(PESSIMISTIC, null);
+    expect(prompt).toBe(PESSIMISTIC);
+    const room = computeOutputRoom(WINDOW, prompt);
+    expect(room).toBe(-605_541); // 与现场日志逐值一致
+    expect(Math.min(REQUESTED, Math.max(answerFloor({ reasoning: true }, WINDOW), room))).toBe(25_600);
+  });
+
+  it("校准后不再夹：余量回到 687k，163,840 的输出预算原样保留", () => {
+    const prompt = clampPromptEstimate(PESSIMISTIC, REALITY);
+    expect(Math.round(prompt)).toBe(554_142); // 1,847,141 × 0.20 × 1.5（安全系数）
+    const room = computeOutputRoom(WINDOW, prompt);
+    expect(room).toBe(687_457); // computeOutputRoom 取整：floor(1,280,000 − 554,142.3 − 38,400)
+    expect(Math.min(REQUESTED, Math.max(answerFloor({ reasoning: true }, WINDOW), room))).toBe(REQUESTED);
+  });
+
+  it("安全系数是显式的常量，且样本不足时不生效", () => {
+    expect(CLAMP_SAFETY).toBe(1.5);
+    expect(clampPromptEstimate(PESSIMISTIC, { value: 0.2, samples: 2, at: 0 })).toBe(PESSIMISTIC);
+  });
+});
+
 describe("估算校准的接线（源码级守卫）", () => {
   it("必须落盘、必须在回合结束时学、且判定必须用校准后的数", () => {
     expect(source!.content).toContain("context-estimate-bias.json");
     expect(source!.content).toContain("lastProviderPromptTokens(ctx)");
     expect(source!.content).toContain("calibratedTokens(lastPromptTokens, bias)");
     expect(source!.content).toContain("shouldCompactContext(window, calibrated, ctx.model)");
+    // 夹取也必须走校准（否则用户远程那台会一直被压到 floor）
+    expect(source!.content).toContain("clampPromptEstimate(pessimistic, bias)");
   });
 });
 
@@ -464,7 +503,9 @@ describe("窗口信念：持久化 + 双向学习（2026-10-13 的洞）", () =>
 describe("窗口信念的落盘与接线（源码级守卫）", () => {
   it("信念必须落盘、且必须有一条「成功抬升」的折叠点", () => {
     expect(source!.content).toContain("context-windows.json");
-    expect(source!.content).toContain('{ kind: "success", usedTokens: usage.tokens }');
+    // 成功抬升的下界优先用**上游实报**的数（pi 的估算在中文场景偏小）
+    expect(source!.content).toContain("const lowerBound = providerLowerBound ?? (usage?.tokens ?? 0);");
+    expect(source!.content).toContain('updateBelief(ctx, { kind: "success", usedTokens: lowerBound })');
     expect(source!.content).toContain("renameSync"); // 原子替换（tmp → rename）
   });
 });

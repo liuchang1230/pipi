@@ -415,8 +415,28 @@ export interface EstimateBias {
 
 /** 样本不足时不做校准 —— 判定因此与改动前逐值等价（见 shouldCompactContext）。 */
 export const BIAS_MIN_SAMPLES = 3;
-/** 单次样本的极端值不许把系数拽飞（也可能来自护展自己的摘要调用等噪声）。 */
-export const BIAS_MIN = 0.25;
+/**
+ * 系数下限：**只是防呆，不是政策**。原来是 0.25，结果在用户的远程会话上成了天花板 ——
+ * 真实比值低于 0.25（守卫估算比上游实报高 4 倍以上），学习被自己的地板挡住，
+ * 夹取因此长期把输出预算压到 floor（实测 `room=-605,541 next=25,600`）。
+ * 0.05 仍能挡住「一次噪声把系数打到 0」，但不会挡住真实。
+ */
+export const BIAS_MIN = 0.05;
+
+/**
+ * 夹取用的安全系数：把「校准后的估算」再放大一点，覆盖学习出来的比值本身的误差。
+ * 1.5 表示容忍系数偏小 50%（真值 ≤ 1.5×校准值 时仍不会 400）。
+ */
+export const CLAMP_SAFETY = 1.5;
+
+/**
+ * 夹取时用的 prompt 占用估计。**未校准（样本不足）时原样返回悲观估算** —— 于是夹取的
+ * 行为与改动前逐值等价（与压缩触发线共用同一条安全属性）。
+ */
+export function clampPromptEstimate(pessimistic: number, bias: EstimateBias | null): number {
+	if (!bias || bias.samples < BIAS_MIN_SAMPLES) return pessimistic;
+	return pessimistic * bias.value * CLAMP_SAFETY;
+}
 export const BIAS_ALPHA = 0.25;
 
 /** 一条样本折进校准系数（EWMA）。返回 `raw` 便于调用方对「假设被打破」告警。 */
@@ -887,17 +907,25 @@ export default function (pi: ExtensionAPI) {
 				lastPromptTokens = pessimistic;
 
 				const requested = budget.read();
-				const room = computeOutputRoom(window, pessimistic);
+				// 余量按**校准后**的占用算：原来的悲观估算在用户远程会话上比上游实报高 4 倍以上，
+				// 于是 `room` 长期为负、输出预算被压到 floor（实测 163,840 → 25,600）。
+				// 校准值再乘 `CLAMP_SAFETY` 留出系数自身的误差；未校准时与原行为逐值等价。
+				const bias = biasFor(ctx);
+				const promptForRoom = clampPromptEstimate(pessimistic, bias);
+				const room = computeOutputRoom(window, promptForRoom);
 				const floor = answerFloor(ctx.model, window);
 				// 只收紧，绝不放大（`min(requested, …)`）。下限只在“确实有空间”时把预算托住，
 				// 不会把调用方（例如本扩展自己的摘要调用）显式要的小预算抬上去。
 				const next = Math.min(requested, Math.max(floor, room));
 				debug(
-					`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} configured=${ctx.model?.contextWindow ?? 0} belief=${describeWindow(currentWindowBelief(ctx), ctx.model?.contextWindow ?? 0)} field=${budget.label} est=${Math.round(estimated)} pessimistic=${Math.round(pessimistic)} room=${room} floor=${floor} requested=${requested} next=${next}`,
+					`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} configured=${ctx.model?.contextWindow ?? 0} belief=${describeWindow(currentWindowBelief(ctx), ctx.model?.contextWindow ?? 0)} field=${budget.label} est=${Math.round(estimated)} pessimistic=${Math.round(pessimistic)} bias=${describeBias(bias)} promptForRoom=${Math.round(promptForRoom)} room=${room} floor=${floor} requested=${requested} next=${next}`,
 				);
 				if (next < requested) {
 					budget.write(next);
-					capNotice = `上下文守卫：输出预算 ${formatTokens(requested)} → ${formatTokens(next)}（窗口 ${formatTokens(window)}${currentWindowBelief(ctx)?.source === "learned-upstream" ? "，已按上游报出的真实窗口修正" : ""}，本扩展估算 prompt ${formatTokens(estimated)}）`;
+					capNotice =
+						`上下文守卫：输出预算 ${formatTokens(requested)} → ${formatTokens(next)}（窗口 ${formatTokens(window)}` +
+						`${currentWindowBelief(ctx)?.source === "learned-upstream" ? "，已按上游报出的真实窗口修正" : ""}，` +
+						`占用估算 ${formatTokens(estimated)}${bias && bias.samples >= BIAS_MIN_SAMPLES ? `（已按上游实报校准 ${describeBias(bias)} ⇒ ${formatTokens(Math.round(promptForRoom))}）` : ""}）`;
 				}
 			}
 		}
@@ -933,8 +961,10 @@ export default function (pi: ExtensionAPI) {
 		const usage = ctx.getContextUsage();
 		// 向上学：这一回合**没有**出现新的超限报错，就说明上次那个请求体塞得进窗口 ——
 		// 用 pi 自己的估算当下界（保守：它一般偏小，所以只会慢慢抬，不会把信念吹大）。
-		if (usage?.tokens != null && usage.tokens > 0 && !learnWindowFromOverflowErrors(ctx)) {
-			updateBelief(ctx, { kind: "success", usedTokens: usage.tokens });
+		if (!learnWindowFromOverflowErrors(ctx)) {
+			const providerLowerBound = lastProviderPromptTokens(ctx);
+			const lowerBound = providerLowerBound ?? (usage?.tokens ?? 0);
+			if (lowerBound > 0) updateBelief(ctx, { kind: "success", usedTokens: lowerBound });
 		}
 		if (!usage || usage.contextWindow <= 0 || usage.tokens === null) return;
 
@@ -942,6 +972,7 @@ export default function (pi: ExtensionAPI) {
 		// 悲观估算（`lastPromptTokens` 就是那次请求写下的）。两者同一个请求，所以比值有意义。
 		const providerPrompt = lastProviderPromptTokens(ctx);
 		if (providerPrompt !== null && lastPromptTokens > 0) updateBias(ctx, providerPrompt, lastPromptTokens);
+		// 有上游实报时就用它当「窗口至少这么大」的下界（pi 的估算在中文场景偏小）。
 
 		// pi 的估算偏乐观、本扩展的偏悲观，取大者当"至少占这么多"（估算口径）
 		const pessimistic = Math.max(lastPromptTokens, usage.tokens);
