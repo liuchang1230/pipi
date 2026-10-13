@@ -643,8 +643,12 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                           <input
                             className="dialog-input"
                             inputMode="numeric"
-                            value={specEdits[id]?.contextWindow ?? specForModel(id).contextWindow}
+                            // 留空 = **不设先验**：由运行时从上游学习（`<agentDir>/context-windows.json`）。
+                            // 所以这里只显示显式编辑过的值，空框的 placeholder 提示「不填会用哪个表值」。
+                            value={specEdits[id]?.contextWindow ?? ""}
+                            placeholder={String(specForModel(id).contextWindow)}
                             onChange={(e) => setSpecEdit(id, "contextWindow", e.target.value)}
+                            title="留空 = 由运行时双向学习（成功抬升下界、上游 400 学上限）；首次可能撞一次上限。填了则作为上限。"
                           />
                         </label>
                         <label>
