@@ -3,8 +3,20 @@
 // the renderer performs ONE state update instead of five cascading ones.
 // Tab lifecycle (create/close/activate) lives here as store actions so the
 // terminal pane needs no callback props for them.
+//
+// Activation and closing are OPTIMISTIC: the click's own feedback is applied in
+// the same frame, and main's tabs:update / tabs:active is the authority the
+// renderer reconciles against. Waiting for the round trip first was measured as
+// the slowest part of the click (39–73ms before anything on screen moved, and
+// the tab highlight was the last thing to change).
 import { create } from "zustand";
+import { withDeadline } from "../../../shared/with-deadline";
 import type { TabInfo } from "./types";
+
+/** How long an optimistic activation waits for main before it reverts. Local
+ *  IPC answers in a millisecond or two; this only bounds a wedged main process,
+ *  where the optimistic claim would otherwise stand indefinitely. */
+const ACTIVE_RECONCILE_MS = 2000;
 
 export interface ActiveTabPayload {
   id: string | null;
@@ -118,10 +130,45 @@ export const useTabsStore = create<TabsState>()((set, get) => ({
       { id, cwd, title, pi: true, mode: "sdk" }, { cwd, isRemote: false, remoteDir: null, remoteLabel: "" });
   },
   closeTab: async (id) => {
+    // The row goes now, not after the round trip. Main emits tabs:update (and
+    // tabs:active) after EVERY close, including one it does not know, so the
+    // authoritative list arrives either way and this needs no rollback of its
+    // own; dropping the tab here also stops `retainTabs` from keeping the
+    // closed tab's chat state alive.
+    set((s) => {
+      const index = s.tabs.findIndex((t) => t.id === id);
+      if (index < 0) return {};
+      const tabs = s.tabs.filter((t) => t.id !== id);
+      // Which row to show in the meantime: main's tabs:active names the
+      // authoritative next tab, so this only avoids a one-frame 「没有活动标签」
+      // flash while the close travels.
+      const next = s.activeTab === id ? (tabs[Math.min(index, tabs.length - 1)]?.id ?? null) : s.activeTab;
+      return { tabs, activeTab: next };
+    });
     await window.api.tab.close(id);
   },
   selectTab: async (id) => {
-    const ok = await window.api.tab.activate(id);
-    if (ok) set({ activeTab: id });
+    // Same-frame feedback: the highlight moves on the click, not on the reply.
+    // Only `activeTab` — main's tabs:active payload carries the authoritative
+    // cwd / isRemote / remoteDir, which the activation handler applies on
+    // arrival.
+    const previous = get().activeTab;
+    // Main is still asked even when this tab is already active: its tabs:active
+    // reply is what re-syncs cwd / sessions for the tab (a re-click is a cheap
+    // refresh), and the round trip costs nothing to the click's feedback.
+    if (id !== previous) set({ activeTab: id });
+    // Reconcile, best-effort and explicitly so (not a bare catch): a tab main
+    // has already closed answers `false`, and a wedged main process answers
+    // nothing. Both mean the claim cannot stand, so it reverts — but only if
+    // the user has not moved on to another tab since.
+    const revert = () => {
+      if (get().activeTab === id) set({ activeTab: previous });
+    };
+    try {
+      const ok = await withDeadline(window.api.tab.activate(id), ACTIVE_RECONCILE_MS, "tab:activate");
+      if (!ok) revert();
+    } catch {
+      revert();
+    }
   },
 }));
