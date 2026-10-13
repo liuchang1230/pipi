@@ -50,6 +50,20 @@ export function isInternalProbeId(id: unknown): boolean {
 
 /** One parsed session-file line. Mirrors pi's `SessionEntry`/`FileEntry` union
  *  loosely (fields are read defensively; the file is parsed, not validated). */
+/**
+ * 聊天一次打开要读/显示多少条消息 —— **跨 IPC 的唯一 owner**。
+ *
+ * 以前这是两个进程里两个常量，靠一句注释（「ChatPane's TRANSCRIPT_TAIL_MESSAGES」）同值：
+ * 渲染层请求 `{tail: 120}`，主进程另有自己的下限 120，然后再按请求 `slice` 一次。于是
+ *   · 渲染层把数调大 → 拿到的还是主进程下限那 120，而 `total` 仍报全量
+ *     （`initMessages` 用 `total - messages.length` 保留旧历史）→ **静默少一截，不报错**；
+ *   · 渲染层调小 → 主进程仍按 120 读 → 远程 SFTP 白读一倍。
+ *
+ * 现在：渲染层请求它，主进程用它当 `minMessages` 的默认值，并且**以请求为准**
+ * （`transcript-tail.test.ts` 有一条「请求大于默认值必须被尊重」钉住）。
+ */
+export const TRANSCRIPT_WINDOW_MESSAGES = 120;
+
 export interface TranscriptEntry {
   type: string;
   id?: string;

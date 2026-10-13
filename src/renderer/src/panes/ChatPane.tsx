@@ -6,7 +6,7 @@
  * direct deletion are native browser behavior. A "终端视图" button falls
  * back to the full TUI (same tab id) for anything that needs it.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import Markdown from "../Markdown";
 import { useChatStore, exitBannerText, type ChatBlock, type ChatMessage } from "../stores/chatStore";
@@ -43,14 +43,15 @@ import { fileMentionPaths, fileMentionTokenAt, filterFileMentions, replaceFileMe
 import { modelSyncAppliesTo } from "../model-sync";
 import { projectLabelForTab } from "../project-label";
 import { createHistoryGate } from "./history-gate";
+import { IDLE_TIMEOUT_MS, windowStart } from "./transcript-mount";
+import { initialViewportState, mountFor, step, type ViewportAdapter, type ViewportEvent, type ViewportState } from "./transcript-viewport";
 import {
   HISTORY_TASK_LABEL,
   HISTORY_TASK_POLICY,
   deriveTranscriptWait,
   historyTaskKey,
 } from "./chat-transcript-wait";
-import { INITIAL_JUMP_STATE, nextJumpToNewest } from "./chat-scroll";
-import { isInternalProbeId } from "../../../shared/transcript";
+import { TRANSCRIPT_WINDOW_MESSAGES, isInternalProbeId } from "../../../shared/transcript";
 import { retryBannerText } from "../../../shared/retry-message";
 
 /** "65" → "1m 5s" (running-time display). */
@@ -107,7 +108,7 @@ const TRANSCRIPT_FILE_TIMEOUT_MS = 60_000;
  * big enough that a fresh open has real content, small enough that a reopen of
  * a 600+ message session paints in one frame instead of mounting everything.
  */
-const TRANSCRIPT_TAIL_MESSAGES = 120;
+
 import {
   commandTokenAt,
   fetchCommands,
@@ -503,7 +504,13 @@ const MessageView = memo(function MessageView({ message }: { message: ChatMessag
         {/* A user-requested stop, NOT a failure: pi reports an abort as
             `stopReason: "error"` + "This operation was aborted", which used to
             render as the red 模型错误 above (see shared/abort-message.ts). */}
-        {message.interrupted && <div className="chat-msg-interrupted">■ 已停止（你中断了本轮）</div>}
+        {/* 只在**能证明**是用户按的时候才这么说：pi 自己的 15s 超时抛出的文案与
+            「用户按了停止」逐字相同，把它说成「你中断了本轮」正是 2026-10-13 那次误报。 */}
+        {message.interrupted && (
+          <div className="chat-msg-interrupted" title={message.interruptedBy === "user" ? "你按了停止" : "本轮被中断（上游超时/断流；上一条已放回输入框，回车即可重试）"}>
+            {message.interruptedBy === "user" ? "■ 已停止（你中断了本轮）" : "■ 本轮被中断"}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -575,10 +582,10 @@ function ChatNotices() {
 }
 
 // Windowed chat history: rendering hundreds of messages through
-// react-markdown + highlight.js freezes the UI for seconds. Render only the
-// most recent chunk and reveal older messages on scroll-up.
-const INITIAL_VISIBLE = 60;
-const VISIBLE_STEP = 60;
+// react-markdown + highlight.js freezes the UI for seconds. How many of the
+// newest messages are mounted, and when the rest arrive, is decided in
+// transcript-mount.ts (挂载预算) — 60 messages mounted in one pass was a
+// measured 349–390ms long task on the click that opens a session.
 
 // --- Stream-isolated timeline ----------------------------------------------
 // This module owns the only high-frequency `messages` subscription. Its
@@ -673,102 +680,108 @@ const ChatTimeline = memo(function ChatTimeline({
     return () => clearInterval(timer);
   }, [waitingForTranscript]);
   const retryWait = historyTask?.retry ?? onRetryHistory;
-  // Scroll state. Windowing (below) needs the element + stickiness refs, and the
-  // reveal-anchor machinery keeps "load older" from jumping the viewport.
+  // --- 转录视口（Transcript Viewport）接线 -------------------------------------
+  //
+  // 这个 pane 不再自己判断「读者在哪、挂几行、什么时候读布局」——那是
+  // `transcript-viewport.ts` 的 module（契约见其文件头）。这里只剩三件事：
+  //   ① 把 adapter 接到真实的滚动容器；② 每次提交后派发事件；③ 执行效果。
+  //
+  // 状态住一个 ref：转移会**经过 adapter 读写 DOM**，所以不能放进 setState 的 updater
+  // （React 可能调用它两次，那时读就变成了两次）。`bumpViewport` 只负责让「挂了几行」
+  // 这类状态变化触发重渲染；无变化的转移身份稳定，所以「派发 → 重渲染 → 再派发」
+  // 不会自激（这正是 module 契约第 8 条要保证的事）。
   const scrollRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
-  const revealAnchorRef = useRef<{ height: number; top: number } | null>(null);
-  const revealLockedRef = useRef(false);
-  const scrollFrameRef = useRef<number | null>(null);
+  const viewportRef = useRef<ViewportState>(initialViewportState());
+  const [, bumpViewport] = useReducer((n: number) => n + 1, 0);
+  const pendingFramesRef = useRef<Set<number>>(new Set());
+  const viewportAdapter = useMemo<ViewportAdapter>(
+    () => ({
+      // 唯一的布局读入口：返回数字快照（读完即定值，后续字段访问不再碰 DOM）。
+      measure: () => {
+        const el = scrollRef.current;
+        return { scrollTop: el?.scrollTop ?? 0, scrollHeight: el?.scrollHeight ?? 0, clientHeight: el?.clientHeight ?? 0 };
+      },
+      setScrollTop: (px) => {
+        const el = scrollRef.current;
+        if (el) el.scrollTop = px;
+      },
+    }),
+    [],
+  );
   /**
-   * "Open at the newest message" — see chat-scroll.ts for why a landed snapshot
-   * owes one jump and when that debt is dropped instead of spent. `mountedCount`
-   * is the message count as of the previous pass, i.e. whether there was already
-   * a position worth keeping (it is deliberately read BEFORE this pass updates
-   * it, so a snapshot landing on a fresh container still jumps).
+   * 派发一次事件：转移 + 执行效果。效果只有「过一帧再把这个事件派回来」——
+   * module 不拥有定时器（同 `history-gate.ts` 的「no timers」），`rAF` 由这里提供。
    */
-  const jumpRef = useRef(INITIAL_JUMP_STATE);
-  const mountedCountRef = useRef(0);
+  const dispatchViewport = useCallback(
+    (event: ViewportEvent): void => {
+      const out = step(viewportRef.current, event, viewportAdapter);
+      const changed = out.state !== viewportRef.current;
+      viewportRef.current = out.state;
+      for (const effect of out.effects) {
+        const next: ViewportEvent = effect.type === "请求补钉" ? { type: "补钉到点" } : { type: "解锁已到" };
+        const frame = requestAnimationFrame(() => {
+          pendingFramesRef.current.delete(frame);
+          dispatchViewport(next);
+        });
+        pendingFramesRef.current.add(frame);
+      }
+      if (changed) bumpViewport();
+    },
+    [viewportAdapter],
+  );
+  useEffect(
+    () => () => {
+      for (const frame of pendingFramesRef.current) cancelAnimationFrame(frame);
+      pendingFramesRef.current.clear();
+    },
+    [],
+  );
+
   /**
-   * How many of the newest messages are mounted. The list is TAIL-ANCHORED:
-   * `slice(-visibleCount)` plus an explicit "load older" step — deliberately NOT a
-   * two-sided window over estimated row heights.
-   *
-   * Why the estimate-based window was wrong (measured, twice): its spacer math is
-   * `index × estimatedRowHeight`, so the error between the estimate and the real
-   * average grows with the index (at a real ~55px vs the 72px estimate, index 1000
-   * is off by ~17k px). Once the error exceeds the mounted margin, the computed
-   * window sits outside the viewport: the user sees pure spacer (「滚着滚着就空白
-   * 了」) and scrollTop stops mapping to a new window (「滚不动了」). Variable-height
-   * content needs either measured cumulative offsets or no index math at all —
-   * this is the second option, and it is why scrolling here has no such failure
-   * mode. Growing the tail is O(1) in index space, so nothing can accumulate.
+   * 尾部锚定的窗口：`slice` 的下标由 module 的状态决定（`windowStart` 是挂载条数到
+   * 下标唯一的转换点 —— `slice(-0)` 曾经把「挂 0 条」变成「挂全部」）。
+   * 为什么不用按行高估算的双向窗口：见 `transcript-mount.ts` 的文件头。
    */
-  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
-  const visibleMessages = useMemo(() => messages.slice(-visibleCount), [messages, visibleCount]);
+  const viewport = viewportRef.current;
+  // render 期只问「纯」的那一半：预算不需要测量，而它必须与这一帧的 messages 同时就位
+  // （否则首次提交渲染的是空容器，跳底量到空高度 —— 契约第 9 条）。
+  const renderedMount = mountFor(viewport, messages.length, messages[0]);
+  const mountedCount = renderedMount.mounted;
+  const visibleMessages = useMemo(
+    () => messages.slice(windowStart(messages.length, mountedCount)),
+    [messages, mountedCount],
+  );
   const hiddenCount = messages.length - visibleMessages.length;
+
   /**
-   * The only scroll work per event: remember whether the user is at the bottom.
-   * Done SYNCHRONOUSLY because the layout effect below runs in the same frame and
-   * must not read a stale flag (that stale read is what yanked the viewport back
-   * to the bottom on every window flip).
+   * 每次提交后派发一次：快照落地 / 流式追加 / 换会话都在 module 里分流。
+   *
+   * deps 是**事实**而不是版本号：挂载条数变了必须重派（「加载更早」的补偿靠它落地），
+   * 但补钉那一帧只改 `repin`，不会让这个 effect 再跑 —— 否则流式期间会自激。
    */
-  const onScrollPosition = useCallback(() => {
-    const el = scrollRef.current;
-    if (el) stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-  }, []);
-
   useLayoutEffect(() => {
-    const el = scrollRef.current;
-    const next = nextJumpToNewest(jumpRef.current, {
-      historyLoaded: timeline.historyLoaded,
-      clientHeight: el?.clientHeight ?? 0,
-      hadContent: mountedCountRef.current > 0,
-      atBottom: stickToBottom.current,
+    dispatchViewport({
+      type: "提交",
+      total: messages.length,
+      oldest: messages[0],
+      loaded: timeline.historyLoaded,
+      streaming: isStreaming,
     });
-    jumpRef.current = next.state;
-    mountedCountRef.current = messages.length;
-    if (!next.jump || !el) return;
-    // The jump itself re-arms stickiness: after it, the reader IS at the bottom.
-    stickToBottom.current = true;
-    el.scrollTop = el.scrollHeight;
-    // One late re-pin. Rows can grow AFTER this layout pass (an attached image
-    // decodes, a lazily-shaped block settles), which would leave the viewport
-    // short of the newest message with no further store event to correct it —
-    // i.e. still "opening slightly above the bottom". Guarded by the same
-    // stickiness the live follow uses, so it can never fight a reader who has
-    // scrolled away in that frame (or a "load older" that is mid-flight).
-    requestAnimationFrame(() => {
-      if (!stickToBottom.current || revealLockedRef.current) return;
-      const current = scrollRef.current;
-      if (current) current.scrollTop = current.scrollHeight;
-    });
-  }, [messages, timeline.historyLoaded]);
+  }, [messages, timeline.historyLoaded, isStreaming, mountedCount, dispatchViewport]);
 
-  useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const anchor = revealAnchorRef.current;
-    if (anchor) {
-      revealAnchorRef.current = null;
-      el.scrollTop = anchor.top + (el.scrollHeight - anchor.height);
-      requestAnimationFrame(() => { revealLockedRef.current = false; });
-      return;
-    }
-    if (!isStreaming) return; // no live content → the browser owns the position (the snapshot jump above already positioned the list)
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom > 60 || scrollFrameRef.current !== null) return;
-    scrollFrameRef.current = requestAnimationFrame(() => {
-      scrollFrameRef.current = null;
-      const current = scrollRef.current;
-      if (!current || !isStreaming) return;
-      const dist = current.scrollHeight - current.scrollTop - current.clientHeight;
-      if (dist < 60) current.scrollTop = current.scrollHeight;
+  /**
+   * 一个空闲切片补一次，直到补完。module 决定「还补不补、补几条、读者是否还在底部」，
+   * 这里只把回调排上（并读它给的 `growing` 决定要不要再排）。
+   */
+  useEffect(() => {
+    if (!renderedMount.growing) return;
+    const idle = window.requestIdleCallback;
+    if (!idle) return; // 调度是锦上添花：没有它，窗口就停在首屏
+    const handle = idle(() => dispatchViewport({ type: "空闲切片到点", total: messages.length }), {
+      timeout: IDLE_TIMEOUT_MS,
     });
-  }, [messages, isStreaming, visibleMessages]);
-  useEffect(() => () => {
-    if (scrollFrameRef.current !== null) cancelAnimationFrame(scrollFrameRef.current);
-  }, []);
+    return () => window.cancelIdleCallback?.(handle);
+  }, [mountedCount, renderedMount.growing, messages.length, dispatchViewport]);
 
   /**
    * Compaction's own clock, started from pi's compaction_start. The generic turn
@@ -804,16 +817,15 @@ const ChatTimeline = memo(function ChatTimeline({
   const [dismissedAt, setDismissedAt] = useState<readonly number[]>([]);
 
   const revealOlder = () => {
-    const el = scrollRef.current;
-    if (!el || revealLockedRef.current || hiddenCount <= 0) return;
-    revealLockedRef.current = true;
-    revealAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop };
-    setVisibleCount((count) => Math.min(count + VISIBLE_STEP, messages.length));
+    // 意图交给 module：它自己判断「锁着 / 已没有更早」并捕获锚点。
+    dispatchViewport({ type: "请求更早", total: messages.length });
   };
 
   return (
-    <div className="chat-scroll" ref={scrollRef} onScroll={onScrollPosition} onWheel={(e) => {
-      if (e.deltaY < 0 && e.currentTarget.scrollTop < 80) revealOlder();
+    // 没有 onScroll：读者位置不存（module 在需要时自己测），所以滚动事件无事可做。
+    // 往上滚也不在这里读 scrollTop —— 阈值属于视口（module），JSX 只报告「往上滚了」。
+    <div className="chat-scroll" ref={scrollRef} onWheel={(e) => {
+      if (e.deltaY < 0) dispatchViewport({ type: "读者上滚", total: messages.length });
     }}>
       {wait.kind === "boot-connecting" || wait.kind === "boot-starting" || wait.kind === "empty" ? (
         <div className="chat-placeholder">{wait.text}</div>
@@ -838,7 +850,10 @@ const ChatTimeline = memo(function ChatTimeline({
           <button className="chat-btn" onClick={retryWait}>重新读取</button>
         </div>
       )}
-      {hiddenCount > 0 && <div className="chat-load-older" onClick={revealOlder}>↑ 更早的消息已折叠（还有 {hiddenCount} 条）— 点击或滚动到顶部加载</div>}
+      {/* Growth in flight is not "collapsed history": showing the count tick
+          down (50 → 44 → … → 0) reads as the UI twitching. The bar is for the
+          reader's NEXT action, so it appears once the window has settled. */}
+      {hiddenCount > 0 && !renderedMount.growing && <div className="chat-load-older" onClick={revealOlder}>↑ 更早的消息已折叠（还有 {hiddenCount} 条）— 点击或滚动到顶部加载</div>}
       {visibleMessages.map((message) => <MessageView key={message.id} message={message} />)}
       {timeline.compacting && (
         <div className="chat-retry-banner">
@@ -1054,7 +1069,14 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
   // overlap three multi-MB `get_messages` on one link. `requestHistoryRef`
   // lets the settle path re-run without depending on its own identity.
   const historyGateRef = useRef(createHistoryGate());
-  const requestHistoryRef = useRef<(opts?: { preferRpc?: boolean }) => void>(() => {});
+  const requestHistoryRef = useRef<(opts?: { preferRpc?: boolean; force?: boolean }) => void>(() => {});
+  /**
+   * 合并期间到来的**强制**触发（内容变了：重连 / fork / new / clone / 导航）。它与
+   * `state_ready`、挂载这类「合并型」触发的区别在于：后者想要的快照，**正在飞的那次请求
+   * 已经带着了**（主进程自己的 handler 里就 `await` 了 pi 的 `get_state`），再读一遍是白读 ——
+   * 真机实测：远端一次读取 5.5s，白读一次就是 5.5s（`docs/diagnosis/2026-10-13.md` §十）。
+   */
+  const forcedRerunRef = useRef(false);
   // Fresh view of `active` for the event-subscription effect: that effect must
   // run ONCE per mount (re-subscribing and re-downloading history on every tab
   // ACTIVATION made big remote sessions stall the UI on each switch), but its
@@ -1111,11 +1133,19 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
    *  documented divergence — see tree-from-file.ts). These paths are rare and
    *  user-initiated, so paying the RPC transfer is the correct trade; the
    *  ambient mount/retry path uses the file instead. */
-  const requestHistory = useCallback((opts?: { preferRpc?: boolean }) => {
+  const requestHistory = useCallback((opts?: { preferRpc?: boolean; force?: boolean }) => {
     // Coalesce, never stack: a trigger arriving while a payload is in flight
-    // is recorded by the gate and re-runs ONCE after it settles, instead of
-    // opening a PARALLEL multi-MB download on the same link.
-    if (!historyGateRef.current.begin()) return;
+    // is recorded by the gate instead of opening a PARALLEL multi-MB download on
+    // the same link. Whether that recorded trigger still needs a second read is
+    // decided in `finally` below — see `force`.
+    if (!historyGateRef.current.begin()) {
+      // `force` = the trigger changed WHAT the history is, so a payload already in
+      // flight cannot satisfy it. Mount / `state_ready` do NOT: the in-flight
+      // request already carries a snapshot from after pi booted (main awaits
+      // `get_state` inside that same call).
+      if (opts?.force) forcedRerunRef.current = true;
+      return;
+    }
     const seq = ++historyRequestSeq.current;
     historyLoadedRef.current = false;
     useChatStore.getState().markHistoryLoading(tabId);
@@ -1159,7 +1189,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // screen (or arrives with the next full snapshot), so crossing the
         // bridge with 600+ messages only added open latency. `total` lets the
         // store stitch the tail onto what is rendered.
-        const file = await withTimeout(window.api.session.transcriptFromFile(tabId, { tail: TRANSCRIPT_TAIL_MESSAGES }), TRANSCRIPT_FILE_TIMEOUT_MS);
+        const file = await withTimeout(window.api.session.transcriptFromFile(tabId, { tail: TRANSCRIPT_WINDOW_MESSAGES }), TRANSCRIPT_FILE_TIMEOUT_MS);
         if (seq !== historyRequestSeq.current) return;
         if (file?.ok) {
           apply(file.messages, { total: file.total });
@@ -1177,13 +1207,17 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // Free the slot on EVERY outcome — including a timeout — before any
         // early return, or one lost payload would wedge history forever.
         const rerun = historyGateRef.current.settle();
+        const forced = forcedRerunRef.current;
+        forcedRerunRef.current = false;
         if (seq !== historyRequestSeq.current) return; // a newer request owns the state
-        // A trigger that arrived mid-flight still needs a snapshot (it may be
-        // a branch navigation, whose payload the settled request predates).
-        // Triggers are event-driven — mount / state_ready / navigation, never
-        // a timer — so this adds at most one download per burst. The re-run
-        // restarts the task itself, so this attempt must not settle it.
-        if (rerun) {
+        // A recorded trigger re-runs ONCE — but only if it still needs something the
+        // settled request did not deliver:
+        //   · `!applied`：这次什么也没拿到（超时 / 两条路都没消息）→ 必须重试；
+        //   · `forced`：飞行途中内容变了（重连 / fork / new / clone / 导航），
+        //     已落地的快照可能属于旧分支 → 必须重读。
+        // 其余情况（挂载 / `state_ready` 在飞时又触发）**不重跑**：那正是远端白读一次
+        // 5.5s 的来源。触发都是事件驱动、从不是定时器，所以一轮最多省掉这一次下载。
+        if (rerun && (forced || !applied)) {
           requestHistoryRef.current(opts);
           return;
         }
@@ -1409,7 +1443,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           // ever applied via `initMessages`, so a bare send opened a multi-MB
           // RPC transfer whose payload was dropped — and left the chat stuck on
           // the OLD branch. This is the rule already documented for `onNavigated`.
-          requestHistory({ preferRpc: true });
+          requestHistory({ preferRpc: true, force: true });
           void window.api.tab.rpcSend(tabId, { type: "get_state" });
           if (typeof data.text === "string" && data.text.trim()) {
             useChatStore.getState().sendPrompt(tabId, data.text);
@@ -1425,7 +1459,8 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // drop while the session file on the server is canonical (pi may have
         // flushed more of the dead turn than we saw). Re-read it, then fall
         // through so the store still gets this frame's model/booted/phase.
-        requestHistory();
+        // `force`：掉线前那次请求就算落地了，它的快照也早于这次重连。
+        requestHistory({ force: true });
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
       }
       if (event.type === "agent_settled") {
@@ -1854,7 +1889,8 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // dropped, so the new (empty) session's transcript would never replace
         // the old one. preferRpc: this follows a state change, so pi's LIVE
         // state is authoritative (the file may not have the new session yet).
-        requestHistory({ preferRpc: true });
+        // force: 会话身份变了，飞行途中那次请求的快照属于旧会话。
+        requestHistory({ preferRpc: true, force: true });
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
         setInput("");
@@ -1912,11 +1948,11 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           useUiStore.getState().showToast("克隆被扩展拦截", "err");
           return true;
         }
-        // Clone switches the active branch to the new session: reload history
+        // force: 会话身份变了（同 `new`）。Clone switches the active branch to the new session: reload history
         // and session state from the new session file. requestHistory, not a
         // bare get_messages — the latter's payload is dropped. preferRpc: the
         // file cannot be trusted to hold the new session yet.
-        requestHistory({ preferRpc: true });
+        requestHistory({ preferRpc: true, force: true });
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
         setInput("");
@@ -2756,7 +2792,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
             // session-behavior fields in sync. preferRpc: navigation just moved
             // the leaf, and an unflushed navigation is a documented divergence
             // from the file — pi's live state is authoritative here.
-            requestHistory({ preferRpc: true });
+            requestHistory({ preferRpc: true, force: true });
             void window.api.tab.rpcSend(tabId, { type: "get_state" });
             setInput(editorText ?? "");
             if (editorText) {
