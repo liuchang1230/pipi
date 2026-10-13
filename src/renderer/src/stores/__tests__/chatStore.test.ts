@@ -39,6 +39,31 @@ describe("chatStore streaming assembly", () => {
     expect(message.blocks[0]).toMatchObject({ kind: "text", text: "final", done: true });
   });
 
+  it("上游超时掐断的回合：不说是用户、不报模型错、把上一条 prompt 放回输入框", async () => {
+    // 真机形状：远程链路上 3.3% 的回合被上游 abort/timeout 掐断（abort/timeout 292 次，
+    // 与载荷大小无关 ⇒ 链路问题）。正文长度为 0，但 thinking 已经流了一部分（所以有气泡）。
+    // app **没有**请求过中断（没有 abort(T)）→ 不能说成「你中断了本轮」。
+    useChatStore.getState().applyEvent(T, { type: "message_start", message: { id: "u1", role: "user", content: [{ type: "text", text: "帮我看看这个 bug" }] } });
+    useChatStore.getState().applyEvent(T, { type: "message_start", message: { role: "assistant", content: [] } });
+    useChatStore.getState().applyEvent(T, { type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+    useChatStore.getState().applyEvent(T, { type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "…" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    useChatStore.getState().applyEvent(T, {
+      type: "message_end",
+      message: { role: "assistant", content: [], errorMessage: "This operation was aborted", stopReason: "error" },
+    });
+
+    const st = useChatStore.getState().states[T]!;
+    const assistant = st.messages.find((m) => m.role === "assistant")!;
+    // 按上一轮的决定：**没有**停止记录时，通用 abort 措辞是**真失败**（上游超时/断流），
+    // 所以这里要红字、不标 interrupted —— 但也绝不能再说成「你中断了本轮」。
+    expect(assistant.interruptedBy).toBeUndefined();
+    expect(assistant.interrupted).toBeUndefined();
+    expect(assistant.error).toBe("This operation was aborted");
+    // 而「重试」不该少：上一条 prompt 回到输入框（不自动重发）。
+    expect(st.restoreInput).toBe("帮我看看这个 bug");
+  });
+
   it("drops queued deltas when a tab state is cleared", async () => {
     useChatStore.getState().applyEvent(T, { type: "message_start", message: { role: "assistant", content: [] } });
     useChatStore.getState().applyEvent(T, {

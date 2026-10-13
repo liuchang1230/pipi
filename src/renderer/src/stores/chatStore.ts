@@ -7,7 +7,7 @@
  * contentIndex; message_end.message is the authoritative snapshot.
  */
 import { create } from "zustand";
-import { isCancelledTurnMessage } from "../../../shared/abort-message";
+import { cancellationSource, type CancellationSource } from "../../../shared/abort-message";
 import { compactionSummaryOf } from "../../../shared/transcript";
 import { useFailureStore } from "./failureStore";
 
@@ -112,6 +112,12 @@ export interface ChatMessage {
    * model for something the user did (see shared/abort-message.ts).
    */
   interrupted?: boolean;
+  /**
+   * 这一轮是**谁**断的：`"user"`（能证明是用户按了停止）／`"interrupted"`（确实被中断，
+   * 但**不能声称是谁** —— 可能按了 Esc，也可能是上游超时）。界面只在 `"user"` 时才说
+   * 「你中断了本轮」；其余说中性的「本轮被中断」。见 shared/abort-message.ts。
+   */
+  interruptedBy?: CancellationSource;
   /**
    * Which turn produced this message. Events are matched by turn instead of
    * "whatever message is last": the aborted turn's final message only arrives
@@ -719,6 +725,19 @@ function messageOf(raw: unknown): { id?: string; role?: string; content?: unknow
   return m;
 }
 
+/**
+ * 压缩事件的留痕（渲染层 → 主进程日志）。压缩是「上下文守卫」「pi 自己的阈值」与
+ * 「用户手动 /compact」三条路共用的动作，却只有手动那条会留下 `[rpc-send] compact`
+ * —— 另外两条今天完全不可见。诊断绝不影响会话，所以失败一律吞掉（单测里没有 window）。
+ */
+function logCompaction(line: string): void {
+  try {
+    window.api.debug.log(`[compaction] ${line}`, "info");
+  } catch {
+    /* 没有 window（单测）或 preload 缺失：诊断不是会话的一部分 */
+  }
+}
+
 export const useChatStore = create<ChatStore>()((set, get) => ({
   states: {},
 
@@ -830,12 +849,15 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
         const raw = m as { errorMessage?: string; stopReason?: string };
         // Reopening a session must not resurrect an abort as a model error: the
         // persisted pair is `stopReason: "error"` + "This operation was aborted"
-        // (see shared/abort-message.ts) — a normal "I pressed stop" turn.
-        const cancelled = isCancelledTurnMessage({
+        // (see shared/abort-message.ts). `historical: true`：历史里没有时间戳可依，
+        // 所以那条只能给**中性**判定 —— 既不甩给模型，也不声称是用户按的。
+        const interruptedSource = cancellationSource({
           stopReason: raw.stopReason,
           errorMessage: raw.errorMessage,
           contentLength: contentLengthOf(m.content),
+          historical: true,
         });
+        const cancelled = interruptedSource !== null;
         const error = cancelled ? undefined : raw.errorMessage || raw.stopReason === "error" ? (raw.errorMessage ?? "模型返回错误") : undefined;
         chatMessages.push({
           id: m.id ?? `hist-${chatMessages.length}`,
@@ -844,6 +866,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
           blocks: blocksFromContent(m.content),
           error,
           interrupted: cancelled || undefined,
+          interruptedBy: interruptedSource ?? undefined,
         });
       } else if (m.role === "toolResult") {
         toolResults.push(m as ToolResultLike);
@@ -1052,6 +1075,9 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     }
     if (type === "compaction_start") {
       const reason = event.reason === "manual" ? "手动" : event.reason === "overflow" ? "上下文溢出" : "接近上限";
+      // 留痕：界面能看到「压缩完成」，但看不到**谁触发**、before/after 多少、窗口信念是多少。
+      // 少了这行，事后只能去翻会话文件反推（2026-10-13 就是这么干的）。
+      logCompaction(`start tab=${tabId} reason=${String(event.reason ?? "?")} note=${reason} contextTokens=${st.contextTokens ?? "?"}`);
       const tokens = st.contextTokens;
       patch({
         compacting: true,
@@ -1084,6 +1110,9 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       const failed = !!(event.errorMessage && !event.aborted);
       const aborted = !!event.aborted;
       const reason = event.reason === "manual" || event.reason === "threshold" || event.reason === "overflow" ? event.reason : undefined;
+      logCompaction(
+        `end tab=${tabId} reason=${reason ?? "?"} before=${result?.tokensBefore ?? "?"} after=${result?.estimatedTokensAfter ?? "?"} failed=${failed} aborted=${aborted}${event.errorMessage ? ` error=${String(event.errorMessage).slice(0, 80)}` : ""}`,
+      );
       patch({
         compacting: false,
         compactionNote: undefined,
@@ -1261,12 +1290,17 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // `stopReason: "error"` + "This operation was aborted" (verified in a real
       // session file), so without this check pressing 停止 painted a red
       // "⚠ 模型错误" over a turn the user had cancelled on purpose.
-      const cancelled = isCancelledTurnMessage({
+      // 实时路径有 `abortRequestedAt` 可依，所以能判准：我们**没**请求过停止时，
+      // 「This operation was aborted」这种通用措辞是**上游超时/断流**（pi 的
+      // `AbortSignal.timeout(15_000)` 抛的就是它），必须按失败显示 —— 不能再说成
+      // 「你中断了本轮」。真机反例见 docs/diagnosis/2026-10-13.md §十二。
+      const interruptedSource = cancellationSource({
         stopReason,
         errorMessage: errMsg,
         contentLength: contentLengthOf(m.content),
         abortRequestedAt: st.abortRequestedAt,
       });
+      const cancelled = interruptedSource !== null;
       const error = cancelled ? undefined : errMsg || stopReason === "error" ? (errMsg ?? "模型返回错误") : undefined;
       const blocks = blocksFromContent(m.content);
       // Attribute the event to the turn that produced it, never to "whatever is
@@ -1291,6 +1325,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
             blocks: blocks.length ? blocks : msgs[target]!.blocks,
             error,
             interrupted: cancelled ? true : msgs[target]!.interrupted,
+            interruptedBy: interruptedSource ?? msgs[target]!.interruptedBy,
           },
           // Everything after the target stays put: the aborted turn's bubble
           // keeps its place ABOVE the prompt the user sent next.
@@ -1309,9 +1344,24 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // the message marker may change. Relabelling the current turn "已停止"
       // would be a second lie in the same place.
       const stale = cancelled && owner !== st.turnSeq;
+      // 上游把这一轮掐断（`interruptedSource === "interrupted"` ⇒ **不是**用户按的，也不是
+      // Esc）：这一轮什么都没产出。把上一条 prompt 放回输入框，让「重试」只是一次回车 ——
+      // 不自动重发（那会偷偷花 token），也不把原因改写成「你中断了」。
+      // 依据：远程链路上实测 3.3% 的回合这样死掉（abort/timeout 292 次），且**与载荷大小无关**
+      // （分档失败率 3.2/2.2/3.5/3.3%），即链路问题、不是窗口或载荷问题。
+      // 见 docs/diagnosis/2026-10-13.md §十四。
+      // 条件不是「判成了 interrupted」，而是**「这一轮什么都没产出、又不是用户按的」**：
+      // 上游超时/断流按上一轮的决定要显示成真失败（`interruptedSource === null` + `error`），
+      // 而那种回合同样需要能一键重试 —— 挂在 `"interrupted"` 上就会漏掉最常见的那种。
+      const producedNothing = contentLengthOf(m.content) === 0;
+      const retryText =
+        interruptedSource !== "user" && producedNothing && (interruptedSource !== null || error !== undefined)
+          ? [...st.messages].reverse().find((x) => x.role === "user")?.blocks.find((b) => b.kind === "text")?.text
+          : undefined;
       patch({
         lastError: error,
         liveAssistantId: undefined,
+        ...(retryText && retryText.trim() ? { restoreInput: retryText } : {}),
         ...(cancelled ? { abortResolved: true } : {}),
         ...(cancelled && !stale
           ? {
