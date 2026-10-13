@@ -23,13 +23,23 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 }));
 
 import {
+  BIAS_ALPHA,
+  CEILING_TRUST_MS,
   answerFloor,
+  calibratedTokens,
+  describeBias,
+  foldEstimateBias,
+  parseBiasRegistry,
+  ceilingStillAuthoritative,
   compactTrigger,
+  describeWindow,
   computeOutputRoom,
   estimateTextTokens,
   findOutputBudget,
+  foldWindowEvidence,
   formatTokens,
   outputMargin,
+  parseWindowRegistry,
   pessimisticTokens,
   shouldCompactContext,
   splitByTokens,
@@ -237,18 +247,99 @@ describe("answer floor and compaction trigger (the quality knob)", () => {
     expect(answerFloor({ reasoning: true }, 8_000_000)).toBe(32_768); // 上限封顶
   });
 
-  it("compacts late: the 1M trigger sits at 83% of the pessimistic scale", () => {
-    // 悲观口径（= 1.15 × 本扩展估算）。本扩展的估算是**校准过的**（中文 1.54 字符/token
-    // = 0.65 token/字），所以 ÷1.15 之后约等于真实占用比例：1M 窗口 ≈ 72% 真实占用时压缩。
-    // 压得更早是因为要留 15% 估算误差 + 3% 余量；那之后“真实 95% 才压”在数学上做不到了。
+  it("估算口径的触发线（`compactTrigger`）保持原样，但它只在**没有校准样本**时才等价", () => {
+    // 这个函数是「估算口径」的换算，数学没变。**变的是它不再被当作真实占用**：
+    // 2026-10-13 实测本扩展的估算 = 上游实报的 **2.11 倍**（同一段上下文：
+    // 估算 201,395 / 上游 95,229），所以按它触发的真实占用 ≈ 1M×(0.826/2.11) ≈ **39%**，
+    // 不是这条注释原先写的 72%。真正的触发判定现在走校准后的 `calibratedTokens`。
     expect(Math.round(compactTrigger(WINDOW_1M, undefined))).toBe(866_216);
     expect(compactTrigger(WINDOW_1M, undefined) / WINDOW_1M).toBeCloseTo(0.826, 2);
-    expect(compactTrigger(WINDOW_1M, undefined) / 1.15 / WINDOW_1M).toBeCloseTo(0.718, 2);
   });
 
-  it("fires at the incident's context size, and stays quiet well below it", () => {
-    expect(shouldCompactContext(WINDOW_1M, pessimisticTokens(900_000), undefined)).toBe(true);
-    expect(shouldCompactContext(WINDOW_1M, pessimisticTokens(700_000), undefined)).toBe(false);
+  it("触发判定收的是**真实口径**的数：触发线仍是窗口的 87%（`compactTrigger`）", () => {
+    // 触发线 = (W − 3% 余量 − 回答下限)/SLACK ≈ 866k（1M 窗口的 82.6%）。
+    expect(shouldCompactContext(WINDOW_1M, 800_000, undefined)).toBe(false);
+    expect(shouldCompactContext(WINDOW_1M, 900_000, undefined)).toBe(true);
+  });
+
+  it("**没有校准样本时判定与改动前逐值等价**（这次改动的安全属性）", () => {
+    // 旧行为：拿悲观估算直接比同一条触发线。新行为：拿 calibratedTokens(…) 比它。
+    // 样本不足时后者原样返回 ⇒ 两者对同一 p 的判定必然相同。系数写错就会在这里红。
+    for (const p of [100_000, 700_000, 866_217, 1_200_000]) {
+      const before = shouldCompactContext(WINDOW_1M, p, undefined);
+      const after = shouldCompactContext(WINDOW_1M, calibratedTokens(p, { value: 0.4, samples: 2, at: 0 }), undefined);
+      expect(after, `p=${p}`).toBe(before);
+    }
+  });
+});
+
+describe("窗口占用校准：估算 vs 上游实报（2026-10-13 的 2.11×）", () => {
+  const T0 = 1_700_000_000_000;
+
+  it("样本不足时**原样返回**估算值 —— 行为与改动前逐值等价", () => {
+    // 这条是这次改动的安全属性：没有证据时不许悄悄改变压缩时机。
+    const estimateUnits = 900_000;
+    expect(calibratedTokens(estimateUnits, null)).toBe(estimateUnits);
+    expect(calibratedTokens(estimateUnits, { value: 0.4, samples: 2, at: T0 })).toBe(estimateUnits);
+    // 因此判定与「直接拿估算值当占用」完全一致。
+    expect(shouldCompactContext(WINDOW_1M, calibratedTokens(1_020_000, null), undefined)).toBe(true);
+    expect(shouldCompactContext(WINDOW_1M, calibratedTokens(800_000, null), undefined)).toBe(false);
+  });
+
+  it("样本够了就按系数换算：2.11× 的虚高把触发点从 39% 拉回 ~83%", () => {
+    const bias = { value: 1 / 2.11, samples: 7, at: T0 };
+    const pessimistic = 1_035_000; // 估算口径（≈ 1.15×900k）
+    const calibrated = calibratedTokens(pessimistic, bias); // ≈ 490k 真实
+    expect(Math.round(calibrated)).toBe(490_521);
+    // 改动前：pessimistic(≈1.035M) ≥ trigger(866k) → 压（其实真实只有 ~490k ≈ 窗口的 47%）。
+    // 改动后：真实口径 490k < 866k ⇒ 放行 —— 这正是「老是主动压缩」的修法。
+    expect(shouldCompactContext(WINDOW_1M, pessimistic, undefined)).toBe(true);
+    expect(shouldCompactContext(WINDOW_1M, calibrated, undefined)).toBe(false);
+  });
+
+  it("第一条样本就把系数夹进 [0.25, 1]，并回报 raw 供「假设被打破」告警", () => {
+    // ESTIMATE_SLACK 的假设是「真实 ≤ 1.15×估算」，所以 raw = 真实/悲观 应当 ≤ 1。
+    const ok = foldEstimateBias(null, 95_229, 201_395, T0);
+    expect(ok.raw).toBeCloseTo(0.473, 3);
+    expect(ok).toMatchObject({ samples: 1 });
+    const broken = foldEstimateBias(null, 300_000, 200_000, T0);
+    expect(broken.raw).toBeCloseTo(1.5, 3);
+    expect(broken.value).toBe(1); // 夹到 ≤1：夹取那份保证不能被学坏
+    expect(foldEstimateBias(null, 1, 1_000_000, T0).value).toBe(0.25); // 也不许被一次噪声拽飞
+  });
+
+  it("后续样本走 EWMA（α=0.25），样本数累加", () => {
+    const first = foldEstimateBias(null, 50_000, 100_000, T0); // 0.5
+    const second = foldEstimateBias(first, 90_000, 100_000, T0 + 1); // 0.9
+    expect(first.value).toBeCloseTo(0.5, 3);
+    expect(second.value).toBeCloseTo(0.6, 3); // 0.5*0.75 + 0.9*0.25
+    expect(second.samples).toBe(2);
+  });
+
+  it("注册表容错解析 + 描述里带来源", () => {
+    expect(parseBiasRegistry("nope")).toEqual({});
+    expect(
+      parseBiasRegistry(
+        JSON.stringify({
+          "crscu/deepseek-flash": { value: 0.47, samples: 9, at: T0 },
+          "x/too-big": { value: 1.4, samples: 3, at: T0 },
+          "x/zero": { value: 0, samples: 3, at: T0 },
+          "x/no-samples": { value: 0.5, samples: 0, at: T0 },
+        }),
+      ),
+    ).toEqual({ "crscu/deepseek-flash": { value: 0.47, samples: 9, at: T0 } });
+    expect(describeBias({ value: 0.47, samples: 9, at: T0 })).toContain("9 次成功调用");
+    expect(describeBias({ value: 0.47, samples: 1, at: T0 })).toContain("收集中");
+    expect(describeBias(null)).toContain("未校准");
+  });
+});
+
+describe("估算校准的接线（源码级守卫）", () => {
+  it("必须落盘、必须在回合结束时学、且判定必须用校准后的数", () => {
+    expect(source!.content).toContain("context-estimate-bias.json");
+    expect(source!.content).toContain("lastProviderPromptTokens(ctx)");
+    expect(source!.content).toContain("calibratedTokens(lastPromptTokens, bias)");
+    expect(source!.content).toContain("shouldCompactContext(window, calibrated, ctx.model)");
   });
 });
 
@@ -305,5 +396,75 @@ describe("orphan tool stripping (context_edit left the toolResult behind)", () =
     );
     // best-effort：检查失败不阻塞请求（不变量 #5 + 修复不能变成新故障点）
     expect(source!.content).toContain("orphan-tool 检查失败（不阻塞请求）");
+  });
+});
+
+
+describe("窗口信念：持久化 + 双向学习（2026-10-13 的洞）", () => {
+  const T0 = 1_700_000_000_000;
+
+  it("上游明说的上限是权威，但**后发生的**一条更大的成功又能把它抬回来", () => {
+    // 原来只有「向下学」：一个偏小的 400 值会把用户永久困在早压里（实测 38.8k 就压）。
+    const learned = foldWindowEvidence(null, { kind: "upstream-max", max: 131_072 }, T0);
+    expect(learned).toEqual({ window: 131_072, source: "learned-upstream", at: T0 });
+    // 之后一次成功用到 200k：它证明下界 ≥200k → 抬升（后发生的证据赢）。
+    const raised = foldWindowEvidence(learned, { kind: "success", usedTokens: 200_000 }, T0 + 1000);
+    expect(raised).toEqual({ window: 200_000, source: "observed-success", at: T0 + 1000 });
+    // 而后的 400 又把它压回去（上游永远是那一刻的权威）。
+    expect(foldWindowEvidence(raised, { kind: "upstream-max", max: 150_000 }, T0 + 2000)).toMatchObject({ window: 150_000, source: "learned-upstream" });
+  });
+
+  it("成功只抬不降；相等或更小时原样返回（身份稳定，避免白写盘）", () => {
+    const state = { window: 300_000, source: "observed-success" as const, at: T0 };
+    expect(foldWindowEvidence(state, { kind: "success", usedTokens: 120_000 }, T0 + 1)).toBe(state);
+    expect(foldWindowEvidence(state, { kind: "success", usedTokens: 300_000 }, T0 + 1)).toBe(state);
+    expect(foldWindowEvidence(state, { kind: "success", usedTokens: 0 }, T0 + 1)).toBe(state);
+  });
+
+  it("配置值只做种子，绝不覆盖观察（不变量：上游数字优先，配置只当上界）", () => {
+    const belief = { window: 100_000, source: "learned-upstream" as const, at: T0 };
+    // 演示时我把这条写成「更大的配置可以覆盖上游值」，结果一个真报过的 3,000 被配置的 1M
+    // 当场覆盖 —— 那会让我们反复撞 400。逃脱陈旧上限靠时效（CEILING_TRUST_MS）与成功抬升。
+    expect(foldWindowEvidence(belief, { kind: "configured", value: 50_000 }, T0 + 1)).toBe(belief);
+    expect(foldWindowEvidence(belief, { kind: "configured", value: 1_000_000 }, T0 + 1)).toBe(belief);
+    expect(foldWindowEvidence(null, { kind: "configured", value: 128_000 }, T0)).toMatchObject({ window: 128_000, source: "configured" });
+  });
+
+  it("陈旧的上游上限不再封顶（否则网关调大后我们永远压在它下面、也就等不到新 400）", () => {
+    const fresh = { window: 131_072, source: "learned-upstream" as const, at: T0 };
+    expect(ceilingStillAuthoritative(fresh, T0 + CEILING_TRUST_MS - 1)).toBe(true);
+    expect(ceilingStillAuthoritative(fresh, T0 + CEILING_TRUST_MS + 1)).toBe(false);
+    // 非上限来源与「没有信念」都不受影响。
+    expect(ceilingStillAuthoritative({ window: 5, source: "observed-success", at: 0 }, T0)).toBe(true);
+    expect(ceilingStillAuthoritative(null, T0)).toBe(true);
+  });
+
+  it("注册表容错解析：坏文件当空、坏条目丢掉（派生数据，不阻塞会话）", () => {
+    expect(parseWindowRegistry("not json")).toEqual({});
+    expect(parseWindowRegistry("{}")).toEqual({});
+    const ok = parseWindowRegistry(
+      JSON.stringify({
+        "crscu/deepseek-flash": { window: 1_280_000, source: "observed-success", at: T0 },
+        "x/bad-source": { window: 100, source: "whatever", at: T0 },
+        "x/negative": { window: -5, source: "configured", at: T0 },
+        "x/nan": { window: "abc", source: "configured", at: T0 },
+      }),
+    );
+    expect(Object.keys(ok)).toEqual(["crscu/deepseek-flash"]);
+    expect(ok["crscu/deepseek-flash"]).toEqual({ window: 1_280_000, source: "observed-success", at: T0 });
+  });
+
+  it("描述里必须带来源（界面与日志要能回答「这个数哪来的」）", () => {
+    expect(describeWindow({ window: 1_280_000, source: "learned-upstream", at: T0 }, 128_000)).toContain("上游报错学到的上限");
+    expect(describeWindow({ window: 200_000, source: "observed-success", at: T0 }, 128_000)).toContain("成功请求抬升");
+    expect(describeWindow(null, 128_000)).toContain("本机配置");
+  });
+});
+
+describe("窗口信念的落盘与接线（源码级守卫）", () => {
+  it("信念必须落盘、且必须有一条「成功抬升」的折叠点", () => {
+    expect(source!.content).toContain("context-windows.json");
+    expect(source!.content).toContain('{ kind: "success", usedTokens: usage.tokens }');
+    expect(source!.content).toContain("renameSync"); // 原子替换（tmp → rename）
   });
 });

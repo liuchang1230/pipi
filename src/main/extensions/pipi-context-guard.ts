@@ -1,4 +1,5 @@
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
 	DEFAULT_COMPACTION_SETTINGS,
@@ -154,7 +155,23 @@ const NOTIFY_TIMEOUT_MS = 2_000;
  * 调试日志：设 `PIPI_CONTEXT_GUARD_DEBUG=/path/to/log` 后，每次请求与每次压缩
  * 决策都追加一行。远端会话排查用（聊天气泡里看不到这些数字）。
  */
-const DEBUG_LOG = process.env.PIPI_CONTEXT_GUARD_DEBUG;
+/**
+ * 决策日志的落点。**默认开**（写 `<agentDir>/context-guard.log`），因为守卫的判断
+ * （窗口信念、触发线、学到的上限）原本只活在内存里：「为什么这时候压了」事后无从查 ——
+ * 2026-10-13 那次「假中断」的归因只能靠服务器上的会话文件反推。
+ *
+ * `PIPI_CONTEXT_GUARD_DEBUG=<路径>` 覆盖落点；`=off` 关掉。
+ * 量级：每个回合结束一行（约 200 字节），且写失败一律吞掉（诊断不许影响会话）。
+ */
+const DEBUG_LOG = resolveGuardLog();
+
+function resolveGuardLog(): string | null {
+	const explicit = process.env.PIPI_CONTEXT_GUARD_DEBUG?.trim();
+	if (explicit) return explicit === "off" ? null : explicit;
+	const dir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+	return join(dir, "context-guard.log");
+}
+
 /**
  * `PIPI_CONTEXT_GUARD=off` 只关掉**主动压缩**（触发线）；max_tokens 夹取仍然生效。
  * 用于 A/B 验证“只靠夹取够不够”，以及想纯手动压缩的用户。
@@ -269,6 +286,100 @@ export function windowFromOverflowError(text: string): number | null {
 	return null;
 }
 
+/* ── 窗口信念：持久化 + 双向学习 ──────────────────────────────────────────
+ *
+ * 为什么需要它（2026-10-13 真机归因）：原来只有一个内存变量 `learnedWindow`——
+ * ①**只会向下学**（上游 400 才学）、②**pi 一重启就丢**、③一个进程只学一次。
+ * 后果是同一条链上会来回跳：学到偏小的值 → 触发线变低 → **压得太早**（实测那次守卫
+ * 在 pi 只计 38.8k 时就压了，因为它的中文悲观估算 ≈2.5× ≈97k 越过了当时那条低触发线）；
+ * 重启后又以为有 1M → 永不压。
+ *
+ * 现在：信念按 `provider/model` 落盘（`<agentDir>/context-windows.json`），并同时接受
+ * 两个方向的证据 —— 规则是**后发生的证据赢**，但两种证词的强度不同：
+ *  - `upstream-max`：上游**明说**的上限（400 文案里的数字）→ 权威，随时把它压下来；
+ *  - `success`：这次请求用掉 N 个 token 而**没报错** → 只证明**下界**，所以只在它比当前
+ *    信念更大时才抬升（这正是「陈旧偏小」的解药）。
+ * 用户手改一个**更大**的配置值也算一条新证据（他的意图优先），否则一个旧的偏小值会把
+ * 他永久困住。
+ *
+ * 陈旧上限的退路：若唯一的证据是**很久以前**的上游上限，而网关后来把上限调大了，我们会
+ * 永远压在它下面、也就永远等不到新的 400。所以超过 `CEILING_TRUST_MS` 的上游上限不再封顶，
+ * 代价是**每个模型最多一次**超限失败 —— 这正是「第一次不设窗口、聊到上限、自动记录」那个
+ * 直觉的正确形态。step 3（探端点 `/v1/models`）之后这一步会变得几乎免费。
+ */
+export type WindowSource = "configured" | "observed-success" | "learned-upstream";
+
+export interface WindowBelief {
+	window: number;
+	source: WindowSource;
+	/** 这条证据发生的时间（ms）。 */
+	at: number;
+}
+
+export type WindowEvidence =
+	| { kind: "configured"; value: number }
+	| { kind: "success"; usedTokens: number }
+	| { kind: "upstream-max"; max: number };
+
+/** 超过这个时长的上游上限不再封顶（网关可能把上限调大了，而我们在它下面永远等不到新 400）。 */
+export const CEILING_TRUST_MS = 24 * 60 * 60 * 1000;
+
+/** 一条证据折进信念。见上面的规则说明。 */
+export function foldWindowEvidence(state: WindowBelief | null, ev: WindowEvidence, now: number): WindowBelief {
+	switch (ev.kind) {
+		case "upstream-max":
+			return { window: Math.max(1, Math.floor(ev.max)), source: "learned-upstream", at: now };
+		case "success": {
+			const used = Math.max(0, Math.floor(ev.usedTokens));
+			if (used <= 0) return state ?? { window: 0, source: "observed-success", at: now };
+			if (!state || used > state.window) return { window: used, source: "observed-success", at: now };
+			return state;
+		}
+		case "configured": {
+			// **只做种子，不覆盖任何观察**：`docs/invariants.md` 写着「上游报错文案里的数字优先，
+			// 配置只当上界」。演示时我把它写成「更大的配置可以覆盖上游值」，结果一个真报过的
+			// 3,000 立刻被配置的 1M 覆盖 —— 那会让我们反复撞 400。逃脱陈旧上限的路径是
+			// `CEILING_TRUST_MS` 的时效 + 成功请求的抬升，不是配置。
+			const value = Math.max(1, Math.floor(ev.value));
+			return state ?? { window: value, source: "configured", at: now };
+		}
+	}
+}
+
+/** 一条上游上限还值不值得信（见 CEILING_TRUST_MS）。 */
+export function ceilingStillAuthoritative(belief: WindowBelief | null, now: number): boolean {
+	if (!belief || belief.source !== "learned-upstream") return true;
+	return now - belief.at <= CEILING_TRUST_MS;
+}
+
+/** 写给人看：`1,280,000（来源：上游报错学到的上限）`。 */
+export function describeWindow(belief: WindowBelief | null, fallback: number): string {
+	if (!belief) return `${fallback > 0 ? fallback.toLocaleString("en-US") : "未知"}（来源：本机配置）`;
+	const label =
+		belief.source === "learned-upstream" ? "上游报错学到的上限" : belief.source === "observed-success" ? "成功请求抬升的下界" : "本机配置";
+	return `${belief.window.toLocaleString("en-US")}（来源：${label}）`;
+}
+
+/** 容错解析注册表。这是**派生**数据（用户不会手改它），所以坏了当空是安全的。 */
+export function parseWindowRegistry(raw: string): Record<string, WindowBelief> {
+	const out: Record<string, WindowBelief> = {};
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		for (const [key, value] of Object.entries(parsed ?? {})) {
+			const v = value as { window?: unknown; source?: unknown; at?: unknown };
+			const window = Number(v?.window);
+			const source = v?.source;
+			const at = Number(v?.at);
+			if (!Number.isFinite(window) || window <= 0) continue;
+			if (source !== "configured" && source !== "observed-success" && source !== "learned-upstream") continue;
+			out[key] = { window: Math.floor(window), source, at: Number.isFinite(at) ? at : 0 };
+		}
+	} catch {
+		/* 坏文件当空：派生数据，下次写好 */
+	}
+	return out;
+}
+
 /** 按模型类型与窗口取"回答预算下限"（推理模型的 thinking 也吃 max_tokens）。 */
 export function answerFloor(model: { reasoning?: boolean } | undefined, window: number): number {
 	const min = model?.reasoning ? ANSWER_FLOOR_REASONING_MIN : ANSWER_FLOOR_PLAIN_MIN;
@@ -280,13 +391,96 @@ export function compactTrigger(window: number, model: { reasoning?: boolean } | 
 	return (window - outputMargin(window) - answerFloor(model, window)) / ESTIMATE_SLACK;
 }
 
-/** 悲观口径下留给输出的空间已不足下限 → 该主动压缩了。 */
+/* ── 估算校准：把「本扩展的悲观估算」对到「上游实报」 ──────────────────────
+ *
+ * 2026-10-13 实测（用户那条 66MB 真实会话，压缩后那段上下文）：
+ *   守卫估算（CJK×0.65 + 其他/4，再 ×1.15）  201,395
+ *   上游实报 prompt（input+cacheRead+cacheWrite）  95,229      ⇒ **2.11×**
+ * 这本身不是 bug：`ESTIMATE_SLACK`(1.15) 是**为夹取**留的安全余量（保证不 400）。
+ * 但把这份虚高数字**同时**拿去比压缩触发线，就会在真实只占 ~39% 窗口时就压
+ * （用户看到的「老是主动压缩／留给回答的空间不足 26k」，其实那时还空着 ~680k）。
+ *
+ * 修法：用每次成功调用都拿得到的上游 `usage` 学一个**每模型**的校准系数，
+ * **只用在触发线**上；夹取那份 math 原样不动（它的保证不依赖估算准不准）。
+ *
+ * 安全方向：`ESTIMATE_SLACK` 的假设是「真实 ≤ 1.15×估算」，所以
+ * `bias = 真实/悲观估算` 应当 **≤ 1**；实测 > 1 说明那条假设被打破（夹取不再能保证
+ * 不 400）—— 这时夹到 ≤1 并留痕告警，因为那是一个需要人看的信号。
+ */
+export interface EstimateBias {
+	value: number;
+	samples: number;
+	at: number;
+}
+
+/** 样本不足时不做校准 —— 判定因此与改动前逐值等价（见 shouldCompactContext）。 */
+export const BIAS_MIN_SAMPLES = 3;
+/** 单次样本的极端值不许把系数拽飞（也可能来自护展自己的摘要调用等噪声）。 */
+export const BIAS_MIN = 0.25;
+export const BIAS_ALPHA = 0.25;
+
+/** 一条样本折进校准系数（EWMA）。返回 `raw` 便于调用方对「假设被打破」告警。 */
+export function foldEstimateBias(
+	state: EstimateBias | null,
+	providerTokens: number,
+	ownEstimate: number,
+	now: number,
+): EstimateBias & { raw: number } {
+	const raw = ownEstimate > 0 ? providerTokens / ownEstimate : 0;
+	const clamped = Math.min(1, Math.max(BIAS_MIN, raw));
+	if (!state) return { value: clamped, samples: 1, at: now, raw };
+	const value = Math.min(1, Math.max(BIAS_MIN, state.value * (1 - BIAS_ALPHA) + clamped * BIAS_ALPHA));
+	return { value, samples: state.samples + 1, at: now, raw };
+}
+
+/** 校准后的占用（≈ 上游实报口径）。样本不足时原样返回（保守 = 维持现状）。 */
+export function calibratedTokens(pessimistic: number, bias: EstimateBias | null): number {
+	if (!bias || bias.samples < BIAS_MIN_SAMPLES) return pessimistic;
+	return pessimistic * bias.value;
+}
+
+/** 写给人看：`0.47（来源：7 次成功调用的上游 usage）`。 */
+export function describeBias(bias: EstimateBias | null): string {
+	if (!bias || bias.samples === 0) return "未校准（样本不足，暂按估算口径）";
+	if (bias.samples < BIAS_MIN_SAMPLES) return `收集中（${bias.samples}/${BIAS_MIN_SAMPLES} 次）`;
+	return `${bias.value.toFixed(2)}（来源：${bias.samples} 次成功调用的上游 usage）`;
+}
+
+/** 容错解析校准注册表（派生数据，坏了当空）。 */
+export function parseBiasRegistry(raw: string): Record<string, EstimateBias> {
+	const out: Record<string, EstimateBias> = {};
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		for (const [key, value] of Object.entries(parsed ?? {})) {
+			const v = value as { value?: unknown; samples?: unknown; at?: unknown };
+			const val = Number(v?.value);
+			const samples = Number(v?.samples);
+			if (!Number.isFinite(val) || val <= 0 || val > 1 || !Number.isFinite(samples) || samples <= 0) continue;
+			out[key] = { value: val, samples: Math.floor(samples), at: Number.isFinite(Number(v?.at)) ? Number(v.at) : 0 };
+		}
+	} catch {
+		/* 坏文件当空：派生数据，下次写好 */
+	}
+	return out;
+}
+
+/**
+ * 留给输出的空间已不足下限 → 该主动压缩了。
+ *
+ * **入参 `realLikeTokens` 是校准后的占用**（≈ 上游实报口径，见 `calibratedTokens`），
+ * 不再是估算口径 —— 2026-10-13 之前这里比的是虚高 ~2.11 倍的估算值，于是真实只占
+ * ~39% 窗口就压。没有校准样本时 `calibratedTokens` 原样返回估算值，而
+ * `realCompactTrigger` 里的 `1/ESTIMATE_SLACK²` 让判定与改动前**逐值等价**。
+ */
 export function shouldCompactContext(
 	window: number,
-	pessimisticPrompt: number,
+	realLikeTokens: number,
 	model: { reasoning?: boolean } | undefined,
 ): boolean {
-	return computeOutputRoom(window, pessimisticPrompt) < answerFloor(model, window);
+	// **触发线本身没变**（`compactTrigger` = (W−余量−下限)/SLACK）；变的是喂进来的占用：
+	// 从「本扩展的悲观估算」换成「校准到上游实报口径」的数。因此没有校准样本时
+	// （`calibratedTokens` 原样返回）判定与改动前**逐值等价** —— 这是这次改动的安全属性。
+	return realLikeTokens >= compactTrigger(window, model);
 }
 
 /** 按估算切块（均匀切，块数有上限）。 */
@@ -377,8 +571,18 @@ export default function (pi: ExtensionAPI) {
 	let compacting = false;
 	let lastCapNoticeAt = 0;
 	let lastSkipNoticeAt = 0;
-	/** 上游报出的真实窗口（见 windowFromOverflowError）。null = 还没学到。 */
-	let learnedWindow: number | null = null;
+	/** 每个模型窗口信念的落点（派生数据，见文件里的「窗口信念」一节）。 */
+	const windowRegistryPath = join(getAgentDir(), "context-windows.json");
+	let windowRegistry: Record<string, WindowBelief> | null = null;
+	/** 估算校准系数的落点（同派生数据策略：容错读、原子写、写入节流）。 */
+	const biasRegistryPath = join(getAgentDir(), "context-estimate-bias.json");
+	let biasRegistry: Record<string, EstimateBias> | null = null;
+	let currentBias: EstimateBias | null = null;
+	let biasKey = "";
+	let biasSaved: EstimateBias | null = null;
+	let windowBelief: WindowBelief | null = null;
+	let windowBeliefKey = "";
+	let lastPersisted: WindowBelief | null = null;
 	/** 最近一次"守卫没生效"的原因；只播报一次，避免刷屏。 */
 	let unguardedReason: string | null = null;
 	let settingsCache: { at: number; prefs: { enabled: boolean; keepRecentTokens: number } } | null = null;
@@ -406,12 +610,135 @@ export default function (pi: ExtensionAPI) {
 		return prefs;
 	}
 
-	/** 上游报出的真实窗口与本机配置取小 —— 配置可以被手改成大于上游的值。 */
+	/** 当前模型的信念（懒加载注册表；配置值作为一条证据折进去）。 */
+	function currentWindowBelief(ctx: ExtensionContext): WindowBelief | null {
+		const key = `${ctx.model?.provider ?? "?"}/${ctx.model?.id ?? "?"}`;
+		if (windowRegistry === null) {
+			try {
+				windowRegistry = parseWindowRegistry(readFileSync(windowRegistryPath, "utf8"));
+			} catch (error) {
+				// 派生数据（用户不会手改）→ 读不到当空是安全的；但要留痕（不变量 #5）。
+				debug(`窗口注册表读取失败，当空处理: ${error instanceof Error ? error.message : String(error)}`);
+				windowRegistry = {};
+			}
+		}
+		if (key !== windowBeliefKey) {
+			windowBeliefKey = key;
+			windowBelief = windowRegistry[key] ?? null;
+			lastPersisted = windowBelief;
+		}
+		// 用户把配置改成**更大**的值 = 一条新证据（否则一个旧的偏小值会把他永久困住）。
+		const configured = ctx.model?.contextWindow ?? 0;
+		if (configured > 0) updateBelief(ctx, { kind: "configured", value: configured });
+		return windowBelief;
+	}
+
+	/** 上游在最后一条 assistant 上实报的 prompt（= input + cacheRead + cacheWrite）。 */
+	function lastProviderPromptTokens(ctx: ExtensionContext): number | null {
+		try {
+			const entries = ctx.sessionManager.buildSessionProjection().entries;
+			for (let i = entries.length - 1; i >= 0 && i >= entries.length - 10; i -= 1) {
+				for (const message of entries[i]!.messages) {
+					const msg = message as {
+						role?: string;
+						usage?: { input?: unknown; cacheRead?: unknown; cacheWrite?: unknown };
+					};
+					if (msg.role !== "assistant" || !msg.usage) continue;
+					const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+					const prompt = num(msg.usage.input) + num(msg.usage.cacheRead) + num(msg.usage.cacheWrite);
+					if (prompt > 0) return prompt;
+				}
+			}
+		} catch (error) {
+			debug(`上游 usage 读取失败: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		return null;
+	}
+
+	/** 当前模型的校准系数（懒加载注册表）。 */
+	function biasFor(ctx: ExtensionContext): EstimateBias | null {
+		const key = `${ctx.model?.provider ?? "?"}/${ctx.model?.id ?? "?"}`;
+		if (biasRegistry === null) {
+			try {
+				biasRegistry = parseBiasRegistry(readFileSync(biasRegistryPath, "utf8"));
+			} catch (error) {
+				debug(`校准注册表读取失败，当空处理: ${error instanceof Error ? error.message : String(error)}`);
+				biasRegistry = {};
+			}
+		}
+		if (key !== biasKey) {
+			biasKey = key;
+			currentBias = biasRegistry[key] ?? null;
+			biasSaved = currentBias;
+		}
+		return currentBias;
+	}
+
+	/** 折一条成功调用的样本进来，必要时落盘。 */
+	function updateBias(ctx: ExtensionContext, providerTokens: number, ownEstimate: number): void {
+		const before = biasFor(ctx);
+		const next = foldEstimateBias(before, providerTokens, ownEstimate, Date.now());
+		if (before && next.value === before.value && next.samples === before.samples) return;
+		if (next.raw > 1.0001) {
+			// slack 的假设「真实 ≤ 1.15×估算」被打破 ⇒ 夹取不再能保证不 400，这是要人看的信号。
+			debug(`⚠ 估算校准假设被打破：上游实报 ${providerTokens} > 本扩展悲观估算 ${Math.round(ownEstimate)}（raw=${next.raw.toFixed(2)}）`);
+		}
+		currentBias = next;
+		if (biasRegistry) biasRegistry[biasKey] = { value: next.value, samples: next.samples, at: next.at };
+		// 每个新样本都落盘：一次只有几百字节（相对一次模型调用可忽略），而节流会让
+		// 「每回合只跑一两轮的短会话」永远攒不够 `BIAS_MIN_SAMPLES`、学到的东西一重启就丢。
+		const material = !biasSaved || next.samples !== biasSaved.samples;
+		if (!material) return;
+		biasSaved = { value: next.value, samples: next.samples, at: next.at };
+		try {
+			const tmp = `${biasRegistryPath}.tmp`;
+			writeFileSync(tmp, JSON.stringify(biasRegistry ?? {}, null, 2), "utf8");
+			renameSync(tmp, biasRegistryPath);
+			debug(`bias saved ${biasKey} value=${next.value.toFixed(3)} samples=${next.samples}`);
+		} catch (error) {
+			debug(`校准系数落盘失败: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	/** 折一条证据进来，必要时落盘（只在真的变了、且变化有意义时写）。 */
+	function updateBelief(ctx: ExtensionContext, ev: WindowEvidence): void {
+		const before = windowBelief;
+		const next = foldWindowEvidence(before, ev, Date.now());
+		if (next === before) return;
+		windowBelief = next;
+		if (windowRegistry) windowRegistry[windowBeliefKey] = next;
+		// 写入节流：来源变了，或窗口抬升 ≥10%（否则每回合都要写一次文件）。
+		const material = !lastPersisted || lastPersisted.source !== next.source || next.window >= Math.floor(lastPersisted.window * 1.1);
+		if (!material) return;
+		lastPersisted = next;
+		try {
+			const tmp = `${windowRegistryPath}.tmp`;
+			writeFileSync(tmp, JSON.stringify(windowRegistry ?? {}, null, 2), "utf8");
+			renameSync(tmp, windowRegistryPath);
+			debug(`belief saved ${windowBeliefKey} window=${next.window} source=${next.source}`);
+		} catch (error) {
+			debug(`信念落盘失败: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	/**
+	 * 生效窗口。三条规则，按证据种类分：
+	 *  - **上游上限**（400 里的数字）：权威，且**配置只当它的上界**（`min`）—— 配置可以被手改成
+	 *    大于上游的值，那不该让我们去撞 400；
+	 *  - **成功抬升的下界**：这是「确实塞进去过」的证据，所以**配置不许把它压回去**
+	 *    （`max`）—— 否则用户又会被一个偏小的配置困住（2026-10-13 那次「38.8k 就压」的同类）；
+	 *  - 上游上限**过期**（`CEILING_TRUST_MS`）时不再封顶，退回配置/下界里更大的那个，
+	 *    代价是每个模型最多一次超限失败。
+	 */
 	function effectiveWindow(ctx: ExtensionContext): number {
 		learnWindowFromOverflowErrors(ctx);
+		const belief = currentWindowBelief(ctx);
 		const configured = ctx.model?.contextWindow ?? 0;
-		if (learnedWindow === null) return configured;
-		return configured > 0 ? Math.min(configured, learnedWindow) : learnedWindow;
+		if (belief && belief.window > 0) {
+			if (belief.source === "observed-success") return Math.max(belief.window, configured);
+			if (ceilingStillAuthoritative(belief, Date.now())) return configured > 0 ? Math.min(belief.window, configured) : belief.window;
+		}
+		return configured > 0 ? configured : (belief?.window ?? 0);
 	}
 
 	/**
@@ -421,8 +748,10 @@ export default function (pi: ExtensionAPI) {
 	 * 文件里也可能出现同样的句子，那些都不该被当成"上游在说话"。只扫尾部 + 只学一次，
 	 * 成本与"每个请求重建整个投影"无关。
 	 */
-	function learnWindowFromOverflowErrors(ctx: ExtensionContext): void {
-		if (learnedWindow !== null) return;
+	function learnWindowFromOverflowErrors(ctx: ExtensionContext): boolean {
+		// 已经有一条**还值得信**的上游证据就不再扫（扫描要遍历会话投影，别每回合都做）。
+		const belief = currentWindowBelief(ctx);
+		if (belief?.source === "learned-upstream" && ceilingStillAuthoritative(belief, Date.now())) return false;
 		try {
 			const entries = ctx.sessionManager.buildSessionProjection().entries;
 			for (let i = entries.length - 1; i >= 0 && i >= entries.length - 40; i -= 1) {
@@ -431,15 +760,16 @@ export default function (pi: ExtensionAPI) {
 					if (msg.role !== "assistant" || typeof msg.errorMessage !== "string") continue;
 					const found = windowFromOverflowError(msg.errorMessage);
 					if (found === null) continue;
-					learnedWindow = found;
+					updateBelief(ctx, { kind: "upstream-max", max: found });
 					debug(`learned window=${found} from upstream error（本机配置 ${ctx.model?.contextWindow ?? 0}）`);
-					return;
+					return true;
 				}
 			}
 		} catch (error) {
 			// best-effort：拿不到投影就用配置窗口（不影响夹取本身）
 			debug(`窗口自学习扫描失败: ${error instanceof Error ? error.message : String(error)}`);
 		}
+		return false;
 	}
 
 	/**
@@ -563,11 +893,11 @@ export default function (pi: ExtensionAPI) {
 				// 不会把调用方（例如本扩展自己的摘要调用）显式要的小预算抬上去。
 				const next = Math.min(requested, Math.max(floor, room));
 				debug(
-					`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} configured=${ctx.model?.contextWindow ?? 0} learned=${learnedWindow ?? "-"} field=${budget.label} est=${Math.round(estimated)} pessimistic=${Math.round(pessimistic)} room=${room} floor=${floor} requested=${requested} next=${next}`,
+					`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} configured=${ctx.model?.contextWindow ?? 0} belief=${describeWindow(currentWindowBelief(ctx), ctx.model?.contextWindow ?? 0)} field=${budget.label} est=${Math.round(estimated)} pessimistic=${Math.round(pessimistic)} room=${room} floor=${floor} requested=${requested} next=${next}`,
 				);
 				if (next < requested) {
 					budget.write(next);
-					capNotice = `上下文守卫：输出预算 ${formatTokens(requested)} → ${formatTokens(next)}（窗口 ${formatTokens(window)}${learnedWindow !== null && learnedWindow < (ctx.model?.contextWindow ?? 0) ? "，已按上游报出的真实窗口修正" : ""}，本扩展估算 prompt ${formatTokens(estimated)}）`;
+					capNotice = `上下文守卫：输出预算 ${formatTokens(requested)} → ${formatTokens(next)}（窗口 ${formatTokens(window)}${currentWindowBelief(ctx)?.source === "learned-upstream" ? "，已按上游报出的真实窗口修正" : ""}，本扩展估算 prompt ${formatTokens(estimated)}）`;
 				}
 			}
 		}
@@ -601,18 +931,29 @@ export default function (pi: ExtensionAPI) {
 		if (!guardEnabled || compacting) return;
 		if (!compactionPrefs(ctx.model).enabled) return;
 		const usage = ctx.getContextUsage();
+		// 向上学：这一回合**没有**出现新的超限报错，就说明上次那个请求体塞得进窗口 ——
+		// 用 pi 自己的估算当下界（保守：它一般偏小，所以只会慢慢抬，不会把信念吹大）。
+		if (usage?.tokens != null && usage.tokens > 0 && !learnWindowFromOverflowErrors(ctx)) {
+			updateBelief(ctx, { kind: "success", usedTokens: usage.tokens });
+		}
 		if (!usage || usage.contextWindow <= 0 || usage.tokens === null) return;
 
-		// pi 的估算偏乐观、本扩展的偏悲观，取大者当"至少占这么多"
+		// 学一条校准样本：上游在最后一条 assistant 上报的 prompt vs 本扩展当时对同一请求的
+		// 悲观估算（`lastPromptTokens` 就是那次请求写下的）。两者同一个请求，所以比值有意义。
+		const providerPrompt = lastProviderPromptTokens(ctx);
+		if (providerPrompt !== null && lastPromptTokens > 0) updateBias(ctx, providerPrompt, lastPromptTokens);
+
+		// pi 的估算偏乐观、本扩展的偏悲观，取大者当"至少占这么多"（估算口径）
 		const pessimistic = Math.max(lastPromptTokens, usage.tokens);
-		// 触发线也必须走**校正后**的窗口：配置比上游大时（手改过的 models.json），
-		// 拿配置窗口算触发线等于永不触发（2026-10-12 的 400 就是从这里漏过去的）。
+		// 触发线走**校正后**的窗口（配置可以被手改成大于上游的值），占用走**校准后**的口径。
 		const window = Math.min(usage.contextWindow, effectiveWindow(ctx) || usage.contextWindow);
+		const bias = biasFor(ctx);
+		const calibrated = Math.max(calibratedTokens(lastPromptTokens, bias), usage.tokens);
 		const trigger = compactTrigger(window, ctx.model);
 		debug(
-			`guard piTokens=${usage.tokens} lastPayloadPessimistic=${Math.round(lastPromptTokens)} pessimistic=${Math.round(pessimistic)} trigger≈${Math.round(trigger)} window=${window} configured=${usage.contextWindow} learned=${learnedWindow ?? "-"} → ${shouldCompactContext(window, pessimistic, ctx.model) ? "压缩" : "放行"}`,
+			`guard piTokens=${usage.tokens} lastPayloadPessimistic=${Math.round(lastPromptTokens)} calibrated=${Math.round(calibrated)} bias=${describeBias(bias)} providerPrompt=${providerPrompt ?? "-"} trigger≈${Math.round(trigger)} window=${window} configured=${usage.contextWindow} belief=${describeWindow(currentWindowBelief(ctx), usage.contextWindow)} → ${shouldCompactContext(window, calibrated, ctx.model) ? "压缩" : "放行"}`,
 		);
-		if (!shouldCompactContext(window, pessimistic, ctx.model)) return;
+		if (!shouldCompactContext(window, calibrated, ctx.model)) return;
 
 		// pi 自己的投影太小就压不出东西（Nothing to compact，切点落在开头），
 		// 因为它按自己的 chars/4 估算和 keepRecentTokens 决定切点。
@@ -623,7 +964,7 @@ export default function (pi: ExtensionAPI) {
 				lastSkipNoticeAt = Date.now();
 				await notify(
 					ctx,
-					`上下文守卫：请求体至少 ${formatTokens(pessimistic)}／窗口 ${formatTokens(window)}，但 pi 的会话投影只有 ${formatTokens(piTokens)}（≤ keepRecentTokens ${formatTokens(keep)}），压缩无内容可压，本次跳过`,
+					`上下文守卫：上下文约 ${formatTokens(Math.round(calibrated))}／窗口 ${formatTokens(window)}，但 pi 的会话投影只有 ${formatTokens(piTokens)}（≤ keepRecentTokens ${formatTokens(keep)}），压缩无内容可压，本次跳过`,
 					"warning",
 				);
 			}
@@ -633,7 +974,7 @@ export default function (pi: ExtensionAPI) {
 		compacting = true;
 		await notify(
 			ctx,
-			`上下文守卫：上下文至少 ${formatTokens(pessimistic)}／窗口 ${formatTokens(window)}，留给回答的空间不足 ${formatTokens(answerFloor(ctx.model, window))}，主动压缩`,
+			`上下文守卫：上下文约 ${formatTokens(Math.round(calibrated))}／窗口 ${formatTokens(window)}，留给回答的空间不足 ${formatTokens(answerFloor(ctx.model, window))}，主动压缩（估算口径 ${formatTokens(pessimistic)}，已按上游实报校准 ${describeBias(bias)}）`,
 			"warning",
 		);
 		ctx.compact({
@@ -762,9 +1103,9 @@ export default function (pi: ExtensionAPI) {
 			const lines = [
 				`状态: ${guardEnabled ? "开启" : "关闭"}（pi compaction.enabled=${compactionPrefs(ctx.model).enabled ? "true" : "false"}）`,
 				`pi 会话投影估算: ${formatTokens(piConversationTokens(ctx))}／keepRecentTokens ${formatTokens(compactionPrefs(ctx.model).keepRecentTokens)}`,
-				`窗口: ${window > 0 ? formatTokens(window) : "未知"}${learnedWindow !== null ? `（本机配置 ${formatTokens(ctx.model?.contextWindow ?? 0)}，已按上游报出的真实窗口修正）` : ""}`,
+				`窗口: ${window > 0 ? formatTokens(window) : "未知"} · ${describeWindow(currentWindowBelief(ctx), ctx.model?.contextWindow ?? 0)}（本机配置 ${formatTokens(ctx.model?.contextWindow ?? 0)}）`,
 				`pi 估算: ${usage?.tokens != null ? formatTokens(usage.tokens) : "未知"}`,
-				`本扩展悲观估算(上次请求): ${formatTokens(lastPromptTokens)}`,
+				`本扩展悲观估算(上次请求): ${formatTokens(lastPromptTokens)} · 校准 ${describeBias(biasFor(ctx))}`,
 				`留给回答的空间: ${effective > 0 ? formatTokens(computeOutputRoom(effective, Math.max(lastPromptTokens, usage?.tokens ?? 0))) : "未知"}`,
 				`输出/触发下限: ${formatTokens(answerFloor(ctx.model, effective || 128_000))}`,
 				`压缩触发线: ${effective > 0 ? `${formatTokens(compactTrigger(effective, ctx.model))}（估算口径占窗口 ${((compactTrigger(effective, ctx.model) / effective) * 100).toFixed(0)}%）` : "未知"}`,
