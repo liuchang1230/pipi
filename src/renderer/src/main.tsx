@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { ensureThemeVars } from "./theme-vars";
+import { attachInteractionLag } from "./interaction-lag";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import App from "./App";
 import "./styles.css";
@@ -23,6 +24,17 @@ window.addEventListener("unhandledrejection", (e) => {
 
 // Inject the token-derived CSS variables before first paint.
 ensureThemeVars();
+
+// Renderer-side interaction latency → the same log file as the main-process lag
+// monitor, so "点了有延迟" is a number with a target on both sides of the IPC.
+// One line per 10s window, only when an interaction was actually slow.
+attachInteractionLag((_sample, line) => {
+  try {
+    window.api.debug.log(line, "warn");
+  } catch {
+    /* preload missing (tests) — diagnostics must never break the app */
+  }
+});
 
 // A render error anywhere below must never leave a blank window.
 createRoot(document.getElementById("root")!).render(
