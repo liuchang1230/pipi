@@ -2,7 +2,7 @@
 // "refresh caches after delete" invariant (the multi-project case is the one
 // that used to clobber with a stale snapshot).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useSessionsStore, sessionLabel, needsHydration, remoteSessionCacheKey, buildRemoteKey } from "../sessionsStore";
+import { useSessionsStore, sessionLabel, needsHydration, remoteSessionCacheKey, buildRemoteKey, withSessionName, withSessionNameInLists } from "../sessionsStore";
 import { useTabsStore } from "../tabsStore";
 import { useTreeStore } from "../treeStore";
 import { useRemoteStore } from "../remoteStore";
@@ -25,9 +25,11 @@ function makeApi(opts: { sessionList?: (cwd?: string) => Promise<SessionItem[]> 
       create: vi.fn(async () => "tab-1"),
       close: vi.fn(async () => true),
       activate: vi.fn(async () => true),
+      rpcRequest: vi.fn(async (): Promise<{ success: boolean; error?: string }> => ({ success: true })),
     },
     session: {
       delete: vi.fn(async () => ({ ok: true })),
+      rename: vi.fn(async () => ({ ok: true })),
       list: vi.fn(opts.sessionList ?? (async () => [])),
       listRemote: vi.fn(async () => ({ sessions: [] as SessionItem[], error: undefined, diagnostics: undefined })),
       setRemoteHydrationPaused: vi.fn(async () => true),
@@ -289,6 +291,70 @@ describe("toggleProject (explorer orchestration)", () => {
     const tabs = useTabsStore.getState();
     expect(tabs.isRemote).toBe(true);
     expect(tabs.remoteDir).toBe("/r");
+  });
+
+  it("collapsing a remote project is a disclosure action: the middle pane stays put", async () => {
+    // A project row's `tabId` is whatever tab of that connection sorted first
+    // (a WSL distro's first tab, an SSH server's connection tab or its first
+    // session). Activating it while COLLAPSING moved the reader onto a
+    // different session — the row was only ever asked to hide its own rows.
+    const api = makeApi();
+    useTabsStore.setState({
+      tabs: [
+        { id: "t-first", cwd: "/w/proj", title: "第一个会话", isRemote: true, isWsl: true, wslDistro: "Ubuntu", pi: true } as any,
+        { id: "t-reading", cwd: "/w/proj", title: "正在读的会话", isRemote: true, isWsl: true, wslDistro: "Ubuntu", pi: true } as any,
+      ],
+      activeTab: "t-reading",
+    });
+    useSessionsStore.setState({ expandedProjects: new Set(["wp"]) });
+    await useSessionsStore.getState().toggleProject({
+      key: "wp", label: "WP", cwd: "/w/proj", type: "remote" as const,
+      tabId: "t-first", host: "Ubuntu", user: "", port: 0, sessions: [],
+    });
+    expect(useSessionsStore.getState().expandedProjects.has("wp")).toBe(false);
+    // No tab work at all: nothing to activate, nothing to create, no browse
+    // path to re-point, no session/tree re-list.
+    expect(api.tab.activate).not.toHaveBeenCalled();
+    expect(api.tab.create).not.toHaveBeenCalled();
+    expect(api.remote.setBrowsePath).not.toHaveBeenCalled();
+    expect(api.session.listRemote).not.toHaveBeenCalled();
+    expect(api.file.list).not.toHaveBeenCalled();
+    // The one thing a collapse still owes the connection: stop background
+    // hydration for a project the user just hid (ADR 2026-09-11 focus rule).
+    expect(api.session.setRemoteHydrationPaused).toHaveBeenCalledWith("t-first", "/w/proj", true);
+    // Context untouched: the reader stays on the session they were reading.
+    const tabs = useTabsStore.getState();
+    expect(tabs.activeTab).toBe("t-reading");
+    expect(tabs.cwd).toBe("/proj");
+    expect(tabs.isRemote).toBe(false);
+    expect(useTreeStore.getState().treeOrigin).toBe(null);
+  });
+
+  it("collapsing an SSH project does not activate its tab either (profile address, no tab jump)", async () => {
+    const api = makeApi();
+    useTabsStore.setState({
+      tabs: [{ id: "t-session", cwd: "/r", title: "会话", isRemote: true, remoteKey: "u@h:22", pi: true } as any],
+      activeTab: null,
+    });
+    useSessionsStore.setState({ expandedProjects: new Set(["sp"]) });
+    await useSessionsStore.getState().toggleProject({
+      key: "sp", label: "SP", cwd: "/r", type: "remote" as const,
+      tabId: "t-session", host: "h", user: "u", port: 22, password: "p", sessions: [],
+    });
+    expect(api.tab.activate).not.toHaveBeenCalled();
+    expect(useTabsStore.getState().activeTab).toBe(null);
+    expect(api.remote.probe).not.toHaveBeenCalled();
+  });
+
+  it("collapsing a local project does not re-point cwd or the file tree", async () => {
+    const api = makeApi();
+    useTabsStore.setState({ cwd: "/other", isRemote: false });
+    useSessionsStore.setState({ expandedProjects: new Set(["p1"]) });
+    await useSessionsStore.getState().toggleProject({ key: "p1", label: "P1", cwd: "/p1", type: "local" as const, sessions: [] });
+    expect(useSessionsStore.getState().expandedProjects.has("p1")).toBe(false);
+    expect(useTabsStore.getState().cwd).toBe("/other");
+    expect(api.session.list).not.toHaveBeenCalled();
+    expect(api.file.list).not.toHaveBeenCalled();
   });
 
   it("a wedged remote listing lands in a terminal error state (no eternal spinner)", async () => {
@@ -579,5 +645,100 @@ describe("refreshRemoteSessions (hydration retry)", () => {
 
     expect(useUiStore.getState().toast?.type).toBe("err");
     expect(useFailureStore.getState().failures.length).toBeGreaterThan(0);
+  });
+});
+
+describe("withSessionName (rename display patch)", () => {
+  it("renames the matching row and keeps the identity of everything else", () => {
+    const list = [SESSION, { ...SESSION, path: "/b.jsonl", name: "B" }];
+    const next = withSessionName(list, SESSION.path, "新名字");
+    expect(next[0].name).toBe("新名字");
+    expect(next[1]).toBe(list[1]); // untouched row keeps its object (memoized rows)
+    expect(withSessionName(next, "/nope.jsonl", "x")).toBe(next); // no change → same array
+    expect(withSessionName(list, SESSION.path, null as unknown as string).length).toBe(2);
+  });
+
+  it("patches only the lists that hold the session", () => {
+    const lists = { a: [SESSION], b: [{ ...SESSION, path: "/other.jsonl", name: "O" }] };
+    const next = withSessionNameInLists(lists, SESSION.path, "新名字");
+    expect(next.a[0].name).toBe("新名字");
+    expect(next.b).toBe(lists.b);
+    expect(withSessionNameInLists(lists, "/missing.jsonl", "x")).toBe(lists);
+  });
+});
+
+describe("renameSession", () => {
+  const PRIVATE: ProjectGroup = {
+    key: "rp", label: "RP", cwd: "/r", type: "remote", host: "h", user: "u", port: 22, password: "p", sessions: [],
+  };
+
+  it("appends to the file for a CLOSED session and patches every list + tab title", async () => {
+    const api = makeApi();
+    useSessionsStore.setState({
+      sessions: [SESSION],
+      projectSessions: { lp: [SESSION] },
+      remoteSessions: { rk: [{ ...SESSION, path: "/other.jsonl", name: "O" }] },
+    });
+    useTabsStore.setState({ tabs: [{ id: "t1", cwd: "/proj", sessionPath: SESSION.path, title: "帮我改个 bug", pi: true, mode: "sdk" }] });
+
+    // mode "pty": not a pi session tab, so the file path is used.
+    useTabsStore.setState({ tabs: [{ id: "t1", cwd: "/proj", sessionPath: SESSION.path, title: "旧标题", pi: true, mode: "pty" }] });
+    const res = await useSessionsStore.getState().renameSession(SESSION, "  新 名字\n ", undefined);
+
+    expect(res.ok).toBe(true);
+    expect(api.session.rename).toHaveBeenCalledWith(SESSION.path, "新 名字", undefined);
+    expect(api.tab.rpcRequest).not.toHaveBeenCalled();
+    const st = useSessionsStore.getState();
+    expect(st.sessions[0].name).toBe("新 名字");
+    expect(st.projectSessions.lp[0].name).toBe("新 名字");
+    expect(st.remoteSessions.rk[0].name).toBe("O"); // not this session — untouched
+    expect(useTabsStore.getState().tabs[0].title).toBe("新 名字");
+  });
+
+  it("passes the project target for a remote session (file lives on that host)", async () => {
+    const api = makeApi();
+    useSessionsStore.setState({ remoteSessions: { rk: [{ ...SESSION, path: "/remote/s.jsonl" }] } });
+
+    const res = await useSessionsStore.getState().renameSession({ ...SESSION, path: "/remote/s.jsonl" }, "远端名字", PRIVATE);
+
+    expect(res.ok).toBe(true);
+    expect(api.session.rename).toHaveBeenCalledWith(
+      "/remote/s.jsonl",
+      "远端名字",
+      { remote: { host: "h", user: "u", port: 22, path: "/r", password: "p", agentDir: undefined } },
+    );
+  });
+
+  it("routes an OPEN session through pi instead of writing its file", async () => {
+    const api = makeApi();
+    useTabsStore.setState({ tabs: [{ id: "t1", cwd: "/proj", sessionPath: SESSION.path, title: "x", pi: true, mode: "rpc" }] });
+
+    const res = await useSessionsStore.getState().renameSession(SESSION, "改名", PRIVATE);
+
+    expect(res.ok).toBe(true);
+    expect(api.tab.rpcRequest).toHaveBeenCalledWith("t1", { type: "set_session_name", name: "改名" }, 15_000);
+    expect(api.session.rename).not.toHaveBeenCalled();
+  });
+
+  it("reports pi's refusal and never patches the name", async () => {
+    const api = makeApi();
+    api.tab.rpcRequest.mockResolvedValue({ success: false, error: "会话已断开" });
+    useTabsStore.setState({ tabs: [{ id: "t1", cwd: "/proj", sessionPath: SESSION.path, title: "x", pi: true, mode: "sdk" }] });
+    useSessionsStore.setState({ sessions: [SESSION] });
+
+    const res = await useSessionsStore.getState().renameSession(SESSION, "改名", undefined);
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe("会话已断开");
+    expect(useSessionsStore.getState().sessions[0].name).toBeNull();
+    expect(api.session.rename).not.toHaveBeenCalled();
+  });
+
+  it("refuses an empty name without touching any transport", async () => {
+    const api = makeApi();
+    const res = await useSessionsStore.getState().renameSession(SESSION, "   ", undefined);
+    expect(res).toEqual({ ok: false, error: "名称不能为空" });
+    expect(api.session.rename).not.toHaveBeenCalled();
+    expect(api.tab.rpcRequest).not.toHaveBeenCalled();
   });
 });

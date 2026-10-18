@@ -13,6 +13,20 @@ import { create } from "zustand";
 import { withDeadline } from "../../../shared/with-deadline";
 import type { TabInfo } from "./types";
 
+/** OSC 7501（Program Status Protocol）里属于一个标签的那条根记录。
+ *
+ *  只存根记录：pi 只报根记录（协议允许子记录，但没有程序在用），所以一个标签
+ *  一个状态就够。`at` 用于「done/error 被看过就消掉」的判定与排序。 */
+export interface TabProgramStatus {
+  state: "idle" | "working" | "done" | "blocked" | "error";
+  kind?: "permission" | "question" | "auth";
+  progress?: number;
+  app?: string;
+  title?: string;
+  msg?: string;
+  at: number;
+}
+
 /** How long an optimistic activation waits for main before it reverts. Local
  *  IPC answers in a millisecond or two; this only bounds a wedged main process,
  *  where the optimistic claim would otherwise stand indefinitely. */
@@ -43,6 +57,11 @@ interface TabsState {
   showTabImmediately: (tab: TabInfo, active?: Omit<ActiveTabPayload, "id">) => void;
   /** Apply an activation event in one atomic set (one subscriber notification). */
   applyActive: (payload: ActiveTabPayload) => void;
+  /** OSC 7501 root record per tab id. Lives here (not in main) because it is
+   *  pure terminal-protocol state: it never reaches a session file or pi. */
+  programStatus: Record<string, TabProgramStatus>;
+  /** Replace one tab's record; null removes it. */
+  setProgramStatus: (tabId: string, status: TabProgramStatus | null) => void;
   /** New blank tab, inheriting the active tab's remote/WSL context. */
   createTab: () => Promise<void>;
   closeTab: (id: string) => Promise<void>;
@@ -56,7 +75,41 @@ export const useTabsStore = create<TabsState>()((set, get) => ({
   cwd: "",
   remoteDir: null,
   remoteLabel: "",
-  setTabs: (tabs) => set({ tabs }),
+  programStatus: {},
+  setProgramStatus: (tabId, status) =>
+    set((s) => {
+      const current = s.programStatus[tabId];
+      if (status === null) {
+        if (!current) return {};
+        const next = { ...s.programStatus };
+        delete next[tabId];
+        return { programStatus: next };
+      }
+      // A rapid stream of the same record (pi re-reports on every turn) must not
+      // churn every subscriber: same state/msg/progress means same picture.
+      if (
+        current &&
+        current.state === status.state &&
+        current.msg === status.msg &&
+        current.progress === status.progress &&
+        current.kind === status.kind &&
+        current.title === status.title
+      ) {
+        return {};
+      }
+      return { programStatus: { ...s.programStatus, [tabId]: status } };
+    }),
+  setTabs: (tabs) =>
+    set((s) => {
+      // Main's list is authoritative: records for tabs that no longer exist
+      // would otherwise leak for the lifetime of the window.
+      const live = new Set(tabs.map((t) => t.id));
+      const kept = Object.keys(s.programStatus).filter((id) => live.has(id));
+      if (kept.length === Object.keys(s.programStatus).length) return { tabs };
+      const programStatus: Record<string, TabProgramStatus> = {};
+      for (const id of kept) programStatus[id] = s.programStatus[id];
+      return { tabs, programStatus };
+    }),
   setActiveTab: (activeTab) => set({ activeTab }),
   setIsRemote: (isRemote) => set({ isRemote }),
   setCwd: (cwd) => set({ cwd }),
@@ -143,7 +196,9 @@ export const useTabsStore = create<TabsState>()((set, get) => ({
       // authoritative next tab, so this only avoids a one-frame 「没有活动标签」
       // flash while the close travels.
       const next = s.activeTab === id ? (tabs[Math.min(index, tabs.length - 1)]?.id ?? null) : s.activeTab;
-      return { tabs, activeTab: next };
+      const programStatus = { ...s.programStatus };
+      delete programStatus[id];
+      return { tabs, activeTab: next, programStatus };
     });
     await window.api.tab.close(id);
   },

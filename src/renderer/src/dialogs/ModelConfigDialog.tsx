@@ -3,12 +3,13 @@
 // WSL / remote, defaulting to the active tab), the form, discovery, verify,
 // transplant and delete — is internal state + handlers, mounted fresh each
 // open so the form never leaks across sessions.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTabsStore } from "../stores/tabsStore";
 import { useSessionsStore } from "../stores/sessionsStore";
 import { useUiStore } from "../stores/uiStore";
 import { formatTokens, specForModel } from "../../../shared/model-specs";
 import { MODEL_PRESETS, type ModelPreset } from "../../../shared/model-presets";
+import { SEARCH_PRESETS, type SearchPreset, type WebSearchStatus } from "../../../shared/search-presets";
 import type { ModelEditorSpec, PiApi, PiInputType, ProviderEditorConfig } from "../../../shared/model-config-types";
 import {
   APPROVAL_POLICIES,
@@ -23,6 +24,7 @@ import {
 import { PACKAGE_MIRROR_LABELS } from "../../../shared/package-mirror";
 import { Icon } from "../components/Icon";
 import { useOverlayDismiss } from "../components/overlay-dismiss";
+import { modelLabel, modelTooltip } from "../model-label";
 
 interface ModelSpecEdit extends ModelEditorSpec {}
 
@@ -116,6 +118,13 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   const [discoveringModels, setDiscoveringModels] = useState(false);
   /** In-flight async button guard (double-click must not double-fire). */
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  /** 分段标签（2026-10-17）：模型 / 联网与委派 / 高级。以前九段挤在一列滚动里，
+   *  「模型配置」标题下混着审批门、扩展包镜像、联网搜索 —— 用户说「很乱」。 */
+  const [tab, setTab] = useState<"models" | "collab" | "advanced">("models");
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    bodyRef.current?.scrollTo({ top: 0 });
+  }, [tab]);
   const [modelTarget, setModelTarget] = useState<ModelTarget>(computeInitialTarget);
   const [modelRemoteLoading, setModelRemoteLoading] = useState(false);
   const [wslDistros, setWslDistros] = useState<Array<{ name: string; default: boolean; running: boolean; version: number }>>([]);
@@ -142,6 +151,14 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   );
   // User-package mirror: also a global setting (does not depend on the target).
   const [packageMirror, setPackageMirror] = useState(false);
+  /** 子代理工具面（ADR 0019 决策 3）：全局设置，要动的是本机 pi 的
+   *  `subagents.disabledFeatures`，所以默认关、显式打开。 */
+  const [trimSubagentTools, setTrimSubagentTools] = useState(false);
+  /** 联网搜索（ADR 0018）：web-search.json 的默认 provider 与 BYOK 预设。
+   *  Status 只带回字段名（Key 值不回传）；选中的预设若需要 Key，展示内联输入。 */
+  const [searchStatus, setSearchStatus] = useState<WebSearchStatus | null>(null);
+  const [searchPreset, setSearchPreset] = useState<SearchPreset | null>(null);
+  const [searchApiKey, setSearchApiKey] = useState("");
 
   const resetModelForm = useCallback(() => {
     setModelName("");
@@ -270,6 +287,8 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           setApprovalTimeoutText(String(settings.approval.timeoutSeconds));
         }
         setPackageMirror(settings?.packageMirror?.enabled === true);
+        setTrimSubagentTools(settings?.subagentTools?.trimToolSurface === true);
+        setSearchStatus(await window.api.webSearch.get().catch(() => null));
       } finally {
         setSubagentLoaded(true);
         setApprovalLoaded(true);
@@ -317,6 +336,55 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
         showToast(`扩展包镜像：${PACKAGE_MIRROR_LABELS[next.packageMirror?.enabled ? "on" : "off"]}`, "ok");
       } catch (error) {
         showToast(`扩展包镜像保存失败：${error instanceof Error ? error.message : String(error)}`, "err");
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [busyAction],
+  );
+
+  /** 应用搜索预设（全局，写本机 ~/.pi 的 web-search.json）。免 Key 的直接落盘，
+   *  需 Key 的先展开内联输入，避免把空 Key 写进去。 */
+  const handleSearchPreset = useCallback(
+    async (preset: SearchPreset, apiKey?: string) => {
+      if (busyAction) return;
+      if (preset.apiKeyField && !apiKey) {
+        setSearchPreset(preset);
+        setSearchApiKey("");
+        return;
+      }
+      setBusyAction("searchPreset");
+      try {
+        const next = await window.api.webSearch.applyPreset({ key: preset.key, apiKey });
+        setSearchStatus(next);
+        setSearchPreset(null);
+        setSearchApiKey("");
+        showToast(
+          preset.apiKeyField
+            ? `联网搜索：${preset.label}（Key 已写入本机 web-search.json）`
+            : `联网搜索：${preset.label}（免 Key）`,
+          "ok",
+        );
+      } catch (error) {
+        showToast(`联网搜索设置失败：${error instanceof Error ? error.message : String(error)}`, "err");
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [busyAction],
+  );
+
+  /** 持久化「精简子代理工具面」（全局设置，写进本机 pi 的 settings.json）。 */
+  const handleTrimSubagentToolsChange = useCallback(
+    async (trim: boolean) => {
+      if (busyAction) return;
+      setBusyAction("subagentTools");
+      try {
+        const next = await window.api.settings.set({ subagentTools: { trimToolSurface: trim } });
+        setTrimSubagentTools(next.subagentTools?.trimToolSurface === true);
+        showToast(trim ? "已精简子代理工具面（新开的会话生效）" : "已恢复完整子代理工具面（新开的会话生效）", "ok");
+      } catch (error) {
+        showToast(`子代理工具面保存失败：${error instanceof Error ? error.message : String(error)}`, "err");
       } finally {
         setBusyAction(null);
       }
@@ -399,6 +467,44 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
     }
   }, [modelApiKey, modelBaseUrl, modelIdValue, modelTarget]);
 
+  /**
+   * 把本机 web-search.json 推到当前目标（「联网与委派」页）。
+   * 连接时已经自动同步一次；这个按钮只服务「已经连着、刚改了渠道/Key」。
+   */
+  const handlePushSearch = useCallback(async () => {
+    if (busyAction || modelTarget.kind === "local") return;
+    setBusyAction("searchPush");
+    try {
+      const result =
+        modelTarget.kind === "wsl"
+          ? await window.api.webSearch.pushToTarget({ kind: "wsl", distro: modelTarget.distro })
+          : await window.api.webSearch.pushToTarget({
+              kind: "remote",
+              remote: {
+                host: modelTarget.host,
+                user: modelTarget.user,
+                port: modelTarget.port,
+                password: modelTarget.password,
+                path: modelTarget.path,
+                agentDir: (modelTarget as { agentDir?: string }).agentDir,
+              },
+            });
+      const label = modelTarget.kind === "wsl" ? modelTarget.distro : `${modelTarget.user}@${modelTarget.host}`;
+      showToast(
+        !result.ok
+          ? `推送失败：${result.error}`
+          : result.changed === false
+            ? `${label} 已是最新（无需改动）`
+            : `联网搜索配置已推送到 ${label}`,
+        result.ok ? "ok" : "err",
+      );
+    } catch (error) {
+      showToast(`推送失败：${error instanceof Error ? error.message : String(error)}`, "err");
+    } finally {
+      setBusyAction(null);
+    }
+  }, [busyAction, modelTarget]);
+
   const onModelTargetChange = useCallback(
     (value: string) => {
       if (value === "local") {
@@ -432,13 +538,37 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
     [remoteHistory, loadModels, loadRemoteModels, resetModelForm],
   );
 
+  const targetLabel =
+    modelTarget.kind === "wsl"
+      ? modelTarget.distro
+      : modelTarget.kind === "remote"
+        ? `${modelTarget.user}@${modelTarget.host}`
+        : "本机";
+
   return (
     <div className="dialog-overlay" {...overlayDismiss}>
       <div className="dialog" onClick={(e) => e.stopPropagation()}>
         <div className="dialog-title">模型配置</div>
-        <div className="dialog-body">
+          <div className="settings-tabs" role="tablist" aria-label="模型配置分组">
+            {([
+              ["models", "模型"],
+              ["collab", "联网与委派"],
+              ["advanced", "高级"],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                role="tab"
+                aria-selected={tab === id}
+                className={`settings-tab${tab === id ? " active" : ""}`}
+                onClick={() => setTab(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        <div className="dialog-body" ref={bodyRef}>
           {/* 配置目标 */}
-          <div className="dialog-target-row">
+          <div className={`dialog-target-row settings-panel${tab === "models" ? " active" : ""}`}>
             <select
               className="dialog-input"
               value={modelTarget.kind === "remote" ? `remote:${modelTarget.index}` : modelTarget.kind === "wsl" ? `wsl:${modelTarget.distro}` : "local"}
@@ -467,7 +597,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           </div>
 
           {/* 子代理模型：全局设置，与下方写入目标无关 */}
-          <div className="dialog-section">
+          <div className={`dialog-section settings-panel${tab === "collab" ? " active" : ""}`}>
             <div className="section-title">
               子代理模型 <span className="dialog-hint">（analyst / reviewer / scout 等被委派的子代理；默认跟随当前会话模型）</span>
             </div>
@@ -490,12 +620,24 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
               )}
             </select>
             <span className="dialog-hint">
-              作用于被委派的子代理（写进本机 pi 的 settings：`subagents.agentOverrides`）；改后对新开的会话生效，正在运行的标签需重开。远程/WSL 的子代理跟随那台机器的会话模型。
+              写本机 pi settings，新会话生效；远程/WSL 跟随那台机器。
+            </span>
+            <label className="dialog-check">
+              <input
+                type="checkbox"
+                checked={trimSubagentTools}
+                disabled={!subagentLoaded || busyAction !== null}
+                onChange={(e) => void handleTrimSubagentToolsChange(e.target.checked)}
+              />
+              精简子代理工具面（省每请求的固定开销）
+            </label>
+            <span className="dialog-hint">
+把 app 用不到的 panes / schedules / lane-metadata 从 subagent 声明里删掉（省每请求约 8k 字符）；写本机 pi settings，新会话生效。终端里用 missions / 定时 run 的话别开。
             </span>
           </div>
 
           {/* 审批门：同样是全局设置（注入到 app 启动的每一个 pi），与下方写入目标无关 */}
-          <div className="dialog-section">
+          <div className={`dialog-section settings-panel${tab === "advanced" ? " active" : ""}`}>
             <div className="section-title">
               审批门 <span className="dialog-hint">（不可逆操作执行前先问一句；默认开启）</span>
             </div>
@@ -534,13 +676,12 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
               </label>
             </div>
             <span className="dialog-hint">
-              覆盖 bash / write / edit 三类工具调用（本地 / WSL / 远程均适用），改后对新开的会话生效。
-              它挡不住扩展自己直接执行的命令（如 pi-rewind 的 git add），也不能替代沙箱 —— 是速度缓冲，不是安全边界。
+覆盖 bash / write / edit，改后新会话生效；它不是安全边界（扩展自己执行的命令不受控）。
             </span>
           </div>
 
           {/* 用户扩展包镜像：全局开关（ADR 0009 的收窄版，默认关） */}
-          <div className="dialog-section">
+          <div className={`dialog-section settings-panel${tab === "advanced" ? " active" : ""}`}>
             <div className="section-title">扩展包镜像</div>
             <label className="dialog-check">
               <input
@@ -552,15 +693,79 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
               同步本机已装的扩展包到远程/WSL（pi-rewind、pi-web-access、pi-subagents 等）
             </label>
             <span className="dialog-hint">
-              {PACKAGE_MIRROR_LABELS[packageMirror ? "on" : "off"]}。版本取自本机（不追新）；远程上多余的自装包会被移除以跟随本机；
-              仅动远程的 pi 包目录，设置与凭据永不过境。新开远程会话时生效。
+版本取自本机（不追新）；只动远程 pi 包目录，凭据不过境；新开远程会话时生效。
             </span>
           </div>
 
-          {/* 快速模板：一键填入国内合规渠道的连接信息，只需补 API Key */}
-          <div className="dialog-section">
+          {/* 联网搜索（ADR 0018）：pi-web-access 随 app 确保安装，这里只负责默认
+              provider 与 BYOK 预设。装好即自动联网（模型自己选工具），无需授权。 */}
+          <div className={`dialog-section settings-panel${tab === "collab" ? " active" : ""}`}>
             <div className="section-title">
-              快速模板 <span className="dialog-hint">（一键填入连接信息，只需补 API Key；自定义 OpenAI 兼容端点直接用下方表单）</span>
+              联网搜索 <span className="dialog-hint">（pi-web-access 随 app 安装；预设只写本机 web-search.json，连接远程时同步下去）</span>
+            </div>
+            <div className="preset-row">
+              {SEARCH_PRESETS.map((p) => (
+                <button
+                  key={p.key}
+                  className="btn preset-chip"
+                  title={p.hint}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleSearchPreset(p)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            {searchPreset?.apiKeyField ? (
+              <label>
+                {searchPreset.label} API Key
+                <input
+                  className="dialog-input"
+                  type="password"
+                  autoFocus
+                  placeholder="粘贴 Key 后回车"
+                  value={searchApiKey}
+                  onChange={(e) => setSearchApiKey(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleSearchPreset(searchPreset, searchApiKey.trim());
+                    if (e.key === "Escape") setSearchPreset(null);
+                  }}
+                />
+                <button
+                  className="btn"
+                  style={{ marginTop: 6 }}
+                  disabled={busyAction !== null || !searchApiKey.trim()}
+                  onClick={() => void handleSearchPreset(searchPreset, searchApiKey.trim())}
+                >
+                  保存 {searchPreset.label} Key
+                </button>
+              </label>
+            ) : null}
+            <span className="dialog-hint">
+              {searchStatus
+                ? `当前默认：${searchStatus.provider ?? "未设置"}${searchStatus.setKeys.length ? ` · 已存 Key：${searchStatus.setKeys.join(", ")}` : ""}（${searchStatus.path}）`
+                : "正在读取本机 web-search.json…"}
+              {" "}AnySearch 免 Key 兜底；抓取不需要 Key；Key 只写本机。
+            </span>
+            {(modelTarget.kind === "wsl" || modelTarget.kind === "remote") && (
+              /* 一行「说明 + 动作」：文字在左、按钮在右（Apple 设置行的形状）。
+                 以前按钮夹在两句 hint 中间，和后面的字挤在一起。 */
+              <div className="dialog-action-row">
+                <div className="dialog-action-text">
+                  <div className="dialog-action-title">推送搜索配置到 {targetLabel}</div>
+                  <div className="dialog-hint">与连接时自动同步同一套合并规则；只覆盖归 app 管的键，其余键留在目标机。</div>
+                </div>
+                <button className="btn" disabled={busyAction !== null} onClick={() => void handlePushSearch()}>
+                  立即推送
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* 快速模板：一键填入国内合规渠道的连接信息，只需补 API Key */}
+          <div className={`dialog-section settings-panel${tab === "models" ? " active" : ""}`}>
+            <div className="section-title">
+              快速模板 <span className="dialog-hint">（一键填入连接信息，只需补 API Key）</span>
             </div>
             <div className="preset-row">
               {MODEL_PRESETS.map((p) => (
@@ -572,7 +777,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           </div>
 
           {/* Provider 连接 */}
-          <div className="dialog-section">
+          <div className={`dialog-section settings-panel${tab === "models" ? " active" : ""}`}>
             <div className="section-title">Provider 连接</div>
             <div className="form-grid-2">
               <label>
@@ -616,7 +821,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           </div>
 
           {/* 模型 */}
-          <div className="dialog-section">
+          <div className={`dialog-section settings-panel${tab === "models" ? " active" : ""}`}>
             <div className="section-title">
               模型 <span className="dialog-hint">（○ 设为默认；上下文/输出自动获取，可手改）</span>
             </div>
@@ -634,7 +839,9 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                     <div key={id} className={isPrimary ? "model-edit-card primary" : "model-edit-card"}>
                       <div className="model-edit-head">
                         <input type="radio" name="primary-model" checked={isPrimary} onChange={() => setModelIdValue(id)} title="设为默认模型" />
-                        <span className="model-edit-id" title={id}>{id}</span>
+                        <span className="model-edit-id" title={modelTooltip({ id, name: specEdits[id]?.name, provider: modelProvider })}>
+                          {modelLabel({ id, name: specEdits[id]?.name })}
+                        </span>
                         {isPrimary && <span className="model-chip primary">默认</span>}
                       </div>
                       <div className="model-edit-grid">
@@ -681,7 +888,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           </div>
 
           {/* 已有配置 */}
-          <div className="dialog-section">
+          <div className={`dialog-section settings-panel${tab === "models" ? " active" : ""}`}>
             <div className="section-title">已有配置</div>
             <div className="model-list">
             {modelRemoteLoading ? <div className="placeholder">（读取远程配置…）</div> : models.length === 0 ? <div className="placeholder">（暂无模型配置）</div> : models.map((item) => (
@@ -753,47 +960,61 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
             ))}
           </div>
           </div>
+          {/* 模型移植只作用于**本页**的内容（models.json / auth.json）。
+              联网搜索在「联网与委派」页有自己的推送；审批与扩展包镜像没有
+              「目标机那份」（审批是 app 启动 pi 时的环境变量注入），所以高级页没有按钮。 */}
+          {(modelTarget.kind === "wsl" || modelTarget.kind === "remote") && (
+            <div className={`dialog-section settings-panel${tab === "models" ? " active" : ""}`}>
+              <div className="section-title">从本机移植模型配置</div>
+              <div className="dialog-action-row flat">
+                <div className="dialog-action-text">
+                  <div className="dialog-action-title">复制 models.json / auth.json 到 {targetLabel}</div>
+                  <div className="dialog-hint">只复制模型与凭据；审批与扩展包镜像没有目标机副本。</div>
+                </div>
+                <button
+                  className="btn"
+                  disabled={busyAction !== null}
+                  onClick={async () => {
+                    if (busyAction) return;
+                    setBusyAction("transplant");
+                    try {
+                      let result: { ok: boolean; error?: string; copied: string[] };
+                      if (modelTarget.kind === "wsl") {
+                        result = await window.api.model.transplantToWsl(modelTarget.distro);
+                      } else {
+                        result = await window.api.model.transplantToRemote({
+                          host: modelTarget.host,
+                          user: modelTarget.user,
+                          port: modelTarget.port,
+                          password: modelTarget.password,
+                          path: modelTarget.path,
+                          agentDir: modelTarget.agentDir,
+                        });
+                      }
+                      const label = modelTarget.kind === "wsl" ? modelTarget.distro : `${modelTarget.user}@${modelTarget.host}`;
+                      showToast(result.ok ? `已移植 ${result.copied.join("、")} 到 ${label}` : `移植失败: ${result.error}`, result.ok ? "ok" : "err");
+                      if (result.ok) {
+                        if (modelTarget.kind === "wsl") {
+                          notifyModelConfigChanged({ kind: "wsl", distro: modelTarget.distro });
+                        } else {
+                          notifyModelConfigChanged({ kind: "remote", host: modelTarget.host, user: modelTarget.user, port: modelTarget.port, agentDir: modelTarget.agentDir });
+                        }
+                      }
+                    } catch (err) {
+                      showToast(`移植失败: ${err instanceof Error ? err.message : String(err)}`, "err");
+                    } finally {
+                      setBusyAction(null);
+                    }
+                  }}
+                >
+                  <Icon name="clipboard" /> 移植
+                </button>
+              </div>
+            </div>
+          )}
         </div>
         <div className="dialog-actions">
           <button className="btn" onClick={editingModel ? resetModelForm : onClose}>{editingModel ? "取消编辑" : "关闭"}</button>
-          {(modelTarget.kind === "wsl" || modelTarget.kind === "remote") && (
-            <button
-              className="btn"
-              disabled={busyAction !== null}
-              onClick={async () => {
-                if (busyAction) return;
-                setBusyAction("transplant");
-                try {
-                  let result: { ok: boolean; error?: string; copied: string[] };
-                  if (modelTarget.kind === "wsl") {
-                    result = await window.api.model.transplantToWsl(modelTarget.distro);
-                  } else {
-                    result = await window.api.model.transplantToRemote({
-                      host: (modelTarget as Extract<ModelTarget, { kind: "remote" }>).host,
-                      user: (modelTarget as Extract<ModelTarget, { kind: "remote" }>).user,
-                      port: (modelTarget as Extract<ModelTarget, { kind: "remote" }>).port,
-                      password: (modelTarget as Extract<ModelTarget, { kind: "remote" }>).password,
-                      path: (modelTarget as Extract<ModelTarget, { kind: "remote" }>).path,
-                      agentDir: (modelTarget as Extract<ModelTarget, { kind: "remote" }>).agentDir,
-                    });
-                  }
-                  const label = modelTarget.kind === "wsl" ? modelTarget.distro : `${(modelTarget as any).user}@${(modelTarget as any).host}`;
-                  showToast(result.ok ? `已移植 ${result.copied.join("、")} 到 ${label}` : `移植失败: ${result.error}`, result.ok ? "ok" : "err");
-                  if (result.ok) {
-                    if (modelTarget.kind === "wsl") {
-                      notifyModelConfigChanged({ kind: "wsl", distro: modelTarget.distro });
-                    } else {
-                      notifyModelConfigChanged({ kind: "remote", host: modelTarget.host, user: modelTarget.user, port: modelTarget.port, agentDir: modelTarget.agentDir });
-                    }
-                  }
-                } catch (err) {
-                  showToast(`移植失败: ${err instanceof Error ? err.message : String(err)}`, "err");
-                } finally {
-                  setBusyAction(null);
-                }
-              }}
-            ><Icon name="clipboard" /> 从本机移植配置</button>
-          )}
           <button
             className="btn btn-primary"
             disabled={busyAction !== null}

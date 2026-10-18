@@ -162,6 +162,33 @@ describe("chatStore streaming assembly", () => {
     expect(tool.status).toBe("done");
   });
 
+  it("keeps unrelated transcript row identities during tool result updates", async () => {
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "user", content: "prior" } },
+      { type: "message_end", message: { role: "user", content: "prior" } },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "stable-call", name: "bash" } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: { id: "stable-call", name: "bash", arguments: { command: "true" } } } },
+    ]);
+    const before = useChatStore.getState().states[T]!.messages;
+    apply([{ type: "tool_execution_start", toolCallId: "stable-call", toolName: "bash", args: { command: "true" } }]);
+    const afterStart = useChatStore.getState().states[T]!.messages;
+    expect(afterStart[0]).toBe(before[0]);
+    expect(afterStart[1]).not.toBe(before[1]);
+    apply([{ type: "tool_execution_update", toolCallId: "stable-call", partialResult: { content: [{ type: "text", text: "done" }] } }]);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const afterUpdate = useChatStore.getState().states[T]!.messages;
+    expect(afterUpdate[0]).toBe(before[0]);
+    expect(afterUpdate[1]).not.toBe(afterStart[1]);
+    apply([{ type: "tool_execution_end", toolCallId: "stable-call", result: { content: [{ type: "text", text: "final" }] }, isError: false }]);
+    const ended = useChatStore.getState().states[T]!.messages;
+    expect(ended[0]).toBe(before[0]);
+    expect(ended[1]?.blocks[0]).toMatchObject({ resultText: "final", status: "done" });
+    apply([{ type: "tool_execution_end", toolCallId: "unknown-call", result: { content: [] } }]);
+    expect(useChatStore.getState().states[T]!.messages).toBe(ended);
+  });
+
   it("marks streaming true on agent_start and false on agent_settled", () => {
     apply([{ type: "agent_start" }]);
     expect(useChatStore.getState().states[T]!.isStreaming).toBe(true);
@@ -228,6 +255,37 @@ describe("chatStore streaming assembly", () => {
     expect(st.lastError).toBeUndefined();
     expect(st.messages[1]!.error).toBe("Provider finish_reason: error");
     expect(st.messages[1]!.role).toBe("assistant");
+  });
+
+  it("leaves a persistent failure record for a model failure (2026-10-17)", () => {
+    useFailureStore.getState().clearAll();
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_end", message: { role: "assistant", content: [], errorMessage: "Provider finish_reason: error", stopReason: "error" } },
+    ]);
+    // 红色横幅只活在当前 tab：换 tab/重连就没了。失败中心要能回答「刚才为什么失败」。
+    const failures = useFailureStore.getState().failures;
+    expect(failures).toHaveLength(1);
+    expect(failures[0]!.title).toContain("本轮没有完成");
+    expect(failures[0]!.cause).toContain("finish_reason");
+    expect(failures[0]!.target?.tabId).toBe(T);
+  });
+
+  it("does not record a user stop as a failure", () => {
+    useFailureStore.getState().clearAll();
+    const rpcSend = vi.fn().mockResolvedValue(true);
+    (globalThis as { window?: { api?: unknown } }).window = { api: { tab: { rpcSend } } };
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+    ]);
+    useChatStore.getState().abort(T);
+    apply([
+      { type: "message_end", message: { role: "assistant", content: [], errorMessage: "This operation was aborted", stopReason: "error" } },
+    ]);
+    // 「我按了停止」不是失败：系统动作不得伪装成用户动作（也不该污染失败中心）。
+    expect(useFailureStore.getState().failures).toHaveLength(0);
   });
 
   it("carries errors from historical messages through initMessages", () => {
@@ -1232,6 +1290,59 @@ describe("initMessages tail stitching", () => {
     useChatStore.getState().initMessages(T, [{ id: "fresh", role: "user", content: [{ type: "text", text: "新会话" }] }]);
     expect(useChatStore.getState().states[T]!.messages.map((m) => m.id)).toEqual(["fresh"]);
   });
+
+  // 压缩后的静默重建（2026-10-14）：快照 = [摘要, 压缩后消息…]，尾部与 live 列表
+  // 重叠。不去重会出现整段重复行；去重按 pi 的消息 id，旧行让位（快照在后、更新）。
+  it("deduplicates stitched tails by message id (post-compaction rebuild)", () => {
+    useChatStore.getState().ensure(T);
+    useChatStore.setState((s) => ({
+      states: {
+        ...s.states,
+        [T]: {
+          ...s.states[T]!,
+          messages: [
+            { id: "p1", role: "user" as const, status: "done" as const, blocks: [{ kind: "text" as const, contentIndex: 0, text: "压缩前的问题", done: true }] },
+            { id: "p2", role: "assistant" as const, status: "done" as const, blocks: [{ kind: "text" as const, contentIndex: 0, text: "压缩前的回答", done: true }] },
+          ],
+        },
+      },
+    }));
+    // 压缩后快照：摘要 + 压缩后的两条（p1 也在快照里 —— pi 的上下文以它为开头）
+    useChatStore.getState().initMessages(
+      T,
+      [
+        { id: "summary-1", role: "compactionSummary", summary: "对话摘要：讨论了深模块", tokensBefore: 12345 },
+        { id: "p1", role: "user", content: [{ type: "text", text: "压缩前的问题" }] },
+        { id: "p3", role: "assistant", content: [{ type: "text", text: "压缩后的回答" }] },
+      ],
+      { total: 2 },
+      { afterCompaction: true },
+    );
+    const msgs = useChatStore.getState().states[T]!.messages;
+    // p1 只出现一次（快照那份胜出），p2 保留在前，摘要行作为上下文工件在中间
+    expect(msgs.map((m) => m.id)).toEqual(["p2", "summary-1", "p1", "p3"]);
+    expect(msgs[1]).toMatchObject({ role: "summary" });
+  });
+
+  // 「压缩完成」通知不能被自己的重建杀掉：重建不是「换一个视角」，是同一次阅读的缝合。
+  it("keeps the compaction notice when the rebuild asks to (keepCompactionNotice)", () => {
+    useChatStore.getState().ensure(T);
+    useChatStore.setState((s) => ({
+      states: {
+        ...s.states,
+        [T]: {
+          ...s.states[T]!,
+          lastCompactionSummary: { before: 100, after: 20, reason: "manual" as const, at: 42 },
+          messages: [{ id: "old", role: "user" as const, status: "done" as const, blocks: [{ kind: "text" as const, contentIndex: 0, text: "旧历史", done: true }] }],
+        },
+      },
+    }));
+    useChatStore.getState().initMessages(T, [{ id: "s1", role: "user", content: [{ type: "text", text: "压缩后" }] }], { total: 1 }, { afterCompaction: true });
+    expect(useChatStore.getState().states[T]!.lastCompactionSummary).toMatchObject({ at: 42 });
+    // 常规快照仍然清掉通知（Transient 语义不变）
+    useChatStore.getState().initMessages(T, [{ id: "s2", role: "user", content: [{ type: "text", text: "再次打开" }] }]);
+    expect(useChatStore.getState().states[T]!.lastCompactionSummary).toBeUndefined();
+  });
 });
 
 /**
@@ -1249,12 +1360,69 @@ describe("compaction progress", () => {
     useChatStore.setState((s) => ({
       states: { ...s.states, [T]: { ...s.states[T]!, contextTokens: 120_000 } },
     }));
+    useChatStore.getState().expectManualCompact(T); // 用户按的 /compact
     apply([{ type: "compaction_start", reason: "manual" }]);
     const st = useChatStore.getState().states[T]!;
     expect(st.compacting).toBe(true);
     expect(st.compactionStartedAt).toBeGreaterThan(0);
     expect(st.compactionNote).toContain("手动");
     expect(st.compactionNote).toContain("120k tokens");
+    // 标记是一次性的：下一次（守卫的）压缩不能再被认成手动
+    expect(st.manualCompactPendingAt).toBeUndefined();
+  });
+
+  /**
+   * 2026-10-16 事故：守卫（扩展）调的 `ctx.compact()` 走的是 pi 的**手动**入口，
+   * 所以 `reason` 也是 "manual"。界面照抄就成了「手动触发，上下文约 247k」——
+   * 用户根本没按过任何东西，却在责怪自己。只有我们自己发过 /compact 才叫手动。
+   */
+  it("the guard's own compaction is not labelled 手动", () => {
+    apply([{ type: "compaction_start", reason: "manual" }]);
+    expect(useChatStore.getState().states[T]!.compactionNote).toContain("自动（上下文守卫）");
+    expect(useChatStore.getState().states[T]!.compactionNote).not.toContain("手动");
+  });
+
+  it("a stale /compact request does not relabel a later automatic one", () => {
+    useChatStore.setState((s) => ({
+      states: { ...s.states, [T]: { ...s.states[T]!, manualCompactPendingAt: Date.now() - 60_000 } },
+    }));
+    apply([{ type: "compaction_start", reason: "manual" }]);
+    expect(useChatStore.getState().states[T]!.compactionNote).toContain("自动（上下文守卫）");
+  });
+
+  /**
+   * 2026-10-16 事故的第二幕：上一次（假）压缩刚做完，守卫又压了一次，pi 回
+   * `Nothing to compact (session too small)`。它被当成红字「模型错误」弹出来，
+   * 但它其实什么都没坏 —— 会话投影本来就没什么可摘。
+   */
+  it("pi 的「空压缩」是提示而不是模型错误", () => {
+    apply([
+      { type: "compaction_start", reason: "manual" },
+      { type: "compaction_end", reason: "manual", aborted: false, errorMessage: "Compaction failed: Nothing to compact (session too small)" },
+    ]);
+    const st = useChatStore.getState().states[T]!;
+    expect(st.lastError).toBeUndefined();
+    expect(st.compacting).toBe(false);
+    expect(st.turn.phase).toBe("completed");
+    expect(st.lastCompactionSummary).toMatchObject({ skipped: "可摘的早期对话还没超过 keepRecentTokens", after: null });
+  });
+
+  it("已经压缩过（Already compacted）同上", () => {
+    apply([
+      { type: "compaction_start", reason: "manual" },
+      { type: "compaction_end", reason: "manual", aborted: false, errorMessage: "Compaction failed: Already compacted" },
+    ]);
+    const st = useChatStore.getState().states[T]!;
+    expect(st.lastError).toBeUndefined();
+    expect(st.lastCompactionSummary?.skipped).toBe("刚刚压缩过，之后没有新内容");
+  });
+
+  it("真正的压缩失败照旧是红字（这个降级不许把失败一起吞掉）", () => {
+    apply([
+      { type: "compaction_start", reason: "manual" },
+      { type: "compaction_end", reason: "manual", aborted: false, errorMessage: "Compaction failed: boom" },
+    ]);
+    expect(useChatStore.getState().states[T]!.lastError).toBe("Compaction failed: boom");
   });
 
   it("explains a retry instead of looking frozen", () => {

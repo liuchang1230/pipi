@@ -9,6 +9,30 @@
  */
 import type { TabInfo } from "./stores/types";
 
+export interface ModelSyncCommandResponse {
+  success: boolean;
+  data?: unknown;
+  error?: string;
+}
+
+/** Probe before sending a slash command: unknown commands become user prompts. */
+export async function waitForModelSyncCommand(
+  request: () => Promise<ModelSyncCommandResponse>,
+  cancelled: () => boolean,
+  delay: () => Promise<void> = () => new Promise((resolve) => setTimeout(resolve, 1500)),
+): Promise<{ response: ModelSyncCommandResponse; known: boolean } | null> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (cancelled()) return null;
+    const response = await request();
+    if (cancelled()) return null;
+    const commands = (response.data as { commands?: Array<{ name?: unknown }> } | undefined)?.commands;
+    const known = response.success && Array.isArray(commands) && commands.some((c) => c?.name === "pipi-model-sync");
+    if (known || attempt === 2) return { response, known };
+    await delay();
+  }
+  return null;
+}
+
 export type ModelSyncTarget =
   | { kind: "local" }
   | { kind: "wsl"; distro: string }

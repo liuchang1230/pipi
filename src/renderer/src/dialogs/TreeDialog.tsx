@@ -55,7 +55,12 @@ import { restoreScrollTop, type ScrollAnchor } from "../../../shared/scroll-anch
 import { isInternalProbeId } from "../../../shared/transcript";
 import { flattenTree, isAlreadyAtTarget, isNavigationSettled, nearestVisibleAncestor, treeGutters, type TreeFlatRow, type TreeGutterLane } from "../../../shared/tree-layout";
 import { activeFolds, applyVisibility, foldedAwayIds, formatEntryTime, type TreeFilterMode } from "../../../shared/tree-view";
+import { CONTROL_TREE_NAV_CANCELLED } from "../../../shared/extension-ui";
+import { TreeDock, type DockSelection, type SummaryChoice } from "./TreeDock";
+import { canRollbackFiles, canStartNavigation, dockPhase, type NavPhase } from "./tree-dock";
+import type { UiRequest } from "./UiDialog";
 import { createEntriesSlot, ENTRIES_STALL_MS } from "./tree-poll-guard";
+import { useTreeNavStore } from "../stores/treeNavStore";
 import { parseEditArgs } from "../components/DiffView";
 import { useOverlayDismiss } from "../components/overlay-dismiss";
 import { fetchCommands } from "../commands";
@@ -206,8 +211,8 @@ function entryDisplay(node: TreeNode, toolCalls: Map<string, { name: string; arg
 
 // --- component --------------------------------------------------------------
 
-type SummaryChoice = "none" | "auto" | "custom";
-
+// SummaryChoice（不摘要 / 自动摘要 / 自定义）是操作栏的语义，定在 tree-dock.ts 里，
+// 跟着规则一起走（以前这里另立一份同名类型）。
 const FILTER_LABELS: Record<TreeFilterMode, string> = {
   default: "标准",
   "user-only": "用户",
@@ -338,6 +343,8 @@ export function TreeDialog({
   onClose,
   onOpenTerminal,
   onNavigated,
+  prompt,
+  onAnswerPrompt,
 }: {
   tabId: string;
   onClose: () => void;
@@ -345,6 +352,9 @@ export function TreeDialog({
   onOpenTerminal?: () => void;
   /** Called after a successful navigation; editorText = the replayed/fill text. */
   onNavigated?: (editorText?: string) => void;
+  /** 停靠到操作栏里的扩展提问（导航等待期间到达的那条；规则见 tree-dock.ts）。 */
+  prompt?: UiRequest | null;
+  onAnswerPrompt?: (payload: Record<string, unknown>) => void;
 }) {
   const [tree, setTree] = useState<TreeNode[]>([]);
   // Backdrop dismissal needs a press AND a release on the backdrop; with a plain
@@ -357,9 +367,11 @@ export function TreeDialog({
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<TreeFilterMode>("default");
   const [error, setError] = useState<string | null>(null);
-  const [navPhase, setNavPhase] = useState<"idle" | "choose-summary" | "custom-instructions" | "navigating">("idle");
+  const [navPhase, setNavPhase] = useState<NavPhase>("idle");
   const [customInstr, setCustomInstr] = useState("");
   const [navigatingId, setNavigatingId] = useState<string | null>(null);
+  /** 这次等待是什么时候开始的（操作栏显示「已等 Ns」；也让新的一次等待重新计时）。 */
+  const [navStartedAt, setNavStartedAt] = useState<number | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   // Tree fetch state machine: "loading" until the first get_tree response
   // (remote/WSL pi boot is p50 3.5s and can reach ~20s when a startup extension
@@ -678,8 +690,11 @@ export function TreeDialog({
               pendingNavTimer.current = null;
             }
             pendingNavRequestId.current = null;
-            setNavPhase("idle");
             setNavigatingId(null);
+            setNavStartedAt(null);
+            // 只收回「正在导航」那一相：若用户已经点了新的「导航到这里」（正在选摘要），
+            // 这条是**上一次**导航的回执 —— 不能把它刚打开的问题关掉。
+            setNavPhase((p) => (p === "navigating" ? "idle" : p));
             useUiStore.getState().showToast(`导航失败: ${String(event.error ?? "未知错误")}`, "err");
           } else {
             // Success: session.navigateTree resolved — any extension prompt
@@ -695,8 +710,10 @@ export function TreeDialog({
                 pendingNavTimer.current = null;
               }
               pendingNavRequestId.current = null;
-              setNavPhase("idle");
               setNavigatingId(null);
+              setNavStartedAt(null);
+              // 同上：取消的是上一次，别收回用户正在回答的那一问。
+              setNavPhase((p) => (p === "navigating" ? "idle" : p));
               useUiStore.getState().showToast(data.aborted ? "摘要已中止" : "导航已取消", "ok");
             } else {
               completionRef.current();
@@ -819,6 +836,8 @@ export function TreeDialog({
     return null;
   }, [flat, selectedId]);
 
+  const setNavPending = (pending: boolean) => useTreeNavStore.getState().setPending(tabId, pending);
+
   // Rollback support: which node ids are file-edit checkpoints, and their path.
   const editPoints = useMemo(() => {
     const m = new Map<string, { path?: string }>();
@@ -837,11 +856,36 @@ export function TreeDialog({
   const isUserMsg = selected?.entry.type === "message" && selected.entry.message?.role === "user";
   const isLeaf = selected?.entry.id === leafId;
 
+  /**
+   * 操作栏要画的东西。`canNavigate` / `canRollback` 走 tree-dock.ts 的纯规则：
+   * 它们**不看** navigatingId —— 等待期间再点一次就是改主意（2026-10-16 之前那版
+   * `disabled={!!navigatingId}` 把整个窗口锁了 60s，见 scripts/diagnose-tree-dock.mjs）。
+   */
+  const dockSelection: DockSelection | null = selected
+    ? {
+        text: selectedText || selected.entry.type,
+        hint: isLeaf ? "（当前分支的最新位置）" : isUserMsg ? "导航会回到该消息之前，并把消息填入输入框" : "导航会切换到该位置",
+        isUserMsg,
+        canNavigate: canStartNavigation({ hasSelection: true, isLeaf }),
+        editPath: selectedEditPath,
+        canRollback: canRollbackFiles({ hasTarget: !!selectedEditPath, rollingBack }),
+      }
+    : null;
+
+  /** 正在等的那个目标长什么样：给操作栏一句人话，而不是一个 entry id。 */
+  const navigatingLabel = useMemo(() => {
+    if (!navigatingId) return "";
+    const row = flat.find((f) => f.node.entry.id === navigatingId);
+    return row ? entryDisplay(row.node, toolCalls).text.slice(0, 40) : navigatingId.slice(0, 24);
+  }, [navigatingId, flat, toolCalls]);
+
   /** Stable identities: an inline arrow here would defeat TreeRow's memo and
    *  re-render all ~80 rows on every scroll event. */
   const selectRow = useCallback((id: string) => {
     setSelectedId(id);
-    setNavPhase("idle");
+    // 等待中的选择**不清掉**「正在导航」那一相：那次等待还在跑，栏里要还能看到它和
+    // 「不再等待」。其它相（选摘要 / 写提示词）一选行就作废（那是上一个目标的问答）。
+    setNavPhase((p) => (p === "navigating" ? "navigating" : "idle"));
   }, []);
   const toggleFold = useCallback((id: string) => {
     setFolded((s) => {
@@ -1047,6 +1091,16 @@ export function TreeDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filtered.length]);
 
+  /**
+   * 「导航到这里」：若这次导航的提问还停在操作栏里，先把它答掉（等价于终端视图里的
+   * 「取消导航」）—— 用户点这一下就是想**改去别处**，而 pi 正阻塞在那个回调上。
+   * 答完再让用户选新位置。（提问是阻塞式的，不能就这麽放着不管。）
+   */
+  const openSummaryChoice = useCallback(() => {
+    if (prompt && onAnswerPrompt) onAnswerPrompt({ cancelled: true });
+    setNavPhase("choose-summary");
+  }, [prompt, onAnswerPrompt]);
+
   const navigate = (choice: SummaryChoice) => {
     if (!selected) return;
     if (choice === "custom") {
@@ -1132,7 +1186,7 @@ export function TreeDialog({
   };
 
   const doNavigate = (summarize?: string, instructions?: string) => {
-    if (!selected || navigatingId) return;
+    if (!selected) return;
     const targetId = selected.entry.id;
     // Already there? pi would no-op, and the leaf would never "change" — which
     // used to leave the dialog waiting out its 60s timer and then reporting
@@ -1143,9 +1197,17 @@ export function TreeDialog({
       onClose();
       return;
     }
+    // 改主意（等待期间又选了一个目标）：上一次等待作废 —— 以新目标为准，
+    // 旧计时器/旧请求 id 都清掉。以前这里直接 `return`（还在等就不让动），
+    // 于是等待期间整个窗口是死的。
+    stopPendingWait();
     navStartLeafRef.current = leafId;
     setNavPhase("navigating");
     setNavigatingId(targetId);
+    setNavStartedAt(Date.now());
+    // 同步置位（不是等状态回传）：请求一发出，pi-rewind 的提问可能紧接着就到，
+    // 那一刻 ChatPane 必须已经知道「这是会话树导航的提问」。
+    setNavPending(true);
     // SDK tabs navigate via the native `navigate_tree` RPC: a direct session
     // operation, so NOTHING is sent through the prompt channel — no command
     // text, no user message, no agent turn; the chat just lands at the
@@ -1163,6 +1225,7 @@ export function TreeDialog({
       const probed = treeNavAvailableRef.current;
       setNavPhase("idle");
       setNavigatingId(null);
+      setNavStartedAt(null);
       useUiStore
         .getState()
         .showToast("该会话未加载 pipi-tree-nav 扩展，无法跳转（可切到终端视图用 /tree）", "err", {
@@ -1185,7 +1248,9 @@ export function TreeDialog({
           }
         : {
             type: "prompt",
-            message: `/pipi-tree-nav ${targetId}${summarize ? " --summarize" : ""}${instructions ? ` --instructions ${instructions}` : ""}`,
+            // `--request <id>`：扩展取消这次导航时原样回传，app 据此分辨
+            // 「哪一次被取消了」（改主意时两次导航会重叠）。
+            message: `/pipi-tree-nav ${targetId}${summarize ? " --summarize" : ""}${instructions ? ` --instructions ${instructions}` : ""} --request ${requestId}`,
           };
     void window.api.tab.rpcSend(tabId, cmd);
     // Poll get_tree until the leaf moves (or timeout) — navigateTree executes
@@ -1220,6 +1285,7 @@ export function TreeDialog({
         pendingNavRequestId.current = null;
         setNavPhase("idle");
         setNavigatingId(null);
+        setNavStartedAt(null);
         useUiStore.getState().showToast("导航超时", "err");
       }
     }, 1000);
@@ -1233,14 +1299,20 @@ export function TreeDialog({
    * hostage for its whole 60s backstop.
    */
   const stopWaitingForNav = () => {
+    stopPendingWait();
+    setNavPhase("idle");
+    setNavigatingId(null);
+    setNavStartedAt(null);
+    useUiStore.getState().showToast("已停止等待；分支切换可能仍在 pi 中执行，可稍后用会话树确认", "ok");
+  };
+
+  /** 只停掉"等"本身（计时器 + 单飞请求 id），不动相 —— 改主意与新一次导航都要它。 */
+  const stopPendingWait = () => {
     if (pendingNavTimer.current) {
       clearInterval(pendingNavTimer.current);
       pendingNavTimer.current = null;
     }
     pendingNavRequestId.current = null;
-    setNavPhase("idle");
-    setNavigatingId(null);
-    useUiStore.getState().showToast("已停止等待；分支切换可能仍在 pi 中执行，可稍后用会话树确认", "ok");
   };
 
   const pendingNavTimer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1289,11 +1361,54 @@ export function TreeDialog({
     pendingNavRequestId.current = null;
     setNavPhase("idle");
     setNavigatingId(null);
+    setNavStartedAt(null);
     useUiStore.getState().showToast("已导航到目标位置", "ok");
     const editorText = isUserMsg && selectedText ? selectedText : undefined;
     onNavigated?.(editorText);
     onClose();
   };
+
+  /**
+   * 我们自己的扩展发来的控制信号：pi 那边导航已经被取消（pi-rewind 的
+   * 「取消导航」/「↩ 撤销上次回退」）。远端/WSL 的导航走 `/pipi-tree-nav` 提示词桥，
+   * 没有 `navigate_tree` 响应帧可等，唯一能抄近路的信号就是这条（真机实测：没有它
+   * 时要等满 60s 兜底超时，59.8s；本地 SDK 有响应帧，308ms）。
+   * 走 onControl 而不是 onRpcEvent：它不是 pi 协议帧。
+   */
+  useEffect(() => {
+    const off = window.api.onControl(tabId, (control) => {
+      if (control.kind !== CONTROL_TREE_NAV_CANCELLED) return;
+      // 只认**自己那一次**的回执：改主意时（提问还停在栏里就换目标），上一次的
+      // 取消回执会晚到，不能拿它把新一次的等待清掉 —— 否则新导航真的执行了，
+      // 而 app 不再等它，窗口一直不关（2026-10-16 实测）。
+      // requestId 为 null = 旧版扩展（没带上 --request），无从分辨，接受。
+      if (control.requestId && control.requestId !== pendingNavRequestId.current) return;
+      if (!pendingNavTimer.current && !pendingNavRequestId.current) return; // 没在等，不抢相
+      stopPendingWait();
+      setNavigatingId(null);
+      setNavStartedAt(null);
+      // 只把「正在导航」那一相收回去：若用户已经点了新的「导航到这里」（正在选摘要 /
+      // 写提示词），这条信号是**上一次**导航的取消回执 —— 不能把它刚打开的问题关掉
+      // （用户报的「想重新选一个会话导航」正好走这条路）。
+      setNavPhase((p) => (p === "navigating" ? "idle" : p));
+      useUiStore.getState().showToast("导航已取消", "ok");
+    });
+    return off;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabId]);
+
+  /**
+   * 把「正在等一次导航」同步告诉 ChatPane（它据此把导航期间到达的扩展提问停靠到
+   * 这条操作栏里，而不是另开叠加层）。
+   ** 卸载时一定报 false —— 停靠的提问必须在窗口关掉后回到叠加层，不能因为
+   * 「停靠过」就消失。
+   */
+  useEffect(() => {
+    // 两向都要写：只写 false 的话，null → target 那次提交的 cleanup 会把刚置上的
+    // true 抹掉（React 先跑上一轮的 cleanup，再跑新一轮的 effect）。
+    setNavPending(navigatingId !== null);
+    return () => setNavPending(false);
+  }, [navigatingId]);
 
   // Always stop polling when the dialog closes or the tab changes.
   useEffect(() => () => {
@@ -1325,6 +1440,7 @@ export function TreeDialog({
     const editorText = isUserMsg && selectedText ? selectedText : undefined;
     setNavPhase("idle");
     setNavigatingId(null);
+    setNavStartedAt(null);
     useUiStore.getState().showToast("已导航到目标位置", "ok");
     onNavigated?.(editorText);
     onClose();
@@ -1416,7 +1532,12 @@ export function TreeDialog({
   // Chinese IME candidate window from moving the selection or closing.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (navPhase !== "idle" || e.isComposing) return;
+      // 等待中不再锁键盘（不锁的原则见 tree-dock.ts）：只有「选摘要 / 写提示词」
+      // 两相（问题在屏幕上、等你回答）才不插手。有一个提问停在操作栏里时，Enter
+      // 让给它（免得两边都把它当「确认」）。
+      const navKeyboardLive = navPhase === "idle" || navPhase === "navigating";
+      if (!navKeyboardLive || e.isComposing) return;
+      if (prompt && e.key === "Enter") return;
       const isSearchFocused = document.activeElement === searchRef.current;
       if ((e.ctrlKey || e.metaKey) && (e.key === "f" || e.key === "F")) {
         e.preventDefault();
@@ -1449,9 +1570,9 @@ export function TreeDialog({
         if (!target) return;
         e.preventDefault();
         if (e.shiftKey) {
-          if (target.node.entry.id !== leafId) setNavPhase("choose-summary");
+          if (target.node.entry.id !== leafId) openSummaryChoice();
         } else {
-          if (target.node.entry.id !== leafId) setNavPhase("choose-summary");
+          if (target.node.entry.id !== leafId) openSummaryChoice();
           else useUiStore.getState().showToast("已是当前分支的最新位置", "ok");
         }
       } else if (e.key === "Escape") {
@@ -1462,7 +1583,7 @@ export function TreeDialog({
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [filtered, selectedId, navPhase, leafId, onClose]);
+  }, [filtered, selectedId, navPhase, leafId, onClose, prompt, openSummaryChoice]);
 
   // Windowed rendering: keep the selected row in view. Jumps beyond the window
   // (Home/End, the initial pre-selection on a long session) first move the
@@ -1643,84 +1764,35 @@ export function TreeDialog({
               树来自会话文件快照（最近 {flat.length} 条{earlierPage.eof ? "" : "，可向上加载更早"}）· 正在同步实时状态（远程 pi 未就绪时先显示存档数据）
             </div>
           )}
-
-          {selected && navPhase === "idle" && (
-            <div className="tree-detail">
-              <div className="tree-detail-text">{selectedText || selected.entry.type}</div>
-              <div className="tree-detail-actions">
-                <span className="tree-detail-hint">
-                  {isLeaf ? "（当前分支的最新位置）" : isUserMsg ? "导航会回到该消息之前，并把消息填入输入框" : "导航会切换到该位置"}
-                </span>
-                {!isLeaf && (
-                  <button className="btn btn-primary" onClick={() => setNavPhase("choose-summary")} disabled={!!navigatingId}>
-                    导航到这里
-                  </button>
-                )}
-                {selectedEditPath && (
-                  <button className="btn" onClick={() => void rollbackToNode()} disabled={rollingBack || !!navigatingId} title={`把 ${selectedEditPath} 回退到此节点编辑后的状态`}>
-                    {rollingBack ? "回退中…" : "回退文件到此状态"}
-                  </button>
-                )}
-                {isUserMsg && !isLeaf && (
-                  <button className="btn" onClick={async () => {
-                    // fork: new branch session + replay (equivalent to /fork)
-                    const ok = await window.api.tab.rpcSend(tabId, { type: "fork", entryId: selected.entry.id });
-                    if (ok) {
-                      useUiStore.getState().showToast("已创建新分支并重放该消息", "ok");
-                      onClose();
-                    }
-                  }} disabled={!!navigatingId}>
-                    从这里继续（新分支）
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          {navPhase === "choose-summary" && selected && (
-            <div className="tree-detail">
-              <div className="tree-detail-text">导航到该位置前，是否生成分支摘要？</div>
-              <div className="tree-summary-options">
-                <button className="btn" onClick={() => navigate("none")} disabled={!!navigatingId}>不摘要</button>
-                <button className="btn" onClick={() => navigate("auto")} disabled={!!navigatingId}>自动摘要</button>
-                <button className="btn" onClick={() => navigate("custom")} disabled={!!navigatingId}>自定义提示词</button>
-                <button className="btn" onClick={() => setNavPhase("idle")}>取消</button>
-              </div>
-            </div>
-          )}
-
-          {navPhase === "custom-instructions" && selected && (
-            <div className="tree-detail">
-              <div className="tree-detail-text">自定义摘要提示词：</div>
-              <textarea
-                className="dialog-input ui-editor tree-instr"
-                value={customInstr}
-                onChange={(e) => setCustomInstr(e.target.value)}
-                rows={3}
-                placeholder="例如：用中文总结这个分支做了什么…"
-              />
-              <div className="tree-summary-options">
-                <button className="btn btn-primary" onClick={() => doNavigate("summarize", customInstr.trim() || undefined)} disabled={!!navigatingId}>
-                  导航并摘要
-                </button>
-                <button className="btn" onClick={() => setNavPhase("idle")}>取消</button>
-              </div>
-            </div>
-          )}
-
-          {navPhase === "navigating" && (
-            <div className="tree-detail">
-              <span className="tree-detail-hint">
-                已请求 pi 切换到目标位置，正在等待它确认（远程会话每次往返约 3s，通常 1-2 次内完成）。
-                等待期间可以继续浏览、搜索或直接关闭窗口 —— 切换本身已经在 pi 里执行了。
-              </span>
-              <div className="tree-detail-actions">
-                <span />
-                <button className="btn" onClick={stopWaitingForNav}>不再等待</button>
-              </div>
-            </div>
-          )}
         </div>
+        {/* 操作栏在 .dialog-body **之外**：列表在中间自己滚，按钮永远在同一个地方
+            （以前详情块排在滚动流里，选一条长消息就把「导航到这里」推出窗口）。 */}
+        <TreeDock
+          phase={dockPhase({ navPhase, hasPrompt: !!prompt })}
+          selection={dockSelection}
+          navigating={navigatingId && navStartedAt !== null ? { label: navigatingLabel, startedAt: navStartedAt } : null}
+          prompt={prompt ?? null}
+          customInstr={customInstr}
+          rollingBack={rollingBack}
+          onNavigate={openSummaryChoice}
+          onRollback={() => void rollbackToNode()}
+          onFork={async () => {
+            // fork: new branch session + replay (equivalent to /fork)
+            const ok = await window.api.tab.rpcSend(tabId, { type: "fork", entryId: selected?.entry.id });
+            if (ok) {
+              useUiStore.getState().showToast("已创建新分支并重放该消息", "ok");
+              onClose();
+            }
+          }}
+          onChoose={(choice) => {
+            if (choice === "custom") doNavigate("summarize", customInstr.trim() || undefined);
+            else navigate(choice);
+          }}
+          onCustomInstr={setCustomInstr}
+          onBackToIdle={() => setNavPhase("idle")}
+          onStopWaiting={stopWaitingForNav}
+          onAnswerPrompt={(payload) => onAnswerPrompt?.(payload)}
+        />
         <div className="ui-dialog-actions">
           {onOpenTerminal && (
             <span className="tree-native-hint">标签编辑等完整分支能力在终端视图的原生 /tree 中</span>
@@ -1731,7 +1803,6 @@ export function TreeDialog({
               onClose();
               onOpenTerminal?.();
             }}
-            disabled={!!navigatingId}
           >
             终端视图 /tree
           </button>

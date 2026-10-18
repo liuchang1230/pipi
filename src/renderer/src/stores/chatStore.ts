@@ -10,6 +10,25 @@ import { create } from "zustand";
 import { cancellationSource, type CancellationSource } from "../../../shared/abort-message";
 import { compactionSummaryOf } from "../../../shared/transcript";
 import { useFailureStore } from "./failureStore";
+import { projectSubagentLanes, type SubagentLane } from "../../../shared/subagent-lane";
+/**
+ * 回合级失败留痕：模型/上游把这一轮打断时，红色横幅只活在当前 tab 的 store 里
+ * （换 tab、重连、重渲染就没了），用户回头问「刚才那次为什么失败」无从回答。
+ * 所以同一条事实也写进失败中心（去重窗口 30s，不会刷屏）。
+ *
+ * 只记**不是用户按的**那种：`cancellationSource === "user"` 是正常停止，
+ * 记成失败就违反了「系统动作不得伪装成用户动作」的同一条精神。
+ */
+function reportTurnFailure(tabId: string, errorText: string | undefined): void {
+  if (!errorText) return;
+  if (cancellationSource({ errorMessage: errorText }) === "user") return;
+  useFailureStore.getState().report({
+    title: "本轮没有完成（模型/上游错误）",
+    cause: errorText,
+    target: { tabId },
+  });
+}
+
 
 /** Bash prints these for EVERY `bash -ic` exec without a pty. They say the
  *  command had no tty, not that anything failed, so they must never be shown
@@ -89,6 +108,10 @@ export type ChatBlock =
       resultText?: string;
       isError?: boolean;
       resultDone?: boolean;
+      /** `subagent` 调用投影出的子任务泳道（shared/subagent-lane.ts）。
+       *  只存显示字段：上游 details 里有每个子会话的完整 messages，
+       *  原样留着就是几百 KB 的内存与一次 IPC 放大。 */
+      lane?: SubagentLane[];
     };
 
 export interface ChatMessage {
@@ -205,6 +228,16 @@ export interface ChatTabState {
   compactionNote?: string;
   /** When this compaction started (drives the elapsed timer in the banner). */
   compactionStartedAt?: number;
+  /**
+   * When the APP asked pi to compact (the user ran `/compact`).
+   *
+   * pi reports extension-triggered compactions as `reason: "manual"` too (the
+   * context guard calls the same `session.compact()` entry point), so this
+   * timestamp is the only way to tell "the user asked" from "the guard decided"
+   * in the banner. Self-expiring: a stale request must not relabel a later
+   * automatic compaction as manual.
+   */
+  manualCompactPendingAt?: number;
   /** Current context-window estimate from the last get_session_stats. Shown
    *  WHILE compacting, because "which context am I summarizing" is the honest
    *  explanation for a long-running compaction. */
@@ -221,6 +254,14 @@ export interface ChatTabState {
     /** pi's summary text — the thing the model context now starts with. */
     summary?: string;
     reason?: "manual" | "threshold" | "overflow";
+    /**
+     * Set when pi refused to compact because there was nothing to summarize
+     * (`Nothing to compact (session too small)` / `Already compacted`). That is
+     * NOT a failure — showing it as a red 「模型错误」 is what made the
+     * 2026-10-16 incident's second compaction look broken. `before` carries the
+     * context size at that moment (the honest "how big was it").
+     */
+    skipped?: string;
     /** When it finished (also the notice's identity, for dismissal). */
     at: number;
   };
@@ -267,13 +308,16 @@ interface ChatStore {
    * from scratch — opening a big session then only costs the new tail.
    * Omit `tailOf` for a full snapshot (first open, fork/navigation).
    */
-  initMessages: (tabId: string, messages: unknown[], tailOf?: { total: number }) => void;
+  initMessages: (tabId: string, messages: unknown[], tailOf?: { total: number }, opts?: { afterCompaction?: boolean }) => void;
   markHistoryLoading: (tabId: string) => void;
   /** displayText is kept in the chat bubble; message is the private expanded
    * payload sent to Pi (for example @file contents). */
   sendPrompt: (tabId: string, message: string, images?: Array<{ type: "image"; data: string; mimeType: string }>, displayText?: string) => Promise<void>;
   /** Read-and-clear the composer restore request (see ChatTabState.restoreInput). */
   consumeRestoreInput: (tabId: string) => string | undefined;
+  /** The app is about to send pi a `/compact` RPC: mark the next compaction as
+   *  user-triggered (see ChatTabState.manualCompactPendingAt). */
+  expectManualCompact: (tabId: string) => void;
   abort: (tabId: string) => void;
   markExited: (tabId: string, info: { code: number; stderr?: string }) => void;
 }
@@ -738,6 +782,34 @@ function logCompaction(line: string): void {
   }
 }
 
+/** 我们自己发出的 /compact 请求多久之内算数（见 manualCompactPendingAt）。 */
+const MANUAL_COMPACT_TTL_MS = 15_000;
+
+/**
+ * pi 说的这两句话不是失败，而是「没东西可总结」：
+ *   - `Nothing to compact (session too small)`：会话投影 < keepRecentTokens（切点落在开头）；
+ *   - `Already compacted`：上一次压缩之后没有新内容。
+ * 返回给用户看的中文说明，不是错误就是 `undefined`。
+ */
+function emptyCompactionReason(errorMessage: unknown): string | undefined {
+  if (typeof errorMessage !== "string") return undefined;
+  if (/Already compacted/i.test(errorMessage)) return "刚刚压缩过，之后没有新内容";
+  if (/Nothing to compact/i.test(errorMessage)) return "可摘的早期对话还没超过 keepRecentTokens";
+  return undefined;
+}
+
+/** 诊断留痕（[stop-btn]）：「agent 在回复但停止按钮消失」的排查日志。
+ *  按钮 = isStreaming 的纯渲染，所以每个写点/异常点都要留一条：
+ *  settled 时若还有 streaming 气泡（message_end 未落地或被丢弃），气泡会永远「在动」
+ *  而按钮已消失 —— 这是「消息在动但没有按钮」最可能的机制。 */
+function logStopBtn(line: string): void {
+  try {
+    window.api.debug.log(`[stop-btn] ${line}`, "info");
+  } catch {
+    /* 没有 window（单测）：诊断不影响会话 */
+  }
+}
+
 export const useChatStore = create<ChatStore>()((set, get) => ({
   states: {},
 
@@ -766,6 +838,8 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     const dropped = Object.keys(get().states).filter((id) => !liveTabIds.has(id));
     if (dropped.length === 0) return;
     for (const id of dropped) {
+      const st = get().states[id];
+      logStopBtn(`retainTabs DROPPED tab=${id} wasStreaming=${st?.isStreaming ?? "-"} msgs=${st?.messages.length ?? 0}`);
       pendingStreamEvents.delete(id);
       clearDeferredPrompt(id);
       clearPromptAckTimer(id);
@@ -780,6 +854,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
 
   markExited: (tabId, { code, stderr }) => {
     get().ensure(tabId);
+    logStopBtn(`exited tab=${tabId} code=${code} wasStreaming=${get().states[tabId]?.isStreaming ?? "-"}`);
     const detail = pickExitErrorLine(stderr);
     const banner = exitBannerText(code, detail);
     set((s) => ({
@@ -806,7 +881,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     }));
   },
 
-  initMessages: (tabId, messages, tailOf) => {
+  initMessages: (tabId, messages, tailOf, opts) => {
     get().ensure(tabId);
     // A tail snapshot keeps the history the user is already looking at: the
     // transcript before it is untouched (same identities → same mounted rows).
@@ -873,7 +948,16 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       }
     }
     attachToolResults(chatMessages, toolResults);
-    const kept = keepCount > 0 ? previous.slice(0, keepCount) : [];
+    // 缝合去重：尾部快照（压缩后重建 / 文件 tail）的末尾与旧列表重叠（同一条消息、
+    // 同一个 pi id）。不去重的话压缩重建会出现整段重复行。同 id 的旧行让位
+    // （快照在后：它的 blocks/status 是权威）。
+    const snapshotIds = new Set(chatMessages.map((m) => m.id).filter(Boolean));
+    // 压缩后重建（afterCompaction）：保留**全部**旧行，只靠去重剔除快照覆盖的部分。
+    // 不能用下面的 keepCount 算术 —— 它把摘要行与压缩后新增行也算成「快照已覆盖的
+    // 旧行」，kept 窗口会少算恰好那么多条，最后几条压缩前消息会被丢掉
+    // （off-by-summary）。快照里没有而旧列表里有的 = 被压缩掉的历史，正是要保的。
+    const keepAll = opts?.afterCompaction && tailOf ? previous.length : 0;
+    const kept = keepAll > 0 ? previous.slice(0, keepAll).filter((m) => !snapshotIds.has(m.id)) : keepCount > 0 ? previous.slice(0, keepCount).filter((m) => !snapshotIds.has(m.id)) : [];
     const merged = kept.length > 0 ? [...kept, ...chatMessages] : chatMessages;
     set((s) => ({
       states: {
@@ -889,7 +973,11 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
           // a compaction still in effect shows up as its own 上下文摘要 row, and
           // one the user navigated away from (or `/new` dropped) must NOT keep
           // claiming the context was compacted.
-          lastCompactionSummary: undefined,
+          // EXCEPTION: the post-compaction silent rebuild is not a "fresh look":
+          // it is the same reading session stitching the pre-compaction history
+          // in front of the snapshot. Killing the notice 2.5s after it appeared
+          // (by the rebuild it scheduled) read as the notice flashing — keep it.
+          lastCompactionSummary: opts?.afterCompaction ? s.states[tabId]?.lastCompactionSummary : undefined,
           // A history reload must not clear live output that arrived after
           // the request was sent. The ChatView request generation decides
           // whether this snapshot is still current before calling here.
@@ -940,6 +1028,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // Main lost the SSH transport and is re-opening the SAME tab: pi is gone,
       // so whatever turn was running is over — say that instead of leaving
       // "正在回复…" spinning on a pane nothing will ever answer.
+      logStopBtn(`rpc_reconnecting tab=${tabId} wasStreaming=${st.isStreaming}`);
       const attempt = typeof event.attempt === "number" ? event.attempt : 1;
       const maxAttempts = typeof event.maxAttempts === "number" ? event.maxAttempts : 5;
       const seconds = Math.max(1, Math.round((typeof event.delayMs === "number" ? event.delayMs : 0) / 1000));
@@ -990,6 +1079,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     }
     if (type === "agent_start") {
       flushDeferredPrompt(tabId);
+      logStopBtn(`agent_start tab=${tabId}`);
       patch({
         isStreaming: true,
         lastError: undefined,
@@ -1007,6 +1097,10 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // terminal label ("✓ Agent 已完成" / "■ 已停止") over a message that has not
       // been answered yet is the lie that made "模型不回复" look like a normal end.
       const awaitingSend = deferredPrompts.has(tabId) || st.pendingPromptId !== undefined;
+      {
+        const live = st.messages.filter((m) => m.role === "assistant" && m.status === "streaming").length;
+        logStopBtn(`settled tab=${tabId} liveStreamingMsgs=${live} liveId=${st.liveAssistantId ?? "-"} turn=${st.turn.phase} awaitingSend=${awaitingSend}`);
+      }
       patch({
         isStreaming: false,
         retryInfo: null,
@@ -1067,6 +1161,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // "Retry cancelled" is the user aborting — keep the banner silent.
       const finalError = event.finalError as string | undefined;
       const cancelled = finalError === "Retry cancelled";
+      if (!cancelled && event.success === false) reportTurnFailure(tabId, finalError);
       patch({
         retryInfo: null,
         lastError: !cancelled && event.success === false && finalError ? finalError : undefined,
@@ -1074,13 +1169,27 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       return;
     }
     if (type === "compaction_start") {
-      const reason = event.reason === "manual" ? "手动" : event.reason === "overflow" ? "上下文溢出" : "接近上限";
+      // pi 对「用户 /compact」与「扩展调 ctx.compact()」用的是**同一个入口**
+      // （`session.compact()` → `reason: "manual"`），所以只有我们自己记下的
+      // `manualCompactPendingAt` 才能区分二者。过期（>15s）就不认，否则一次没跑起来的
+      // /compact 会把之后守卫的自动压缩标成手动。
+      const fromApp =
+        st.manualCompactPendingAt !== undefined && Date.now() - st.manualCompactPendingAt < MANUAL_COMPACT_TTL_MS;
+      const reason =
+        event.reason === "manual"
+          ? fromApp
+            ? "手动"
+            : "自动（上下文守卫）"
+          : event.reason === "overflow"
+            ? "上下文溢出"
+            : "接近上限";
       // 留痕：界面能看到「压缩完成」，但看不到**谁触发**、before/after 多少、窗口信念是多少。
       // 少了这行，事后只能去翻会话文件反推（2026-10-13 就是这么干的）。
       logCompaction(`start tab=${tabId} reason=${String(event.reason ?? "?")} note=${reason} contextTokens=${st.contextTokens ?? "?"}`);
       const tokens = st.contextTokens;
       patch({
         compacting: true,
+        manualCompactPendingAt: undefined,
         lastError: undefined,
         compactionStartedAt: Date.now(),
         compactionNote: `${reason}触发${typeof tokens === "number" && tokens > 0 ? `，上下文约 ${Math.round(tokens / 1000)}k tokens` : ""}：pi 正在调用模型把早期对话总结成摘要`,
@@ -1107,26 +1216,33 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
         | { tokensBefore?: number; estimatedTokensAfter?: number; summary?: string }
         | null
         | undefined;
-      const failed = !!(event.errorMessage && !event.aborted);
+      // 「空的压缩」不是故障：pi 在会话投影本来就没什么可摘时直接回
+      // `Nothing to compact (session too small)`（紧接着一次压缩就会是
+      // `Already compacted`）。它是 no-op，不该弹成红字「模型错误」；
+      // 2026-10-16 那次 IT 就是被守卫的**假**触发推到这里的。
+      const skipped = emptyCompactionReason(event.errorMessage);
+      const failed = !!(!skipped && event.errorMessage && !event.aborted);
       const aborted = !!event.aborted;
       const reason = event.reason === "manual" || event.reason === "threshold" || event.reason === "overflow" ? event.reason : undefined;
       logCompaction(
-        `end tab=${tabId} reason=${reason ?? "?"} before=${result?.tokensBefore ?? "?"} after=${result?.estimatedTokensAfter ?? "?"} failed=${failed} aborted=${aborted}${event.errorMessage ? ` error=${String(event.errorMessage).slice(0, 80)}` : ""}`,
+        `end tab=${tabId} reason=${reason ?? "?"} before=${result?.tokensBefore ?? "?"} after=${result?.estimatedTokensAfter ?? "?"} failed=${failed} aborted=${aborted}${skipped ? ` skipped=${skipped}` : ""}${event.errorMessage ? ` error=${String(event.errorMessage).slice(0, 80)}` : ""}`,
       );
       patch({
         compacting: false,
         compactionNote: undefined,
         compactionStartedAt: undefined,
         lastCompactionSummary:
-          !failed && result && typeof result.tokensBefore === "number"
-            ? {
-                before: result.tokensBefore,
-                after: result.estimatedTokensAfter ?? null,
-                summary: typeof result.summary === "string" && result.summary.length > 0 ? result.summary : undefined,
-                reason,
-                at: Date.now(),
-              }
-            : st.lastCompactionSummary,
+          skipped
+            ? { before: st.contextTokens ?? 0, after: null, reason, skipped, at: Date.now() }
+            : !failed && result && typeof result.tokensBefore === "number"
+              ? {
+                  before: result.tokensBefore,
+                  after: result.estimatedTokensAfter ?? null,
+                  summary: typeof result.summary === "string" && result.summary.length > 0 ? result.summary : undefined,
+                  reason,
+                  at: Date.now(),
+                }
+              : st.lastCompactionSummary,
         // Failed compaction is the terminal state for this turn.
         lastError: failed ? (event.errorMessage as string) : undefined,
         abortResolved: aborted ? true : st.abortResolved,
@@ -1139,7 +1255,11 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
             // has to be closed HERE, or the message typed right after cancelling a
             // compaction waits for a settle that can never come.
             ? { phase: "cancelled", lastActivityAt: Date.now(), detail: "已取消压缩" }
-            : st.isStreaming
+            : skipped
+              // pi 拒绝了这次压缩：什么都没发生，回合正常收束（不是 failed），
+              // 也不走 isStreaming 分支 —— 它根本不是一次 agent 运行。
+              ? { phase: "completed", completedAt: Date.now(), lastActivityAt: Date.now(), detail: "上下文无需压缩" }
+              : st.isStreaming
               // Auto-compaction happens INSIDE a live run (overflow) and the agent
               // continues right after it: the turn is still pi's, so a terminal
               // phase here would flash 「✓ Agent 已完成」 mid-turn.
@@ -1302,6 +1422,8 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       });
       const cancelled = interruptedSource !== null;
       const error = cancelled ? undefined : errMsg || stopReason === "error" ? (errMsg ?? "模型返回错误") : undefined;
+      // 失败中心留痕（用户按停止的那种不算：`reportTurnFailure` 自己判定）。
+      if (error) reportTurnFailure(tabId, error);
       const blocks = blocksFromContent(m.content);
       // Attribute the event to the turn that produced it, never to "whatever is
       // last": the aborted turn's message arrives AFTER the next prompt, so a
@@ -1334,7 +1456,10 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       });
       // A stale event that matched nothing is DROPPED: it belongs to a turn that
       // is already gone, and touching the newest bubble is exactly the bug.
-      if (!applied) return;
+      if (!applied) {
+        logStopBtn(`message_end DROPPED tab=${tabId} owner=${owner} stopReason=${stopReason ?? "-"} liveId=${st.liveAssistantId ?? "-"} turnSeq=${st.turnSeq} streamingMsgs=${st.messages.filter((m) => m.role === "assistant" && m.status === "streaming").length}`);
+        return;
+      }
       // NOTE: a cancelled message_end is NOT proof that pi is idle — pi emits it
       // from inside the run (before `activeRun` is cleared), so flushing a
       // deferred prompt here gets it refused with "Agent is already processing".
@@ -1498,31 +1623,45 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       const toolCallId = event.toolCallId as string | undefined;
       if (!toolCallId) return;
       patchMessages((msgs) => {
-        const out = msgs.map((m) => ({ ...m, blocks: m.blocks.map((b) => ({ ...b })) }));
-        for (let i = out.length - 1; i >= 0; i--) {
-          const target = out[i]!.blocks.find((b) => b.kind === "tool" && b.toolCallId === toolCallId);
-          if (target && target.kind === "tool") {
-            if (type === "tool_execution_start") {
-              const args = event.args as Record<string, unknown> | undefined;
-              target.status = "streaming";
-              if (event.toolName) target.name = event.toolName as string;
-              if (args && Object.keys(args).length > 0) target.argsText = JSON.stringify(args, null, 2);
-              target.resultText = "";
-              target.resultDone = false;
-            } else if (type === "tool_execution_update") {
-              const pr = event.partialResult as { content?: unknown; details?: { diff?: unknown } } | undefined;
-              target.resultText = pr ? resultTextOf(pr) : target.resultText;
-            } else {
-              const res = event.result as { content?: unknown; details?: { diff?: unknown } } | undefined;
-              if (res) target.resultText = resultTextOf(res);
-              target.isError = !!event.isError;
-              target.resultDone = true;
-              target.status = "done";
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const message = msgs[i]!;
+          const blockIndex = message.blocks.findIndex((b) => b.kind === "tool" && b.toolCallId === toolCallId);
+          if (blockIndex < 0) continue;
+          const blocks = message.blocks.slice();
+          const target = { ...blocks[blockIndex]! } as Extract<ChatBlock, { kind: "tool" }>;
+          blocks[blockIndex] = target;
+          const updated = { ...message, blocks };
+          if (type === "tool_execution_start") {
+            const args = event.args as Record<string, unknown> | undefined;
+            target.status = "streaming";
+            if (event.toolName) target.name = event.toolName as string;
+            if (args && Object.keys(args).length > 0) target.argsText = JSON.stringify(args, null, 2);
+            target.resultText = "";
+            target.resultDone = false;
+            target.lane = undefined;
+          } else if (type === "tool_execution_update") {
+            const pr = event.partialResult as { content?: unknown; details?: { diff?: unknown } } | undefined;
+            target.resultText = pr ? resultTextOf(pr) : target.resultText;
+            // 子代理调用：流式快照里就有 progress[]，投影后立刻上屏（失败/不认识的
+            // 形状返回 null，界面保持通用工具卡）。
+            if (target.name === "subagent" && pr?.details !== undefined) {
+              const lane = projectSubagentLanes(pr.details);
+              if (lane) target.lane = lane;
             }
-            break;
+          } else {
+            const res = event.result as { content?: unknown; details?: { diff?: unknown } } | undefined;
+            if (res) target.resultText = resultTextOf(res);
+            if (target.name === "subagent" && res?.details !== undefined) {
+              const lane = projectSubagentLanes(res.details);
+              if (lane) target.lane = lane;
+            }
+            target.isError = !!event.isError;
+            target.resultDone = true;
+            target.status = "done";
           }
+          return [...msgs.slice(0, i), updated, ...msgs.slice(i + 1)];
         }
-        return out;
+        return msgs;
       });
       return;
     }
@@ -1672,6 +1811,15 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     // pi answers a prompt immediately (preflight, no model call). If that answer
     // never comes the message was not accepted — say so instead of waiting.
     armPromptAckDeadline(tabId);
+  },
+
+  /** The app is about to send pi a `/compact` RPC: mark the next compaction as
+   *  user-triggered (see ChatTabState.manualCompactPendingAt). */
+  expectManualCompact: (tabId) => {
+    get().ensure(tabId);
+    set((s) => ({
+      states: { ...s.states, [tabId]: { ...s.states[tabId]!, manualCompactPendingAt: Date.now() } },
+    }));
   },
 
   abort: (tabId) => {

@@ -3,7 +3,13 @@ import { ensureThemeVars } from "./theme-vars";
 import { attachInteractionLag } from "./interaction-lag";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import App from "./App";
+import { useChatStore } from "./stores/chatStore";
 import "./styles.css";
+
+// Diagnostics-only handle: probes (scripts/diagnose-*.mjs) drive the REAL store
+// through the production event path (applyEvent) instead of mocking a second one.
+// Not used by app code; harmless in production (a single extra global reference).
+(window as unknown as { useChatStore?: typeof useChatStore }).useChatStore = useChatStore;
 
 // Any renderer JS error lands in the main-process debug log (pipi-debug.log)
 // so remote-side failures are diagnosable without the dev terminal.

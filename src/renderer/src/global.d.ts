@@ -1,9 +1,13 @@
 // Type bridge exposed by preload via contextBridge.
 import type { ApprovalSettings } from "../../shared/approval";
 import type { PackageMirrorSettings } from "../../shared/package-mirror";
+import type { SubagentToolsSettings } from "../../shared/subagent-tools";
 import type { ExtensionUiSurface } from "../../shared/extension-ui";
 import type { PiDrift } from "../../shared/pi-drift";
 import type { TreePageRequest, TreePageResult } from "../../shared/session-page";
+import type { WebSearchStatus } from "../../shared/search-presets";
+import type { CapabilityReport } from "../../shared/capabilities";
+import type { PackageDrift } from "../../shared/package-drift";
 
 export {};
 
@@ -167,6 +171,9 @@ export interface AppSettings {
   /** Mirror locally-installed pi extension packages onto remote/WSL targets.
    *  Absent = off (the ADR 0009 default). */
   packageMirror?: PackageMirrorSettings;
+  /** 子代理工具面（ADR 0019 决策 3）：显式打开才裁 pi-subagents 的
+   *  `disabledFeatures`；缺席 = 不碰那个键。 */
+  subagentTools?: SubagentToolsSettings;
 }
 
 export interface SubagentModelSettings {
@@ -216,6 +223,9 @@ declare global {
       onRpcUiRequest: (id: string, callback: (req: Record<string, unknown>) => void) => () => void;
       /** RPC chat: answer an extension UI dialog ({value} | {confirmed} | {cancelled}). */
       rpcUiResponse: (id: string, response: Record<string, unknown>) => Promise<boolean>;
+      /** 我们自己的扩展发来的控制信号（目前只有 CONTROL_TREE_NAV_CANCELLED，带它属于
+       *  哪次请求）——不是 pi 协议帧，因此不走 onRpcEvent。 */
+      onControl: (id: string, callback: (control: ControlSignal) => void) => () => void;
       /** Extension UI surface: pull the authoritative snapshot once on attach. */
       rpcUiSnapshot: (id: string) => Promise<{ seq: number; surface: ExtensionUiSurface }>;
       /** Extension UI surface: pushes after the snapshot (same channel as the snapshot's source). */
@@ -225,8 +235,18 @@ declare global {
         download: (url: string) => Promise<boolean>;
       };
       update: {
-        checkTarget: (tabId: string) => Promise<{ target: { kind: "ssh" | "wsl" | "local"; label: string }; current: string | null; hasUpdate: boolean; drift: PiDrift; error?: string }>;
+        checkTarget: (tabId: string) => Promise<{
+          target: { kind: "ssh" | "wsl" | "local"; label: string };
+          current: string | null;
+          hasUpdate: boolean;
+          drift: PiDrift;
+          /** 目标机扩展包 vs 本机已装版本（ADR 0019）；探测失败时缺席。 */
+          packages?: PackageDrift;
+          error?: string;
+        }>;
         runTarget: (tabId: string) => Promise<{ ok: boolean; output: string; error?: string }>;
+        /** 把目标机的扩展包同步到本机已装版本（ADR 0019）。 */
+        syncPackagesTarget: (tabId: string) => Promise<{ ok: boolean; output: string; error?: string }>;
         /** App-bundled extensions re-shipped at startup (content changed), pull-once. */
         getExtensionSynced: () => Promise<{ files: string[] }>;
       };
@@ -268,6 +288,10 @@ declare global {
       theme: {
         setMode: (mode: "dark" | "light") => Promise<boolean>;
       };
+      /** System clipboard on a terminal program's behalf (OSC 52). */
+      clipboard: {
+        writeText: (text: string) => Promise<boolean>;
+      };
       file: {
         list: (target?: TargetRef, dirPath?: string, rootPath?: string, noCache?: boolean) => Promise<FileNode[]>;
         /** Lazy tree: list one directory's children on expand (local, SSH, WSL). */
@@ -292,6 +316,18 @@ declare global {
         get: () => Promise<AppSettings>;
         set: (patch: Partial<AppSettings>) => Promise<AppSettings>;
       };
+      /** 联网搜索（ADR 0018）：状态查询与 BYOK 预设应用。 */
+      webSearch: {
+        get: () => Promise<WebSearchStatus>;
+        applyPreset: (input: { key: string; apiKey?: string }) => Promise<WebSearchStatus>;
+        pushToTarget: (
+          input: { kind: "wsl"; distro: string } | { kind: "remote"; remote: RemoteTarget },
+        ) => Promise<{ ok: boolean; error?: string; file?: string; changed?: boolean }>;
+      };
+      /** 能力体检：读该 target 的 agent 目录，返回一份可渲染的报表。 */
+      capabilities: {
+        inspect: (ref?: string | { tabId?: string; remote?: unknown; wsl?: unknown }) => Promise<CapabilityReport>;
+      };
       project: {
         list: () => Promise<ProjectListItem[]>;
         addLocal: (cwd: string) => Promise<ProjectListItem>;
@@ -310,7 +346,7 @@ declare global {
         listProjects: () => Promise<string[]>;
         listRemote: (target: TargetRef, remoteCwd?: string) => Promise<RemoteSessionListResult>;
         delete: (path: string, target?: TargetRef) => Promise<{ ok: boolean; error?: string }>;
-        rename: (path: string, name: string) => Promise<{ ok: boolean; error?: string }>;
+        rename: (path: string, name: string, target?: TargetRef) => Promise<{ ok: boolean; error?: string }>;
         onRemoteUpdated: (callback: (payload: { tabId?: string; remoteKey?: string; remoteCwd: string; sessions: SessionListItem[]; hydratedCount?: number; totalCount?: number }) => void) => () => void;
         onLocalUpdated: (callback: (payload: { cwd: string; sessions: SessionListItem[] }) => void) => () => void;
         setRemoteHydrationPaused: (target: TargetRef, remoteCwd: string, paused: boolean) => Promise<boolean>;

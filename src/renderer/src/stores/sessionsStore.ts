@@ -59,6 +59,38 @@ export const sessionLabel = (s: SessionItem): string => {
 
 const pathTitle = (path: string) => path.replace(/\\/g, "/").split("/").pop() || path;
 
+/** Patch a renamed session into one session list, preserving identity: rows
+ *  that already carry the name keep their object (the sidebar's rows are
+ *  memoized) and an unchanged list keeps its array reference. */
+export function withSessionName(list: SessionItem[], path: string, name: string): SessionItem[] {
+  let changed = false;
+  const next = list.map((s) => {
+    if (s.path !== path || s.name === name) return s;
+    changed = true;
+    return { ...s, name };
+  });
+  return changed ? next : list;
+}
+
+/** Same patch across a keyed list map (per-project local lists, remote caches).
+ *  Lists that do not hold the session keep their identity, and so does the map. */
+export function withSessionNameInLists(
+  lists: Record<string, SessionItem[]>,
+  path: string,
+  name: string,
+): Record<string, SessionItem[]> {
+  let changed = false;
+  const next: Record<string, SessionItem[]> = { ...lists };
+  for (const [key, list] of Object.entries(lists)) {
+    const patched = withSessionName(list, path, name);
+    if (patched !== list) {
+      changed = true;
+      next[key] = patched;
+    }
+  }
+  return changed ? next : lists;
+}
+
 /** In-flight open guards (module-level, not reactive: never a re-render). */
 const openingSessions = new Set<string>();
 
@@ -106,6 +138,9 @@ interface SessionsState {
   openSession: (session: SessionItem, projectCwd?: string) => Promise<void>;
   openRemoteSession: (project: ProjectGroup, session: SessionItem) => Promise<void>;
   deleteSession: (session: SessionItem, project?: ProjectGroup) => Promise<void>;
+  /** Rename a session (right-click in the sidebar, every section). Routed
+   *  through pi when that session is open, appended to its file otherwise. */
+  renameSession: (session: SessionItem, name: string, project?: ProjectGroup) => Promise<{ ok: boolean; error?: string }>;
   batchDelete: (project?: ProjectGroup) => Promise<void>;
   toggleSessionSelect: (path: string) => void;
   selectAllSessions: (items: SessionItem[]) => void;
@@ -322,6 +357,43 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
       set((s) => ({ remoteSessions: { ...s.remoteSessions, [remoteSessionCacheKey(cacheId, project.cwd, project.agentDir)]: remoteList.sessions as SessionItem[] } }));
     }
   },
+  renameSession: async (session, name, project) => {
+    const trimmed = name.replace(/[\r\n]+/g, " ").trim();
+    if (!trimmed) return { ok: false, error: "名称不能为空" };
+    // An OPEN session is renamed through its own pi process — the same path
+    // `/name` uses (`set_session_name`). pi owns that file while it runs, so
+    // writing it from outside could fork the branch tree; a closed session gets
+    // pi's own appended `session_info` entry instead (see main/session-rename.ts).
+    const open = useTabsStore
+      .getState()
+      .tabs.find((t) => t.sessionPath === session.path && (t.mode === "rpc" || t.mode === "sdk"));
+    let result: { ok: boolean; error?: string };
+    if (open) {
+      const res = await window.api.tab.rpcRequest(open.id, { type: "set_session_name", name: trimmed }, 15_000);
+      result = res.success ? { ok: true } : { ok: false, error: res.error ?? "设置会话名失败" };
+    } else {
+      result = await window.api.session.rename(session.path, trimmed, project ? projectTarget(project) : undefined);
+    }
+    if (!result.ok) return result;
+    // Patch the name in place instead of re-listing: a re-list would flash the
+    // just-renamed row back to "同步中…" / "加载中". Main stays the authority —
+    // the file's new mtime (or the patched remote cache) is what the next poll
+    // and hydration see.
+    set((s) => {
+      const sessions = withSessionName(s.sessions, session.path, trimmed);
+      const projectSessions = withSessionNameInLists(s.projectSessions, session.path, trimmed);
+      const remoteSessions = withSessionNameInLists(s.remoteSessions, session.path, trimmed);
+      if (sessions === s.sessions && projectSessions === s.projectSessions && remoteSessions === s.remoteSessions) return {};
+      return { sessions, projectSessions, remoteSessions };
+    });
+    // The middle tab bar shows the same label as the left list (tabs:update is
+    // the authority; this is the same-frame feedback).
+    const tabs = useTabsStore.getState().tabs;
+    if (tabs.some((t) => t.sessionPath === session.path && t.title !== trimmed)) {
+      useTabsStore.getState().setTabs(tabs.map((t) => (t.sessionPath === session.path ? { ...t, title: trimmed } : t)));
+    }
+    return { ok: true };
+  },
   batchDelete: async (project) => {
     const selected = get().selectedSessions;
     if (selected.size === 0) return;
@@ -398,9 +470,24 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
       return { expandedProjects: next };
     });
 
+    // COLLAPSING IS A DISCLOSURE ACTION: it hides this project's session rows
+    // and touches nothing else. It used to run the whole "enter the project"
+    // path below — which activates the row's tab and re-points cwd/tree. For a
+    // WSL distro row (and for an SSH server with no shell tab) that tabId is
+    // just the FIRST tab of the connection, so collapsing a project moved the
+    // reader to a different session in the middle pane. The only thing a
+    // collapse still owes the connection: stop the background hydration it
+    // would otherwise keep taking slots for (ADR 2026-09-11 focus rule).
+    if (!willExpand) {
+      if (project.type === "remote") {
+        await window.api.session.setRemoteHydrationPaused(project.tabId ?? projectTarget(project), project.cwd, true);
+      }
+      return;
+    }
+
     if (project.type === "local") {
       const hasCachedSessions = !!get().projectSessions[project.key]?.length;
-      if (willExpand && !hasCachedSessions) {
+      if (!hasCachedSessions) {
         set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: true } }));
         const list = await window.api.session.list(project.cwd);
         set((s) => ({
@@ -460,20 +547,18 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
       // letting SFTP fail silently into an eternal "正在加载会话信息".
       // probeIfNeeded skips the round trip when this profile connected seconds
       // ago, so repeat clicks stay instant.
-      if (willExpand) {
-        const outcome = await useRemoteStore.getState().probeIfNeeded({
-          host: project.host,
-          user: project.user,
-          port: project.port,
-          password: project.password,
-          agentDir: project.agentDir,
-        });
-        if (!outcome.ok) {
-          failConnect(outcome.needPassword
-            ? `需要登录 ${project.user}@${project.host}：请点击左侧服务器节点输入密码`
-            : outcome.error || `无法连接 ${project.user}@${project.host}`);
-          return;
-        }
+      const outcome = await useRemoteStore.getState().probeIfNeeded({
+        host: project.host,
+        user: project.user,
+        port: project.port,
+        password: project.password,
+        agentDir: project.agentDir,
+      });
+      if (!outcome.ok) {
+        failConnect(outcome.needPassword
+          ? `需要登录 ${project.user}@${project.host}：请点击左侧服务器节点输入密码`
+          : outcome.error || `无法连接 ${project.user}@${project.host}`);
+        return;
       }
     }
 
@@ -517,8 +602,8 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
     });
 
     const remoteCacheKey = remoteSessionCacheKey(cacheId, project.cwd, project.agentDir);
-    await window.api.session.setRemoteHydrationPaused(target, project.cwd, !willExpand);
-    if (willExpand) await window.api.session.prioritizeRemote(target, project.cwd, 2);
+    await window.api.session.setRemoteHydrationPaused(target, project.cwd, false);
+    await window.api.session.prioritizeRemote(target, project.cwd, 2);
     const st = get();
     const cachedTree = st.projectTrees[project.key] ?? useTreeStore.getState().remoteTreeCache[remoteCacheKey];
     if (cachedTree) useTreeStore.getState().setTree(sortFileNodes(cachedTree));
@@ -566,65 +651,63 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
       }
     };
 
-    if (willExpand) {
-      const cachedSessions = st.projectSessions[project.key] ?? st.remoteSessions[remoteCacheKey] ?? [];
-      const hasCachedTree = !!cachedTree?.length;
-      const hasCachedSessions = cachedSessions.length > 0;
-      if (hasCachedSessions) {
-        set((s) => ({ projectSessions: { ...s.projectSessions, [project.key]: cachedSessions } }));
-      }
-      if (hasCachedTree && hasCachedSessions) {
-        set((s) => ({ projectSessionStatus: { ...s.projectSessionStatus, [project.key]: "ready" } }));
-        void window.api.session.listRemote(target, project.cwd).then((listResult) => {
-          set((s) => ({
-            projectSessions: { ...s.projectSessions, [project.key]: listResult.sessions as SessionItem[] },
-            projectErrors: { ...s.projectErrors, [project.key]: listResult.error },
-            projectDiagnostics: { ...s.projectDiagnostics, [project.key]: listResult.diagnostics },
-            projectSessionStatus: { ...s.projectSessionStatus, [project.key]: listResult.error ? "error" : listResult.sessions.length > 0 ? "ready" : "empty" },
-          }));
-        }).catch(() => undefined);
-        set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: false } }));
-        set({ remoteHydration: { phase: "idle" } });
-        return;
-      }
-      set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: true } }));
-      set((s) => ({ projectSessionStatus: { ...s.projectSessionStatus, [project.key]: hasCachedSessions ? "ready" : "loading" } }));
-      set({ remoteHydration: { phase: hasCachedSessions ? "hydrating" : "loading", tabId, remoteKey: tabId ? undefined : cacheId, remoteCwd: project.cwd } });
-
-      if (!hasCachedSessions) {
-        // Bounded like the root listing: this SFTP read runs on the same
-        // possibly-wedged lease and it OWNS projectSessionStatus +
-        // remoteHydration — hanging here is the row's eternal "加载中…".
-        void withDeadline(
-          window.api.session.listRemote(target, project.cwd),
-          REMOTE_ROOT_LIST_DEADLINE_MS,
-          `读取远程会话列表 ${project.cwd}`,
-        ).then((listResult) => {
-          set((s) => ({
-            projectSessions: { ...s.projectSessions, [project.key]: listResult.sessions as SessionItem[] },
-            projectErrors: { ...s.projectErrors, [project.key]: listResult.error },
-            projectDiagnostics: { ...s.projectDiagnostics, [project.key]: listResult.diagnostics },
-            projectSessionStatus: { ...s.projectSessionStatus, [project.key]: listResult.error ? "error" : listResult.sessions.length > 0 ? "ready" : "empty" },
-            projectLoading: { ...s.projectLoading, [project.key]: false },
-          }));
-          set({ remoteHydration: { phase: "idle" } });
-        }).catch((error) => {
-          set((s) => ({
-            projectErrors: { ...s.projectErrors, [project.key]: error instanceof Error ? error.message : String(error) },
-            projectSessionStatus: { ...s.projectSessionStatus, [project.key]: "error" },
-            projectLoading: { ...s.projectLoading, [project.key]: false },
-          }));
-          set({ remoteHydration: { phase: "idle" } });
-        });
-      } else {
-        set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: false } }));
-      }
-
-      if (!hasCachedTree) await adoptRemoteRootListing({ clearHydration: false });
+    // This is the EXPAND path (collapse returned above), so the guarded halves
+    // of the old branch are gone: every statement here runs on a click that
+    // opens the project.
+    const cachedSessions = st.projectSessions[project.key] ?? st.remoteSessions[remoteCacheKey] ?? [];
+    const hasCachedTree = !!cachedTree?.length;
+    const hasCachedSessions = cachedSessions.length > 0;
+    if (hasCachedSessions) {
+      set((s) => ({ projectSessions: { ...s.projectSessions, [project.key]: cachedSessions } }));
+    }
+    if (hasCachedTree && hasCachedSessions) {
+      set((s) => ({ projectSessionStatus: { ...s.projectSessionStatus, [project.key]: "ready" } }));
+      void window.api.session.listRemote(target, project.cwd).then((listResult) => {
+        set((s) => ({
+          projectSessions: { ...s.projectSessions, [project.key]: listResult.sessions as SessionItem[] },
+          projectErrors: { ...s.projectErrors, [project.key]: listResult.error },
+          projectDiagnostics: { ...s.projectDiagnostics, [project.key]: listResult.diagnostics },
+          projectSessionStatus: { ...s.projectSessionStatus, [project.key]: listResult.error ? "error" : listResult.sessions.length > 0 ? "ready" : "empty" },
+        }));
+      }).catch(() => undefined);
+      set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: false } }));
+      set({ remoteHydration: { phase: "idle" } });
       return;
     }
+    set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: true } }));
+    set((s) => ({ projectSessionStatus: { ...s.projectSessionStatus, [project.key]: hasCachedSessions ? "ready" : "loading" } }));
+    set({ remoteHydration: { phase: hasCachedSessions ? "hydrating" : "loading", tabId, remoteKey: tabId ? undefined : cacheId, remoteCwd: project.cwd } });
 
-    await adoptRemoteRootListing({ clearHydration: true });
+    if (!hasCachedSessions) {
+      // Bounded like the root listing: this SFTP read runs on the same
+      // possibly-wedged lease and it OWNS projectSessionStatus +
+      // remoteHydration — hanging here is the row's eternal "加载中…".
+      void withDeadline(
+        window.api.session.listRemote(target, project.cwd),
+        REMOTE_ROOT_LIST_DEADLINE_MS,
+        `读取远程会话列表 ${project.cwd}`,
+      ).then((listResult) => {
+        set((s) => ({
+          projectSessions: { ...s.projectSessions, [project.key]: listResult.sessions as SessionItem[] },
+          projectErrors: { ...s.projectErrors, [project.key]: listResult.error },
+          projectDiagnostics: { ...s.projectDiagnostics, [project.key]: listResult.diagnostics },
+          projectSessionStatus: { ...s.projectSessionStatus, [project.key]: listResult.error ? "error" : listResult.sessions.length > 0 ? "ready" : "empty" },
+          projectLoading: { ...s.projectLoading, [project.key]: false },
+        }));
+        set({ remoteHydration: { phase: "idle" } });
+      }).catch((error) => {
+        set((s) => ({
+          projectErrors: { ...s.projectErrors, [project.key]: error instanceof Error ? error.message : String(error) },
+          projectSessionStatus: { ...s.projectSessionStatus, [project.key]: "error" },
+          projectLoading: { ...s.projectLoading, [project.key]: false },
+        }));
+        set({ remoteHydration: { phase: "idle" } });
+      });
+    } else {
+      set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: false } }));
+    }
+
+    if (!hasCachedTree) await adoptRemoteRootListing({ clearHydration: false });
   },
 
   /**

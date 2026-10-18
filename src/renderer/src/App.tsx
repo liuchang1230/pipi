@@ -38,7 +38,18 @@ import { useSessionsStore } from "./stores/sessionsStore";
 import { useTreeStore } from "./stores/treeStore";
 import { useViewerStore } from "./stores/viewerStore";
 import { useUiStore } from "./stores/uiStore";
-import { updateBannerText } from "./pi-drift-text";
+import {
+  actionVerb,
+  packageDriftActionTitle,
+  packageDriftText,
+  packageSyncResultText,
+  updateActionLabel,
+  updateActionTitle,
+  updateBannerText,
+  updateProgressText,
+  updateResultText,
+} from "./pi-drift-text";
+import { isPiDriftActionable, piDriftAction } from "../../shared/pi-drift";
 import { FailureCenter } from "./components/FailureCenter";
 import { useLayoutStore } from "./stores/layoutStore";
 import type { RemoteServerGroup, SessionItem, RemoteHistoryItem } from "./stores/types";
@@ -129,12 +140,19 @@ function UpdateBanner() {
   const updateInfo = useUiStore((s) => s.updateInfo);
   const updateResult = useUiStore((s) => s.updateResult);
   const piAligning = useUiStore((s) => s.piAligning);
+  const packageDrift = useUiStore((s) => s.packageDrift);
+  const packageResult = useUiStore((s) => s.packageResult);
+  const packagesSyncing = useUiStore((s) => s.packagesSyncing);
   const extNotice = useUiStore((s) => s.extNotice);
   const tabs = useTabsStore((s) => s.tabs);
   const activeTab = useTabsStore((s) => s.activeTab);
   const activeIsChat = !!tabs.find((t) => t.id === activeTab && (t.mode === "rpc" || t.mode === "sdk"));
 
-  if ((!appUpdateInfo && !updateInfo && !extNotice && !updateResult) || activeIsChat) return null;
+  if (
+    (!appUpdateInfo && !updateInfo && !extNotice && !updateResult && !packageDrift && !packageResult) ||
+    activeIsChat
+  )
+    return null;
   return (
     <div className="update-banner">
       {appUpdateInfo && (
@@ -166,9 +184,7 @@ function UpdateBanner() {
       {updateResult ? (
         <div className={`update-banner-row${updateResult.ok ? " ok" : " err"}`}>
           <span>
-            {updateResult.ok
-              ? `已对齐到配套版本 ${updateResult.version ?? "?"}，请重启标签页生效`
-              : `对齐失败：${updateResult.error ?? "未知错误"}`}
+            {updateResultText(updateResult)}
           </span>
           <button className="update-banner-close" onClick={() => useUiStore.getState().setUpdateResult(null)} title="关闭">×</button>
         </div>
@@ -176,17 +192,38 @@ function UpdateBanner() {
         <div className="update-banner-row">
           <span>
             {piAligning
-              ? "正在对齐目标机上的 pi…"
+              ? updateProgressText(updateInfo.drift)
               : updateBannerText(updateInfo)}
           </span>
           <button
             className="btn btn-primary update-banner-btn"
             disabled={piAligning}
+            title={updateActionTitle(updateInfo.drift)}
             onClick={() => void useUiStore.getState().runPiAlign()}
           >
-            {piAligning ? "对齐中…" : "对齐版本"}
+            {piAligning ? `${actionVerb(piDriftAction(updateInfo.drift))}中…` : updateActionLabel(updateInfo.drift)}
           </button>
           <button className="update-banner-close" onClick={() => useUiStore.getState().setUpdateInfo(null)} title="关闭">×</button>
+        </div>
+      ) : null}
+      {/* 目标机扩展包落后：独立一行（ADR 0019）——与 pi 漂移是两个事实、两个动作。 */}
+      {packageResult ? (
+        <div className={`update-banner-row${packageResult.ok ? " ok" : " err"}`}>
+          <span>{packageSyncResultText(packageResult)}</span>
+          <button className="update-banner-close" onClick={() => useUiStore.getState().setPackageResult(null)} title="关闭">×</button>
+        </div>
+      ) : packageDrift ? (
+        <div className="update-banner-row">
+          <span>{packagesSyncing ? "正在同步扩展包…" : packageDriftText(packageDrift)}</span>
+          <button
+            className="btn btn-primary update-banner-btn"
+            disabled={packagesSyncing}
+            title={packageDriftActionTitle(packageDrift)}
+            onClick={() => void useUiStore.getState().syncTargetPackages()}
+          >
+            {packagesSyncing ? "同步中…" : "同步扩展包"}
+          </button>
+          <button className="update-banner-close" onClick={() => useUiStore.getState().setPackageDrift(null)} title="关闭">×</button>
         </div>
       ) : null}
     </div>
@@ -297,18 +334,39 @@ export default function App() {
       const prevActive = activeTabRef.current;
       if (!id) {
         useUiStore.getState().setUpdateInfo(null);
+        useUiStore.getState().setPackageDrift(null);
+        useUiStore.getState().setPackageResult(null);
       } else if (r) {
         useUiStore.getState().setUpdateInfo(null);
         useUiStore.getState().setUpdateResult(null);
+        useUiStore.getState().setPackageDrift(null);
+        useUiStore.getState().setPackageResult(null);
         window.api.update.checkTarget(id).then((info) => {
           if (activeTabRef.current !== id) return;
-          if (info.hasUpdate) {
+          // ADR 0015：可修的漂移（版本不对、没装、装了跑不起来）都该有一条带
+          // 动作的横幅，而不只是探测失败的 toast。这里必须用 isPiDriftActionable
+          // 而不是 info.hasUpdate —— 后者在 absent/unrunnable 时是 false（没有
+          // `current` 可比较），于是那两个最该修的状态反而没有入口。
+          //
+          // 而且**只给这一个面**：横幅已经是可见、可点、常驻的了，再往
+          // FailureCenter 里报一条同样的事实，用户就会在上面一条、下面又一条
+          // （实测反馈「提示太多了，很乱」）。FailureCenter 留给「没探明」那种
+          // 没有动作的失败。
+          // 扩展包落后（ADR 0019）：与 pi 漂移相互独立——pi 已对齐而包落后是常态（
+          // 本机升了包、远端还是旧的）。提示面与漂移相同：同一个横幅，但独立一行，
+          // 因为它们是两个不同的事实、两个不同的动作。
+          const pk = info.packages;
+          if (pk && (pk.entries.length > 0 || pk.extra.length > 0)) {
+            useUiStore.getState().setPackageDrift({ ...pk, targetLabel: info.target.label, targetTabId: id });
+          } else {
+            useUiStore.getState().setPackageDrift(null);
+          }
+          if (isPiDriftActionable(info.drift)) {
             useUiStore.getState().setUpdateInfo({ drift: info.drift, targetLabel: info.target.label, targetTabId: id });
             return;
           }
-          // The remote pi probe failed (missing pi / runtime too old / …):
-          // surface the reason once per tab instead of failing silently.
-          // 硬规则 8：这不能只是 3 秒 toast —— 同一条也进 FailureCenter。
+          // 只是没探明（传输失败 / 超时 / 输出里没有版本）：没有可点的动作，
+          // 只能让用户知道为什么。
           if (info.error && !probeErrorShownRef.current.has(id)) {
             probeErrorShownRef.current.add(id);
             useUiStore.getState().showToast(`${info.target.label}：${info.error}`, "err", { failure: true, cause: info.error });
@@ -318,6 +376,8 @@ export default function App() {
         // 本机标签：只说目标机的事（ADR 0009 —— app 不再提示升级本机 pi）。
         useUiStore.getState().setUpdateInfo(null);
         useUiStore.getState().setUpdateResult(null);
+        useUiStore.getState().setPackageDrift(null);
+        useUiStore.getState().setPackageResult(null);
       }
       activeTabRef.current = id;
       if (!id) {

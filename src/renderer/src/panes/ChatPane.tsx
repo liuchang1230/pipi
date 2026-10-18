@@ -13,9 +13,19 @@ import { useChatStore, exitBannerText, type ChatBlock, type ChatMessage } from "
 import { useTabsStore } from "../stores/tabsStore";
 import { useTasksStore, useTask } from "../stores/tasksStore";
 import { useUiStore } from "../stores/uiStore";
-import { updateBannerText } from "../pi-drift-text";
-import { UiDialog, handleFireAndForget, type UiRequest } from "../dialogs/UiDialog";
 import {
+  actionVerb,
+  packageDriftActionTitle,
+  packageDriftText,
+  packageSyncResultText,
+  updateActionLabel,
+  updateActionTitle,
+  updateBannerText,
+  updateProgressText,
+  updateResultText,
+} from "../pi-drift-text";
+import { piDriftAction } from "../../../shared/pi-drift";
+import { UiDialog, handleFireAndForget, type UiRequest } from "../dialogs/UiDialog";import {
   QuestionnaireDialog,
   buildFlushResponse,
   buildFlushSteps,
@@ -26,12 +36,10 @@ import {
   type QQuestion,
 } from "../dialogs/QuestionnaireDialog";
 import { TreeDialog } from "../dialogs/TreeDialog";
-import { DiffView, editsToDiff, isDiffish, parseEditArgs } from "../components/DiffView";
-import {
-  fmtDuration,
-  summarizeTool,
-  type ToolSummary,
-} from "../components/tool-summary";
+import { CHAT_MARKDOWN_MAX_CHARS, MessageView, fmtTokens } from "./transcript/messages";
+import { CapabilitiesDialog } from "../dialogs/CapabilitiesDialog";
+import { docksPrompt } from "../dialogs/tree-dock";
+import { treeNavPending } from "../stores/treeNavStore";
 import { SlashMenu } from "../components/SlashMenu";
 import { SkillChips } from "../components/SkillChips";
 import { ExtensionStatusChips, ExtensionUiZone } from "../components/ExtensionUiZone";
@@ -40,11 +48,12 @@ import { editorTextAction, titleOf } from "../stores/extension-ui-view";
 import { FileMentionMenu } from "../components/FileMentionMenu";
 import { Icon } from "../components/Icon";
 import { fileMentionPaths, fileMentionTokenAt, filterFileMentions, replaceFileMention, type FileMention } from "../file-mentions";
-import { modelSyncAppliesTo } from "../model-sync";
+import { modelSyncAppliesTo, waitForModelSyncCommand } from "../model-sync";
+import { modelLabel, modelTooltip } from "../model-label";
 import { projectLabelForTab } from "../project-label";
 import { createHistoryGate } from "./history-gate";
 import { IDLE_TIMEOUT_MS, windowStart } from "./transcript-mount";
-import { initialViewportState, mountFor, step, type ViewportAdapter, type ViewportEvent, type ViewportState } from "./transcript-viewport";
+import { AT_BOTTOM_SLACK_PX, initialViewportState, mountFor, step, type ViewportAdapter, type ViewportEvent, type ViewportState } from "./transcript-viewport";
 import {
   HISTORY_TASK_LABEL,
   HISTORY_TASK_POLICY,
@@ -59,10 +68,6 @@ function fmtElapsed(s: number): string {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
-/** Context sizes in the compaction notice: 150000 → "150k". */
-function fmtTokens(n: number): string {
-  return n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
-}
 
 /** Await `p`, or resolve `null` if it takes longer than `ms` (and map a
  *  rejection to `null`). The timer is cleared whenever the race settles, so a
@@ -118,403 +123,8 @@ import {
   type SessionCommand,
 } from "../commands";
 
-// --- Block renderers --------------------------------------------------------
-
-/** Inline budget for a FINISHED thinking block. Streaming text is never
- *  truncated: the tail is what the reader is watching grow. */
-const THINKING_INLINE_MAX_CHARS = 3000;
-/** A streaming thinking block grows one token at a time, and re-running the
- *  Markdown pipeline (+ highlight.js) per token costs far more than the paint —
- *  the same trade-off the assistant text block makes below. Rich text therefore
- *  refreshes on a timer while the block streams, and exactly once when it ends. */
-const THINKING_MD_THROTTLE_MS = 400;
-
-/**
- * Leading + trailing throttle: the first delta paints immediately (thinking must
- * not look dead when it starts) and the last one always lands, so the rendered
- * text can never lag the model by more than THINKING_MD_THROTTLE_MS. `done` is
- * passed through exactly — the final render has to be byte-faithful.
- */
-function useThrottledText(text: string, done: boolean): string {
-  const [shown, setShown] = useState(text);
-  // The trailing timer fires outside React's render, so it reads the newest text
-  // through a ref rather than closing over the text of the render that armed it.
-  // Synced in an effect (declared first, so it runs before the throttle effect of
-  // the same commit) rather than during render.
-  const latestRef = useRef(text);
-  const lastAtRef = useRef(0);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    latestRef.current = text;
-  }, [text]);
-
-  useEffect(() => {
-    if (done) {
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = null;
-      setShown(text);
-      return;
-    }
-    const elapsed = Date.now() - lastAtRef.current;
-    if (elapsed >= THINKING_MD_THROTTLE_MS) {
-      lastAtRef.current = Date.now();
-      setShown(text);
-      return;
-    }
-    if (timerRef.current) return; // a trailing update is already scheduled
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      lastAtRef.current = Date.now();
-      setShown(latestRef.current);
-    }, THINKING_MD_THROTTLE_MS - elapsed);
-  }, [text, done]);
-
-  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
-
-  return done ? text : shown;
-}
-
-function ThinkingBlock({ block }: { block: Extract<ChatBlock, { kind: "thinking" }> }) {
-  // Expanded by default: the reasoning is content, not noise, and the summary
-  // line stays on as the collapse affordance.
-  const [open, setOpen] = useState(true);
-  const [showFull, setShowFull] = useState(false);
-  const streaming = !block.done;
-  const rich = useThrottledText(block.text, block.done);
-  // Truncate only a FINISHED block — cutting a live stream short would hide the
-  // newest reasoning, which is exactly the part being read.
-  const truncated = block.done && !showFull && block.text.length > THINKING_INLINE_MAX_CHARS;
-  const body = truncated ? block.text.slice(0, THINKING_INLINE_MAX_CHARS) : rich;
-  return (
-    <details className="chat-thinking" open={open} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
-      <summary>{streaming ? "思考中…" : `思考过程 · ${block.text.length.toLocaleString()} 字`}</summary>
-      {/* Mounted only while expanded: a collapsed `<details>` still mounts and
-          (under react-markdown) parses its children, so a transcript full of
-          collapsed thinking blocks would pay for all of them. */}
-      {open && body.trim().length > 0 && (
-        <div className="chat-thinking-body">
-          <Markdown content={body} plainCode={block.text.length > CHAT_MARKDOWN_MAX_CHARS} disableStrikeThrough />
-        </div>
-      )}
-      {open && truncated && (
-        <button className="chat-expand-output" onClick={() => setShowFull(true)}>
-          展开完整思考（{block.text.length.toLocaleString()} 字）
-        </button>
-      )}
-      {open && block.done && showFull && block.text.length > THINKING_INLINE_MAX_CHARS && (
-        <button className="chat-expand-output" onClick={() => setShowFull(false)}>
-          收起
-        </button>
-      )}
-    </details>
-  );
-}
-
-const INLINE_PREVIEW_MAX_CHARS = 24_000;
-
-function CollapsibleText({
-  text,
-  className,
-  label,
-}: {
-  text: string;
-  className: string;
-  label: string;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const truncated = text.length > INLINE_PREVIEW_MAX_CHARS;
-  const shown = truncated && !expanded ? text.slice(0, INLINE_PREVIEW_MAX_CHARS) : text;
-  return (
-    <>
-      <pre className={className}>{shown || "(空)"}</pre>
-      {truncated && (
-        <button className="chat-expand-output" onClick={() => setExpanded((value) => !value)}>
-          {expanded ? `收起 ${label}` : `展开完整${label}（${text.length.toLocaleString()} 字）`}
-        </button>
-      )}
-    </>
-  );
-}
-
-function ToolBlock({ block }: { block: Extract<ChatBlock, { kind: "tool" }> }) {
-  // Collapsed by default; failures auto-expand the result area so errors are
-  // visible without a click. args/result stay click-to-toggle.
-  const [showArgs, setShowArgs] = useState(false);
-  const failed = block.isError === true;
-  const [showResult, setShowResult] = useState(failed);
-  // Live-streamed failures arrive after mount → auto-expand when isError turns
-  // true so the error is visible without a click (never auto-collapse).
-  useEffect(() => {
-    if (block.isError) setShowResult(true);
-  }, [block.isError]);
-  const running = block.status === "streaming";
-  const resultText = block.resultText ?? "";
-  const isDiff = isDiffish(resultText);
-  const summary = useMemo(
-    () => summarizeTool(block.name, block.argsText, resultText, block.isError),
-    [block.name, block.argsText, resultText, block.isError],
-  );
-  // edit tool: render a real diff from args (oldText→newText) even before
-  // the result arrives — args-only JSON is unreadable.
-  const editDiff = useMemo(() => {
-    if (block.name !== "edit") return null;
-    try {
-      const { path, edits } = parseEditArgs(JSON.parse(block.argsText || "{}"));
-      return edits.length ? editsToDiff(path, edits) : null;
-    } catch {
-      return null;
-    }
-  }, [block.name, block.argsText]);
-  // bash tool: render the command as a shell snippet rather than exposing its
-  // transport JSON (`{ command, cwd, timeout… }`) to the user.
-  const bashPreview = useMemo(() => {
-    if (block.name !== "bash") return null;
-    try {
-      const args = JSON.parse(block.argsText || "{}") as { command?: unknown; cwd?: unknown; timeout?: unknown };
-      if (typeof args.command !== "string") return null;
-      return {
-        command: args.command,
-        cwd: typeof args.cwd === "string" ? args.cwd : undefined,
-        timeout: typeof args.timeout === "number" ? args.timeout : undefined,
-      };
-    } catch {
-      return null;
-    }
-  }, [block.name, block.argsText]);
-  // write tool: show path + content preview instead of JSON args.
-  const writePreview = useMemo(() => {
-    if (block.name !== "write_file" && block.name !== "write") return null;
-    try {
-      const args = JSON.parse(block.argsText || "{}") as { path?: string; content?: string };
-      if (typeof args.content !== "string" && typeof args.path !== "string") return null;
-      return { path: args.path ?? "", content: args.content ?? "" };
-    } catch {
-      return null;
-    }
-  }, [block.name, block.argsText]);
-  // apply_patch: the patch argument is already a unified diff → render it.
-  const patchDiff = useMemo(() => {
-    if (block.name !== "apply_patch" && block.name !== "patch") return null;
-    try {
-      const args = JSON.parse(block.argsText || "{}") as { patch?: unknown };
-      if (typeof args.patch === "string" && isDiffish(args.patch)) return args.patch;
-    } catch {
-      /* partial args */
-    }
-    return null;
-  }, [block.name, block.argsText]);
-  // JSON result texts get pretty-printed instead of raw single-line dumps.
-  const prettyResult = useMemo(() => {
-    const t = resultText.trim();
-    if (!t.startsWith("{") && !t.startsWith("[")) return null;
-    try {
-      return JSON.stringify(JSON.parse(t), null, 2);
-    } catch {
-      return null;
-    }
-  }, [resultText]);
-  // Edit diff defaults to collapsed: the head row shows a +N −N diffstat and
-  // the full diff renders only when the row is expanded. Not force-opened on
-  // failure — a failed edit did NOT apply, so showing its would-be diff
-  // misleads; the auto-expanded error result explains what went wrong instead.
-  const hasDiffDetail = !!editDiff && !isDiff;
-  return (
-    <div className={`chat-tool${block.isError ? " error" : ""}`}>
-      <div
-        className="chat-tool-head"
-        onClick={() => setShowArgs((v) => !v)}
-        role="button"
-        tabIndex={0}
-        aria-expanded={showArgs}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setShowArgs((v) => !v);
-          }
-        }}
-      >
-        <span className={`chat-tool-dot${running ? " running" : ""}`} />
-        <span className="chat-tool-name">{block.name ?? "tool"}</span>
-        <ToolSummaryView summary={summary} running={running} />
-        <span className="chat-tool-toggle">{showArgs ? "▾" : "▸"}</span>
-      </div>
-      {showArgs && bashPreview && (
-        <div className="chat-tool-command">
-          {bashPreview.cwd && <div className="chat-tool-command-meta">$ cd {bashPreview.cwd}</div>}
-          <pre><code>{bashPreview.command}</code></pre>
-          {bashPreview.timeout !== undefined && <div className="chat-tool-command-meta">超时：{bashPreview.timeout} ms</div>}
-        </div>
-      )}
-      {showArgs && !bashPreview && !writePreview && (editDiff ? (
-        <div className="chat-tool-editdiff">
-          <div className="chat-tool-result-head">编辑参数（diff 视图）</div>
-          <DiffView diffText={editDiff} />
-        </div>
-      ) : patchDiff ? (
-        <div className="chat-tool-editdiff">
-          <div className="chat-tool-result-head">补丁内容（diff 视图）</div>
-          <DiffView diffText={patchDiff} />
-        </div>
-      ) : (
-        <pre className="chat-tool-args">
-          {block.argsText || (running ? "(参数生成中…)" : "")}
-        </pre>
-      ))}
-      {showArgs && writePreview && (
-        <div className="chat-tool-editdiff">
-          <div className="chat-tool-result-head">写入 {writePreview.path || "（未知路径）"}</div>
-          <pre className="chat-tool-write-preview">{writePreview.content || "（空内容）"}</pre>
-        </div>
-      )}
-      {hasDiffDetail && showArgs && (
-        <div className="chat-tool-editdiff">
-          <div className="chat-tool-result-head">编辑预览</div>
-          <DiffView diffText={editDiff!} />
-        </div>
-      )}
-      {(block.resultDone || running) && (
-        <div
-          className="chat-tool-result-wrap"
-          onClick={() => setShowResult((v) => !v)}
-          role="button"
-          tabIndex={0}
-          aria-expanded={showResult}
-          aria-label={running ? "工具执行中，点按展开或收起输出" : block.isError ? "执行失败，点按展开或收起错误信息" : "点按展开或收起执行结果"}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              setShowResult((v) => !v);
-            }
-          }}
-        >
-          <div className="chat-tool-result-head">
-            {running ? "执行中…" : block.isError ? "执行失败" : "执行结果"}
-            <span>{showResult ? "▾" : "▸"}</span>
-          </div>
-          {showResult &&
-            (isDiff ? (
-              <div className="chat-tool-result diff">
-                <DiffView diffText={resultText} />
-              </div>
-            ) : prettyResult ? (
-              <CollapsibleText text={prettyResult} className={`chat-tool-result${block.isError ? " error" : ""}`} label="结果" />
-            ) : (
-              <CollapsibleText text={resultText} className={`chat-tool-result${block.isError ? " error" : ""}`} label="结果" />
-            ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** Right side of the collapsed head row: object + result status. */
-const ToolSummaryView = memo(function ToolSummaryView({
-  summary,
-  running,
-}: {
-  summary: ToolSummary | null;
-  running: boolean;
-}) {
-  if (!summary || running) return <span className="chat-tool-summary" />;
-  return (
-    <span className="chat-tool-summary">
-      {summary.object && (
-        <span className="chat-tool-object" title={summary.object}>
-          {summary.objectDir && <span className="chat-tool-object-dir">{summary.objectDir}</span>}
-          {summary.object}
-        </span>
-      )}
-      {summary.size && <span className="chat-tool-chip">{summary.size}</span>}
-      {summary.stat && (
-        <span className="chat-tool-chip">
-          <span className="diffstat-add">+{summary.stat.adds}</span> <span className="diffstat-del">−{summary.stat.dels}</span>
-        </span>
-      )}
-      {summary.durationMs !== undefined && <span className="chat-tool-chip">{fmtDuration(summary.durationMs)}</span>}
-      {summary.lines !== undefined && <span className="chat-tool-chip">{summary.lines} 行</span>}
-      {summary.exitCode !== undefined && summary.exitCode !== 0 && (
-        <span className="chat-tool-chip chip-fail">exit {summary.exitCode}</span>
-      )}
-      <span className={`chat-tool-status${summary.alert ? " fail" : ""}`}>{summary.alert ? "✗" : "✓"}</span>
-    </span>
-  );
-});
-
-const CHAT_MARKDOWN_MAX_CHARS = 120_000;
-
-const AssistantBlocks = memo(function AssistantBlocks({ blocks }: { blocks: ChatBlock[] }) {
-  return (
-    <div className="chat-msg-blocks">
-      {blocks.map((b, i) => {
-        if (b.kind === "thinking") return <ThinkingBlock key={i} block={b} />;
-        if (b.kind === "tool") return <ToolBlock key={i} block={b} />;
-        const text = b.kind === "text" ? b.text : "";
-        if (!text.trim()) return <div key={i} className="chat-msg-empty" />;
-        // Markdown parsing + highlight.js on every token is much more
-        // expensive than the terminal's plain text paint. Keep the active
-        // block lightweight and parse Markdown once the block is complete.
-        if (b.kind === "text" && !b.done) {
-          return <div key={i} className="chat-msg-md chat-msg-streaming">{text}</div>;
-        }
-        return (
-          <div key={i} className="chat-msg-md">
-            <Markdown content={text} plainCode={text.length > CHAT_MARKDOWN_MAX_CHARS} disableStrikeThrough />
-          </div>
-        );
-      })}
-    </div>
-  );
-});
-
-const MessageView = memo(function MessageView({ message }: { message: ChatMessage }) {
-  if (message.role === "summary") {
-    // pi's compaction summary is a CONTEXT artifact: it was never typed by the
-    // user and never written by the model. Collapsed by default (a real summary
-    // is thousands of characters), and emphatically not a user bubble — see
-    // shared/transcript.ts for the two shapes this arrives in.
-    const text = message.blocks[0]?.kind === "text" ? message.blocks[0].text : "";
-    return (
-      <details className="chat-msg summary">
-        <summary>
-          上下文摘要
-          {typeof message.tokensBefore === "number" ? `（压缩前约 ${fmtTokens(message.tokensBefore)} tokens）` : ""}
-          {" "}
-          <span className="chat-msg-summary-hint">点开查看</span>
-        </summary>
-        <div className="chat-msg-md">
-          <Markdown content={text} plainCode={text.length > CHAT_MARKDOWN_MAX_CHARS} disableStrikeThrough />
-        </div>
-      </details>
-    );
-  }
-  if (message.role === "user") {
-    const text = message.blocks[0]?.kind === "text" ? message.blocks[0].text : "";
-    return (
-      <div className="chat-msg user">
-        <div className="chat-bubble user">{text}</div>
-      </div>
-    );
-  }
-  return (
-    <div className="chat-msg assistant">
-      <div className="chat-bubble assistant">
-        <AssistantBlocks blocks={message.blocks} />
-        {message.error && <div className="chat-msg-error">⚠ 模型错误：{message.error}</div>}
-        {/* A user-requested stop, NOT a failure: pi reports an abort as
-            `stopReason: "error"` + "This operation was aborted", which used to
-            render as the red 模型错误 above (see shared/abort-message.ts). */}
-        {/* 只在**能证明**是用户按的时候才这么说：pi 自己的 15s 超时抛出的文案与
-            「用户按了停止」逐字相同，把它说成「你中断了本轮」正是 2026-10-13 那次误报。 */}
-        {message.interrupted && (
-          <div className="chat-msg-interrupted" title={message.interruptedBy === "user" ? "你按了停止" : "本轮被中断（上游超时/断流；上一条已放回输入框，回车即可重试）"}>
-            {message.interruptedBy === "user" ? "■ 已停止（你中断了本轮）" : "■ 本轮被中断"}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-});
+/** 压缩完成后延迟多久做本地重建（给「压缩完成」横幅留一拍）。 */
+const COMPACTION_REBUILD_DELAY_MS = 2_500;
 
 /** 聊天页通知条：app 更新 + 目标机 pi 对齐 + 内置扩展更新。与全局 UpdateBanner 读同一
  * uiStore（对齐成功/关闭在任意一处生效，两处同步消失）。 */
@@ -523,8 +133,11 @@ function ChatNotices() {
   const updateInfo = useUiStore((s) => s.updateInfo);
   const updateResult = useUiStore((s) => s.updateResult);
   const piAligning = useUiStore((s) => s.piAligning);
+  const packageDrift = useUiStore((s) => s.packageDrift);
+  const packageResult = useUiStore((s) => s.packageResult);
+  const packagesSyncing = useUiStore((s) => s.packagesSyncing);
   const extNotice = useUiStore((s) => s.extNotice);
-  if (!appUpdateInfo && !updateInfo && !extNotice && !updateResult) return null;
+  if (!appUpdateInfo && !updateInfo && !extNotice && !updateResult && !packageDrift && !packageResult) return null;
   return (
     <div className="chat-notices">
       {appUpdateInfo && (
@@ -554,9 +167,7 @@ function ChatNotices() {
       {updateResult ? (
         <div className={`chat-notice update${updateResult.ok ? " ok" : " err"}`}>
           <span className="chat-notice-text">
-            {updateResult.ok
-              ? `已对齐到配套版本 ${updateResult.version ?? "?"}，请重启标签页生效`
-              : `对齐失败：${updateResult.error ?? "未知错误"}`}
+            {updateResultText(updateResult)}
           </span>
           <button className="chat-notice-close" onClick={() => useUiStore.getState().setUpdateResult(null)} title="关闭">×</button>
         </div>
@@ -564,17 +175,39 @@ function ChatNotices() {
         <div className="chat-notice update">
           <span className="chat-notice-text">
             {piAligning
-              ? "正在对齐目标机上的 pi…"
+              ? updateProgressText(updateInfo.drift)
               : updateBannerText(updateInfo)}
           </span>
           <button
             className="btn btn-primary chat-notice-btn"
             disabled={piAligning}
+            title={updateActionTitle(updateInfo.drift)}
             onClick={() => void useUiStore.getState().runPiAlign()}
           >
-            {piAligning ? "对齐中…" : "对齐版本"}
+            {piAligning ? `${actionVerb(piDriftAction(updateInfo.drift))}中…` : updateActionLabel(updateInfo.drift)}
           </button>
           <button className="chat-notice-close" onClick={() => useUiStore.getState().setUpdateInfo(null)} title="关闭">×</button>
+        </div>
+      ) : null}
+      {packageResult ? (
+        <div className={`chat-notice update${packageResult.ok ? " ok" : " err"}`}>
+          <span className="chat-notice-text">{packageSyncResultText(packageResult)}</span>
+          <button className="chat-notice-close" onClick={() => useUiStore.getState().setPackageResult(null)} title="关闭">×</button>
+        </div>
+      ) : packageDrift ? (
+        <div className="chat-notice update">
+          <span className="chat-notice-text">
+            {packagesSyncing ? "正在同步扩展包…" : packageDriftText(packageDrift)}
+          </span>
+          <button
+            className="btn btn-primary chat-notice-btn"
+            disabled={packagesSyncing}
+            title={packageDriftActionTitle(packageDrift)}
+            onClick={() => void useUiStore.getState().syncTargetPackages()}
+          >
+            {packagesSyncing ? "同步中…" : "同步扩展包"}
+          </button>
+          <button className="chat-notice-close" onClick={() => useUiStore.getState().setPackageDrift(null)} title="关闭">×</button>
         </div>
       ) : null}
     </div>
@@ -601,7 +234,7 @@ const HIDDEN_TIMELINE = {
   compactionNote: undefined as string | undefined,
   compactionStartedAt: undefined as number | undefined,
   lastCompactionSummary: undefined as
-    | { before: number; after: number | null; summary?: string; reason?: "manual" | "threshold" | "overflow"; at: number }
+    | { before: number; after: number | null; summary?: string; reason?: "manual" | "threshold" | "overflow"; skipped?: string; at: number }
     | undefined,
   retryInfo: null,
   steeringQueue: [] as string[],
@@ -616,12 +249,15 @@ const ChatTimeline = memo(function ChatTimeline({
   bootTimedOut,
   bootTimeoutDetail,
   onRetryHistory,
+  onRebuildAfterCompaction,
 }: {
   tabId: string;
   bootTimedOut: boolean;
   bootTimeoutDetail?: string | null;
   /** Re-request the transcript (the task's own retry is preferred when registered). */
   onRetryHistory: () => void;
+  /** 压缩完成后的静默重建（ChatView 的 afterCompaction 路）。 */
+  onRebuildAfterCompaction: () => void;
 }) {
   const timeline = useChatStore(useShallow((s) => {
     const st = s.states[tabId];
@@ -691,7 +327,21 @@ const ChatTimeline = memo(function ChatTimeline({
   // 这类状态变化触发重渲染；无变化的转移身份稳定，所以「派发 → 重渲染 → 再派发」
   // 不会自激（这正是 module 契约第 8 条要保证的事）。
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [layoutEpoch, bumpLayoutEpoch] = useReducer((n: number) => n + 1, 0);
+  const onLayoutChange = useCallback(() => bumpLayoutEpoch(), []);
+  const rebuildPinRef = useRef(false);
   const viewportRef = useRef<ViewportState>(initialViewportState());
+  /**
+   * 转录身份：**跨「同一条会话被重新解析」稳定**。以前用 `messages[0]`（对象身份），
+   * 早期文件窗口与挂载快照各自重建消息对象 → 视口把同一会话读成「换了会话」，
+   * 挂载预算 60→10→60（真机实测 ~580ms 空闲切片浪费）。
+   * tabId 保证不同标签不串，sessionPath 保证同一标签换会话（fork/new/切会话）能被认出；
+   * sessionPath 从无到有只发生一次（首次落盘），重置一次预算，可接受。
+   */
+  const transcriptKey = useTabsStore((s) => {
+    const tab = s.tabs.find((t) => t.id === tabId);
+    return `${tabId} ${tab?.sessionPath ?? ""}`;
+  });
   const [, bumpViewport] = useReducer((n: number) => n + 1, 0);
   const pendingFramesRef = useRef<Set<number>>(new Set());
   const viewportAdapter = useMemo<ViewportAdapter>(
@@ -745,7 +395,7 @@ const ChatTimeline = memo(function ChatTimeline({
   const viewport = viewportRef.current;
   // render 期只问「纯」的那一半：预算不需要测量，而它必须与这一帧的 messages 同时就位
   // （否则首次提交渲染的是空容器，跳底量到空高度 —— 契约第 9 条）。
-  const renderedMount = mountFor(viewport, messages.length, messages[0]);
+  const renderedMount = mountFor(viewport, messages.length, transcriptKey);
   const mountedCount = renderedMount.mounted;
   const visibleMessages = useMemo(
     () => messages.slice(windowStart(messages.length, mountedCount)),
@@ -760,14 +410,24 @@ const ChatTimeline = memo(function ChatTimeline({
    * 但补钉那一帧只改 `repin`，不会让这个 effect 再跑 —— 否则流式期间会自激。
    */
   useLayoutEffect(() => {
+    if (rebuildPinRef.current) {
+      rebuildPinRef.current = false;
+      if (!viewportRef.current.followPaused) {
+        viewportAdapter.setScrollTop(viewportAdapter.measure().scrollHeight);
+      }
+    }
     dispatchViewport({
       type: "提交",
       total: messages.length,
-      oldest: messages[0],
+      transcriptKey,
       loaded: timeline.historyLoaded,
       streaming: isStreaming,
+      // 「读者想读最新」就是视口自己的意图位（`followPaused` 只由真实上滚/离底滚动置位）。
+      // pane 不再自己算一遍几何：那条重复规则把一个子像素夹取值（钉到 7690、
+      // 实测 st=7209.9995）读成「读者走了」，跟随就永久停摆。
+      readerAtBottom: !viewportRef.current.followPaused,
     });
-  }, [messages, timeline.historyLoaded, isStreaming, mountedCount, dispatchViewport]);
+  }, [messages, timeline.historyLoaded, isStreaming, mountedCount, layoutEpoch, transcriptKey, dispatchViewport]);
 
   /**
    * 一个空闲切片补一次，直到补完。module 决定「还补不补、补几条、读者是否还在底部」，
@@ -803,6 +463,36 @@ const ChatTimeline = memo(function ChatTimeline({
   }, [timeline.compactionStartedAt]);
 
   /**
+   * 压缩后的本地重建：压缩完成时，live 流里压缩前的消息还在，但**下一次**
+   * get_messages 快照会变成「摘要 + 压缩后消息」，转录会比刚才短一大截。
+   * 与其等下一次快照把窗口突然缩短，不如在读者还不知道的时候把完整历史重建
+   * 出来：本地合并去重后，「还有 N 条」折叠行替代数倍增高，读者位置不动。
+   *
+   * 延迟 2.5s：给「压缩完成」横幅留一拍，也让随后的 turn 尾部事件先落完。
+   * 只在贴底时主动拉（不惊动正在上滚读历史的读者）；重建走 ChatView 的
+   * requestHistory（RPC 优先：压缩后文件可能还没刷盘，pi 的 live state 才权威）。
+   */
+  useEffect(() => {
+    const doneAt = timeline.lastCompactionSummary?.at;
+    if (!doneAt) return;
+    // 流式中不重建（auto 压缩发生在回合中途）：正在流的气泡由增量事件维护，
+    // 中途换快照会打断它；而且 live 列表本来就还握着压缩前的历史 —— 不重建
+    // 恰恰是零抖动的选择，下次显式刷新时自然换成压缩后形状。
+    if (isStreaming) return;
+    const timer = setTimeout(() => {
+      if (!scrollRef.current) return;
+      const m = viewportAdapter.measure();
+      if (m.scrollHeight - m.scrollTop - m.clientHeight >= AT_BOTTOM_SLACK_PX) return;
+      rebuildPinRef.current = true;
+      onRebuildAfterCompaction();
+    }, COMPACTION_REBUILD_DELAY_MS);
+    return () => clearTimeout(timer);
+    // onRebuildAfterCompaction 是 ChatView 传入的稳定回调（见下方定义处）；
+    // effect 只挂在「哪次压缩完成」上，不随渲染重排。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeline.lastCompactionSummary?.at, isStreaming]);
+
+  /**
    * The 「压缩完成」 notice. `/compact` used to end in silence: the progress
    * banner was cleared, nothing was said about the outcome, and (before the
    * store fix) the status bar still claimed to be compressing. The notice
@@ -822,11 +512,19 @@ const ChatTimeline = memo(function ChatTimeline({
   };
 
   return (
-    // 没有 onScroll：读者位置不存（module 在需要时自己测），所以滚动事件无事可做。
-    // 往上滚也不在这里读 scrollTop —— 阈值属于视口（module），JSX 只报告「往上滚了」。
-    <div className="chat-scroll" ref={scrollRef} onWheel={(e) => {
-      if (e.deltaY < 0) dispatchViewport({ type: "读者上滚", total: messages.length });
-    }}>
+    <div className="chat-pane-transcript">
+      {/* 上滚手势先暂停跟随；滚动完成由视口判断是否回到底部。 */}
+      <div
+        className="chat-scroll"
+        ref={scrollRef}
+        onScroll={() => dispatchViewport({ type: "滚动已到" })}
+        onWheel={(e) => {
+          if (e.deltaY < 0) {
+            rebuildPinRef.current = false;
+            dispatchViewport({ type: "读者上滚", total: messages.length });
+          }
+        }}
+      >
       {wait.kind === "boot-connecting" || wait.kind === "boot-starting" || wait.kind === "empty" ? (
         <div className="chat-placeholder">{wait.text}</div>
       ) : null}
@@ -850,60 +548,121 @@ const ChatTimeline = memo(function ChatTimeline({
           <button className="chat-btn" onClick={retryWait}>重新读取</button>
         </div>
       )}
-      {/* Growth in flight is not "collapsed history": showing the count tick
-          down (50 → 44 → … → 0) reads as the UI twitching. The bar is for the
-          reader's NEXT action, so it appears once the window has settled. */}
-      {hiddenCount > 0 && !renderedMount.growing && <div className="chat-load-older" onClick={revealOlder}>↑ 更早的消息已折叠（还有 {hiddenCount} 条）— 点击或滚动到顶部加载</div>}
-      {visibleMessages.map((message) => <MessageView key={message.id} message={message} />)}
-      {timeline.compacting && (
-        <div className="chat-retry-banner">
-          正在压缩上下文（compaction）…已 {fmtElapsed(compactionElapsed)}s
-          {timeline.compactionNote ? <div className="chat-error-detail">{timeline.compactionNote}</div> : null}
-          <div className="chat-error-detail">
-            这一步是 pi 用模型把早期对话总结成摘要（一次模型调用，上下文越大越久）。需要中止就点「停止」，压缩会被取消。
-          </div>
-        </div>
-      )}
-      {timeline.retryInfo && <div className="chat-retry-banner">{retryBannerText(timeline.retryInfo)}</div>}
-      {compaction && !dismissedAt.includes(compaction.at) && (
-        <div className="chat-compaction-done">
-          <div className="chat-compaction-done-head">
-            <span>
-              ✓ 上下文已压缩：{fmtTokens(compaction.before)}
-              {compaction.after !== null ? ` → ${fmtTokens(compaction.after)}` : ""} tokens
-              {compaction.reason === "overflow" ? "（上下文溢出触发）" : compaction.reason === "threshold" ? "（接近上限触发）" : ""}
-            </span>
-            {compaction.summary ? (
-              <button
-                className="chat-btn"
-                onClick={() => setOpenSummaryAt((cur) => (cur === compaction.at ? null : compaction.at))}
-              >
-                {openSummaryAt === compaction.at ? "收起摘要" : "查看摘要"}
-              </button>
-            ) : null}
-            <button className="chat-btn" onClick={() => setDismissedAt((cur) => [...cur, compaction.at])}>
-              知道了
-            </button>
-          </div>
-          {openSummaryAt === compaction.at && compaction.summary ? (
-            <div className="chat-compaction-done-body">
-              {/* pi 生成的摘要原文：模型接下来的上下文就以它为开头 */}
-              <Markdown
-                content={compaction.summary}
-                plainCode={compaction.summary.length > CHAT_MARKDOWN_MAX_CHARS}
-                disableStrikeThrough
-              />
-            </div>
-          ) : null}
-        </div>
-      )}
-      {timeline.steeringQueue.length > 0 && <div className="chat-queue-banner">⏳ 排队（当前回合后发送）：{timeline.steeringQueue.join(" · ")}</div>}
-      {timeline.followUpQueue.length > 0 && <div className="chat-queue-banner">⏳ 排队（agent 完成后发送）：{timeline.followUpQueue.join(" · ")}</div>}
-      {timeline.lastError && <div className="chat-error-banner">{timeline.lastError}</div>}
+      <div className="chat-transcript-body">
+        {/* Growth in flight is not "collapsed history": showing the count tick
+            down (50 → 44 → … → 0) reads as the UI twitching. The bar is for the
+            reader's NEXT action, so it appears once the window has settled. */}
+        {hiddenCount > 0 && !renderedMount.growing && <div className="chat-load-older" onClick={revealOlder}>↑ 更早的消息已折叠（还有 {hiddenCount} 条）— 点击或滚动到顶部加载</div>}
+        {visibleMessages.map((message) => <MessageView key={message.id} message={message} onLayoutChange={onLayoutChange} turnActive={isStreaming} />)}
+      </div>
       <div className="chat-scroll-end" />
+      </div>
+      {/**
+        * 状态浮层（ChatStatusOverlays）：压缩中 / 压缩完成 / 重试 / 排队 / 错误。
+        * 它们渲染在滚动容器的**兄弟定位层**里，不参与消息流的布局 —— 出现/消失
+        * 改的是 overlay 自身的几何，不改 scrollHeight，也不随内容滚走，因此
+        * 不会把贴底的读者顶走（探针 scripts/diagnose-compaction-shake.mjs
+        * 的 D 判据钉住这一点：压缩期间 distBottom 不得 >60px）。
+        */}
+      <ChatStatusOverlays
+        compacting={timeline.compacting}
+        compactionElapsed={compactionElapsed}
+        compactionNote={timeline.compactionNote}
+        retryInfo={timeline.retryInfo}
+        compaction={compaction && !dismissedAt.includes(compaction.at) ? compaction : undefined}
+        summaryOpen={openSummaryAt === (compaction?.at ?? null)}
+        onToggleSummary={() => setOpenSummaryAt((cur) => (cur === (compaction?.at ?? null) ? null : compaction?.at ?? null))}
+        onDismissCompaction={() => setDismissedAt((cur) => [...cur, compaction!.at])}
+        steeringQueue={timeline.steeringQueue}
+        followUpQueue={timeline.followUpQueue}
+        lastError={timeline.lastError}
+      />
     </div>
   );
 });
+
+/**
+ * 聊天状态浮层：压缩进度、压缩完成、重试、排队、错误 —— 所有会突然出现/消失的
+ * 横幅都住这里。定位：absolute 钉在 .chat-pane-transcript（滚动容器的兄弟定位层），
+ * **不在消息流里**：以前这些横幅渲染在消息之后，出现时把内容顶起（实测
+ * 压缩横幅 91px、完成切换时再跳 26–40px），消失时内容塌回 —— 读者正在看的
+ * 字就上下抖动（docs/diagnosis/2026-10-13.md §九）。
+ */
+function ChatStatusOverlays(props: {
+  compacting: boolean;
+  compactionElapsed: number;
+  compactionNote?: string;
+  retryInfo: { attempt: number; maxAttempts: number; errorMessage: string } | null;
+  compaction: NonNullable<typeof HIDDEN_TIMELINE.lastCompactionSummary> | undefined;
+  summaryOpen: boolean;
+  onToggleSummary: () => void;
+  onDismissCompaction: () => void;
+  steeringQueue: string[];
+  followUpQueue: string[];
+  lastError?: string;
+}) {
+  const hasAny =
+    props.compacting ||
+    props.retryInfo !== null ||
+    (props.compaction && true) ||
+    props.steeringQueue.length > 0 ||
+    props.followUpQueue.length > 0 ||
+    !!props.lastError;
+  if (!hasAny) return null;
+  return (
+    <div className="chat-status-overlays">
+      <div className="chat-status-overlays-stack">
+        {props.compacting && (
+          <div className="chat-retry-banner">
+            正在压缩上下文（compaction）…已 {fmtElapsed(props.compactionElapsed)}s
+            {props.compactionNote ? <div className="chat-error-detail">{props.compactionNote}</div> : null}
+            <div className="chat-error-detail">
+              这一步是 pi 用模型把早期对话总结成摘要（一次模型调用，上下文越大越久）。需要中止就点「停止」，压缩会被取消。
+            </div>
+          </div>
+        )}
+        {props.retryInfo && <div className="chat-retry-banner">{retryBannerText(props.retryInfo)}</div>}
+        {props.compaction && (
+          <div className="chat-compaction-done">
+            <div className="chat-compaction-done-head">
+              <span>
+                {/* pi 拒绝的「空压缩」（没有可摘内容）不是故障：按普通提示说清楚，
+                    不再当红字模型错误弹（见 chatStore 的 `skipped`）。 */}
+                {props.compaction.skipped ? (
+                  `· 上下文无需压缩（约 ${fmtTokens(props.compaction.before)} tokens）：${props.compaction.skipped}`
+                ) : (
+                  <>✓ 上下文已压缩：{fmtTokens(props.compaction.before)}{props.compaction.after !== null ? ` → ${fmtTokens(props.compaction.after)}` : ""} tokens</>
+                )}
+                {props.compaction.skipped ? "" : props.compaction.reason === "overflow" ? "（上下文溢出触发）" : props.compaction.reason === "threshold" ? "（接近上限触发）" : ""}
+              </span>
+              {props.compaction.summary ? (
+                <button className="chat-btn" onClick={props.onToggleSummary}>
+                  {props.summaryOpen ? "收起摘要" : "查看摘要"}
+                </button>
+              ) : null}
+              <button className="chat-btn" onClick={props.onDismissCompaction}>
+                知道了
+              </button>
+            </div>
+            {props.summaryOpen && props.compaction.summary ? (
+              <div className="chat-compaction-done-body">
+                {/* pi 生成的摘要原文：模型接下来的上下文就以它为开头 */}
+                <Markdown
+                  content={props.compaction.summary}
+                  plainCode={props.compaction.summary.length > CHAT_MARKDOWN_MAX_CHARS}
+                  disableStrikeThrough
+                />
+              </div>
+            ) : null}
+          </div>
+        )}
+        {props.steeringQueue.length > 0 && <div className="chat-queue-banner">⏳ 排队（当前回合后发送）：{props.steeringQueue.join(" · ")}</div>}
+        {props.followUpQueue.length > 0 && <div className="chat-queue-banner">⏳ 排队（agent 完成后发送）：{props.followUpQueue.join(" · ")}</div>}
+        {props.lastError && <div className="chat-error-banner">{props.lastError}</div>}
+      </div>
+    </div>
+  );
+}
 
 // --- Main view --------------------------------------------------------------
 
@@ -976,6 +735,14 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
   const extensionSurface = useExtensionUi(tabId);
   const extensionTitle = titleOf(extensionSurface);
   const [uiReq, setUiReq] = useState<UiRequest | null>(null);
+  /**
+   * 停在会话树操作栏里的那条提问（而不是叠加层）。2026-10-16：pi-rewind 在
+   * `session_before_tree` 里弹的「Restore Options」以前是整屏叠加层，既把会话树
+   * 挤成两层窗口，又**吃掉**后面树上的点击（实测那个像素上站的是
+   * dialog-overlay）。现在导航等待期间到达的对话框直接画进树窗口的操作栏，
+   * 落点规则见 dialogs/tree-dock.ts（窗口一关就回到叠加层，问题不会丢）。
+   */
+  const [dockedPromptId, setDockedPromptId] = useState<string | null>(null);
   // Full multi-question UI for ask_user_question (parity with the TUI): the
   // first walker dialog is held unanswered while the user fills the
   // questionnaire; submit/cancel then answers the walker's dialogs in order.
@@ -1029,6 +796,8 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     };
   }, []);
   const [treeOpen, setTreeOpen] = useState(false);
+  /** 能力体检：只读报表，事实由主进程从目标机 agent 目录读出。 */
+  const [capOpen, setCapOpen] = useState(false);
   const [bootTimedOut, setBootTimedOut] = useState(false);
   const [bootTimeoutDetail, setBootTimeoutDetail] = useState<string | null>(null);
   // Connection-death banner (see the probe effect below): set only when a
@@ -1069,7 +838,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
   // overlap three multi-MB `get_messages` on one link. `requestHistoryRef`
   // lets the settle path re-run without depending on its own identity.
   const historyGateRef = useRef(createHistoryGate());
-  const requestHistoryRef = useRef<(opts?: { preferRpc?: boolean; force?: boolean }) => void>(() => {});
+  const requestHistoryRef = useRef<(opts?: { preferRpc?: boolean; force?: boolean; afterCompaction?: boolean }) => void>(() => {});
   /**
    * 合并期间到来的**强制**触发（内容变了：重连 / fork / new / clone / 导航）。它与
    * `state_ready`、挂载这类「合并型」触发的区别在于：后者想要的快照，**正在飞的那次请求
@@ -1083,6 +852,12 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
   // mount-time steeringMode check still needs the current value.
   const activeRef = useRef(active);
   activeRef.current = active;
+  // 同一条理由（事件订阅只挂一次、闭包会陈旧）：扩展提问到达时要知道「树窗口开着
+  // 吗、它在等导航吗」，这两个值在 ui 帧处理闭包里只能是 ref。
+  const treeOpenRef = useRef(treeOpen);
+  treeOpenRef.current = treeOpen;
+  const dockedPromptIdRef = useRef(dockedPromptId);
+  dockedPromptIdRef.current = dockedPromptId;
   // Dedupes the one-shot modelFallbackMessage toast per ChatPane mount so a
   // boot handshake + mount-time get_state (or a later manual refresh) don't
   // repeat it.
@@ -1133,7 +908,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
    *  documented divergence — see tree-from-file.ts). These paths are rare and
    *  user-initiated, so paying the RPC transfer is the correct trade; the
    *  ambient mount/retry path uses the file instead. */
-  const requestHistory = useCallback((opts?: { preferRpc?: boolean; force?: boolean }) => {
+  const requestHistory = useCallback((opts?: { preferRpc?: boolean; force?: boolean; afterCompaction?: boolean }) => {
     // Coalesce, never stack: a trigger arriving while a payload is in flight
     // is recorded by the gate instead of opening a PARALLEL multi-MB download on
     // the same link. Whether that recorded trigger still needs a second read is
@@ -1157,14 +932,20 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     // "已等待 Ns · 重试", and the terminal phase plus `settle(error)` below is
     // the honest end for a download that never arrives.
     const taskKey = historyTaskKey(tabId);
-    useTasksStore.getState().begin(taskKey, {
-      label: HISTORY_TASK_LABEL,
-      policy: HISTORY_TASK_POLICY,
-      // Required: the coalesced re-run path below starts a new attempt while
-      // the previous attempt's task is still `running`.
-      restart: true,
-      retry: () => requestHistoryRef.current({ preferRpc: true }),
-    });
+    // 压缩后的静默重建不是一次「读取」：转录已在屏上，历史管线的等待/失败横幅
+    // （「正在读取会话历史…」）对它都是噪声 —— 失败就安静放弃（下一次快照
+    // 兜底，只是折叠行少一些）。beginTask=false 跳过整个任务登记。
+    const beginTask = !opts?.afterCompaction;
+    if (beginTask) {
+      useTasksStore.getState().begin(taskKey, {
+        label: HISTORY_TASK_LABEL,
+        policy: HISTORY_TASK_POLICY,
+        // Required: the coalesced re-run path below starts a new attempt while
+        // the previous attempt's task is still `running`.
+        restart: true,
+        retry: () => requestHistoryRef.current({ preferRpc: true }),
+      });
+    }
     let applied = false;
 
     const apply = (messages: unknown[] | undefined, tailOf?: { total: number }) => {
@@ -1175,6 +956,29 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     };
 
     void (async () => {
+      // 压缩后的重建**必须走 RPC**：刚压缩完的会话文件可能还没刷盘（文件路会
+      // 拿到压缩前的旧尾），而 pi 的 live state 此刻已经是「摘要 + 压缩后消息」。
+      // 快照带 tailOf：initMessages 把旧历史缝在前面（merged = kept + snapshot），
+      // 转录不缩短 —— 压缩后多出来的体积变成一条「还有 N 条」折叠行。
+      if (opts?.afterCompaction) {
+        const response = await window.api.tab.rpcRequest(tabId, { type: "get_messages" }, HISTORY_REQUEST_TIMEOUT_MS);
+        if (!response.success) return;
+        const msgs = (response.data as { messages?: unknown[] } | undefined)?.messages;
+        // total 取重建前旧列表的长度：kept = total - messages.length 条旧消息
+        // 会被缝在快照前面（重叠部分由 initMessages 的 id 去重吃掉）—— 这正是
+        // 「完整历史」的形状（压缩前 live 消息 + 压缩摘要 + 压缩后消息）。
+        const total = Math.max(msgs?.length ?? 0, useChatStore.getState().states[tabId]?.messages.length ?? 0);
+        // keepCompactionNotice → afterCompaction：这次重建是「压缩完成」通知自己
+        // 安排的，不能反过来把它杀掉（否则通知出现 2.5s 就消失，像闪烁）；
+        // afterCompaction 同时让 store 保留全部旧行、只靠 id 去重缝快照
+        // （keepCount 算术会把摘要行算进去，丢掉末尾几条压缩前消息）。
+        if (msgs) {
+          useChatStore.getState().initMessages(tabId, msgs, { total }, { afterCompaction: true });
+          applied = true;
+          historyLoadedRef.current = true;
+        }
+        return;
+      }
       if (!opts?.preferRpc) {
         // File first: it carries the multi-MB history over SFTP/UNC instead of
         // the `pi --mode rpc` command loop, which is serial and behind a
@@ -1224,10 +1028,18 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // Both paths are exhausted (the file attempt is bounded, and so is the
         // RPC one). Nothing will arrive on its own: the wait must end in a
         // visible failure with a retry, never as an eternal 正在读取 line.
-        useTasksStore.getState().settle(taskKey, applied ? undefined : { error: new Error("pi 未返回会话历史（get_messages 无响应）") });
+        if (beginTask) {
+          useTasksStore.getState().settle(taskKey, applied ? undefined : { error: new Error("pi 未返回会话历史（get_messages 无响应）") });
+        }
       });
   }, [tabId]);
   requestHistoryRef.current = requestHistory;
+
+  /** 压缩完成后的静默重建：走 afterCompaction 路（RPC + tailOf 缝合，无任务/失败横幅）。
+   *  稳定回调：ChatTimeline 的重建 effect 只挂在「哪次压缩完成」上，不因它重排。 */
+  const rebuildAfterCompaction = useCallback(() => {
+    requestHistoryRef.current({ preferRpc: true, afterCompaction: true });
+  }, []);
 
   // --- ask_user_question full-questionnaire plumbing -----------------------
   // The rpiv extension's RPC walker emits one select/input dialog per
@@ -1417,6 +1229,39 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         }
         return;
       }
+      // Main → renderer: the session FILE window is read AND RESOLVED (remote/WSL,
+      // transcript handler). Arrives while pi is still booting (get_state measured
+      // 7–9.5s vs the file read 2.9s on the same remote): paint the parsed messages
+      // NOW, zero extra download. The main process re-checks against pi's live count
+      // in the background and sends `transcript_recheck` only on a REAL mismatch
+      // (same file + complete window + different count); a non-complete window is
+      // normal — the boot-time request's own tip probe owns that correction.
+      if (event.type === "transcript_ready") {
+        const payload = event as { total?: number; messages?: unknown[] };
+        const st = useChatStore.getState().states[tabId];
+        if (!payload.total || !payload.messages?.length || st?.historyLoaded || st?.exited) return;
+        // If a mount-time request is already in flight it is waiting inside this very
+        // handler (on get_state) and will deliver the same window with verification.
+        // Painting here anyway is still correct (same data, verified later) and is
+        // what saves the boot wait — so do NOT bail on isInFlight; only avoid a
+        // PARALLEL DOWNLOAD, which this path never opens (no IPC read at all).
+        window.api.debug.log(`ChatPane(${tabId}) transcript_ready: painting file window early (total=${payload.total})`, "info");
+        useChatStore.getState().initMessages(tabId, payload.messages, { total: payload.total });
+        return;
+      }
+      // Main → renderer: pi is live and its message count DISAGREES with the file
+      // window we painted (file behind pi at the tip, or pi navigated to another
+      // session file). Same contract as the old file-behind-state fallback: one
+      // requestHistory({preferRpc:true}) re-reads from pi's live state. The tag
+      // (the file window's lastId) is informational today — the RPC path replaces
+      // the whole window.
+      if (event.type === "transcript_recheck") {
+        const st = useChatStore.getState().states[tabId];
+        if (st?.exited) return;
+        window.api.debug.log(`ChatPane(${tabId}) transcript_recheck: pi disagrees with the file window — re-reading via RPC`, "info");
+        requestHistory({ preferRpc: true, force: true });
+        return;
+      }
       if (event.type === "response" && event.command === "get_session_stats") {
         const data = event.data as { tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }; cost?: number; contextUsage?: { tokens?: number | null; percent?: number | null; contextWindow?: number } } | undefined;
         if (data) {
@@ -1510,6 +1355,18 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         }
         // First walker dialog → open the full questionnaire instead.
         if (!questionnaireRef.current && tryOpenQuestionnaire(req)) return;
+        // 会话树在等导航 → 提问停靠到那扇窗的操作栏里（不另开窗口，也不吃掉
+        // 后面树上的点击）。窗口关掉后这条规则自然为 false，叠加层接手。
+        // 这个值从 store **同步**读：用 props/state 会晚一帧，卡在那一帧上的提问
+        // 就画到了叠加层（实测改主意换目标时第二条 Restore Options 就是这样丢的）。
+        const docked = docksPrompt({
+          treeOpen: treeOpenRef.current,
+          navigating: treeNavPending(tabId),
+          dockedId: dockedPromptIdRef.current,
+          reqId: req.id,
+          method: req.method,
+        });
+        setDockedPromptId(docked ? req.id : null);
         setUiReq(req);
       }
     });
@@ -1628,8 +1485,16 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     void (async () => {
       try {
         // Does this session know the shipped extension command?
-        const cmds = await window.api.tab.rpcRequest(tabId, { type: "get_commands" }, 10000);
-        if (cancelled) return;
+        // Extension binding is deliberately deferred for SDK tabs. A save can
+        // therefore race the first get_commands response and see no
+        // pipi-model-sync yet. Probe a few times instead of permanently
+        // abandoning the hot-sync (old pi versions still get a bounded wait).
+        const probe = await waitForModelSyncCommand(
+          () => window.api.tab.rpcRequest(tabId, { type: "get_commands" }, 10000),
+          () => cancelled,
+        );
+        if (!probe) return;
+        const { response: cmds, known } = probe;
         if (!cmds.success) {
           // Used to be completely silent: this probe times out on hosts that
           // answer get_commands in 10-21s, the config is then never pushed, and
@@ -1640,9 +1505,13 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           );
           return;
         }
-        const known = Array.isArray((cmds.data as { commands?: Array<{ name?: unknown }> } | undefined)?.commands)
-          && ((cmds.data as { commands: Array<{ name?: unknown }> }).commands.some((c) => c?.name === "pipi-model-sync"));
-        if (!known) return; // old pi / extension not synced yet — next session restart picks the config up from disk
+        if (!known) {
+          window.api.debug.log(
+            `[model-sync] tab ${tabId}: 三次探测后仍未发现 pipi-model-sync，模型配置未热同步；需检查扩展加载或重启标签页`,
+            "warn",
+          );
+          return;
+        }
         // Invoke it. The prompt response arrives the moment the extension
         // handler finishes; keep the menu cache dirty until then.
         const reqId = `sync-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1700,6 +1569,15 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
 
   const isStreaming = !!state?.isStreaming;
   const exited = !!state?.exited;
+  // 目标机的 pi 明确不在 / 跑不起来时，这件事由上方通知条说（它是唯一带动作的
+  // 那个面）；下面再来一条「Pi 进程异常退出 · bash: pi: command not found」只是
+  // 把同一件事说第二遍（实测反馈「上面有，下面也有，很乱」）。`drifted-*` 不在
+  // 此列：那种目标上的 pi 是能跑的，会话真的崩了就是另一件事。
+  const piUnusable = useUiStore((s) => {
+    const info = s.updateInfo;
+    if (!info || info.targetTabId !== tabId) return false;
+    return info.drift.state === "absent" || info.drift.state === "unrunnable";
+  });
 
   // Reconnect and continue the same session: close the dead tab and spawn a
   // fresh backend (same remote profile / session file). Pi sessions live on
@@ -1898,6 +1776,11 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       }
       case "compact": {
         setInput("");
+        // Mark it BEFORE the RPC goes out: pi emits compaction_start on the tick
+        // it accepts the command, and `reason` is "manual" for BOTH a user
+        // /compact and the guard's own ctx.compact() — this flag is the only way
+        // the banner can say which one it was (see manualCompactPendingAt).
+        useChatStore.getState().expectManualCompact(tabId);
         // A dropped compact used to look identical to a successful one: the
         // boolean rpcSend returns was ignored and the turn just never compacted.
         void window.api.tab.rpcSend(tabId, { type: "compact" }).then((sent) => {
@@ -2356,9 +2239,10 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     return map;
   }, [modelList]);
   const providers = useMemo(() => Object.keys(modelsByProvider).sort(), [modelsByProvider]);
+  const currentModelLabel = modelLabel({ id: state?.modelId, name: state?.modelName });
   const modelButtonLabel = state?.modelProvider
-    ? `${state.modelProvider} · ${state.modelName ?? state.modelId ?? "模型"}`
-    : state?.modelName ?? state?.modelId ?? "模型";
+    ? `${state.modelProvider} · ${currentModelLabel}`
+    : currentModelLabel;
 
   const currentProvider = useMemo(() => {
     // Prefer the provider recorded at state_ready (exact); fall back to
@@ -2471,9 +2355,9 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
                             });
                           setModelMenuOpen(false);
                         }}
-                        title={m.id}
+                        title={modelTooltip(m)}
                       >
-                        {m.name ?? m.id}
+                        {modelLabel(m)}
                       </div>
                     ))}
                   </>
@@ -2600,6 +2484,9 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           )}
         </div>
         <div className="chat-header-right">
+          <button className="chat-header-btn" onClick={() => setCapOpen(true)} title="能力体检：这个 agent 现在能做什么">
+            <Icon name="puzzle" /> 能力
+          </button>
           <button className="chat-header-btn" onClick={() => setTreeOpen(true)} title="会话分支（fork）">
             分支
           </button>
@@ -2611,9 +2498,15 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
 
       <ChatNotices />
 
-      <ChatTimeline tabId={tabId} bootTimedOut={bootTimedOut} bootTimeoutDetail={bootTimeoutDetail} onRetryHistory={requestHistory} />
+      <ChatTimeline
+        tabId={tabId}
+        bootTimedOut={bootTimedOut}
+        bootTimeoutDetail={bootTimeoutDetail}
+        onRetryHistory={requestHistory}
+        onRebuildAfterCompaction={rebuildAfterCompaction}
+      />
 
-      {exited && (() => {
+      {exited && !piUnusable && (() => {
         const banner = exitBannerText(state?.exitCode, state?.exitDetail);
         return (
           <div className="chat-exited-bar">
@@ -2642,13 +2535,15 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       )}
 
       <div className="chat-input-wrap">
-        {(phaseActive || completionVisible) && (
-          <div className={`chat-turn-status ${phase === "completed" ? "completed" : ""}`}>
-            {phaseActive && <span className="chat-turn-spinner" />}
-            <span>{phaseLabel[phase]}</span>
-            {phaseActive && <span className="chat-turn-elapsed">已运行 {fmtElapsed(elapsed)}</span>}
-          </div>
-        )}
+        {/* turn 状态条**永远占位**（空时不可见但高度不变）：条件挂载曾把它从文档流里
+            拿进拿出 —— 出现时把转录容器挤矮 33px、消失时弹回，读者看到的是整页
+            文字上下跳（探针 diagnose-tool-jitter：ch 505→479→505，每回合两跳）。
+            预留槽位后出现/消失只换内容不改几何。 */}
+        <div className={`chat-turn-status ${phaseActive || completionVisible ? "" : "empty"} ${phase === "completed" ? "completed" : ""}`} aria-hidden={!phaseActive && !completionVisible}>
+          {phaseActive && <span className="chat-turn-spinner" />}
+          <span>{phaseActive || completionVisible ? phaseLabel[phase] : ""}</span>
+          {phaseActive && <span className="chat-turn-elapsed">已运行 {fmtElapsed(elapsed)}</span>}
+        </div>
         {mentionOpen && (
           <FileMentionMenu
             files={mentionFiles}
@@ -2764,7 +2659,10 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         </div>
         <ExtensionUiZone surface={extensionSurface} placement="belowEditor" />
       </div>
-      {uiReq && <UiDialog tabId={tabId} req={uiReq} onClose={() => setUiReq(null)} />}
+      {/* 停在会话树操作栏里的那条不在这里画（它的宿主是树窗口）；树窗口一关，
+          这个条件自然为真，问题又回到叠加层——提问绝不会因为「停靠过」而消失。 */}
+      {capOpen && <CapabilitiesDialog tabId={tabId} onClose={() => setCapOpen(false)} />}
+      {uiReq && !(treeOpen && dockedPromptId === uiReq.id) && <UiDialog tabId={tabId} req={uiReq} onClose={() => setUiReq(null)} />}
       {questionnaire && (
         <QuestionnaireDialog
           questions={questionnaire.questions}
@@ -2779,6 +2677,14 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         <TreeDialog
           tabId={tabId}
           onClose={() => setTreeOpen(false)}
+          prompt={uiReq && dockedPromptId === uiReq.id ? uiReq : null}
+          onAnswerPrompt={(payload) => {
+            if (!uiReq) return;
+            respondToUi(uiReq, payload);
+            setUiReq(null);
+            setDockedPromptId(null);
+          }}
+
           onOpenTerminal={() => {
             setTreeOpen(false);
             void switchToTerminal();

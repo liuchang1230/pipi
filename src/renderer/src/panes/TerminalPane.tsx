@@ -19,6 +19,7 @@ import { useViewerStore } from "../stores/viewerStore";
 import { useChatStore } from "../stores/chatStore";
 import { useExtensionUiStore } from "../stores/extensionUiStore";
 import { projectLabelForTab, tabHoverInfo } from "../project-label";
+import { decodeOsc52, OSC7501_SUPPORT_REPLY, parseProgramStatus } from "../terminal-protocol";
 import { useUiStore } from "../stores/uiStore";
 import type { TabInfo } from "../stores/types";
 import { ChatView } from "./ChatPane";
@@ -29,6 +30,28 @@ interface TerminalViewProps {
   theme: "dark" | "light";
   active: boolean;
   onResize: (cols: number, rows: number) => void;
+}
+
+/** One line for the tab badge's tooltip: what pi says it is doing. */
+function statusTooltip(status: { state: string; kind?: string; msg?: string; progress?: number }): string {
+  const label =
+    status.state === "working"
+      ? "运行中"
+      : status.state === "blocked"
+        ? status.kind === "permission"
+          ? "等待授权"
+          : status.kind === "auth"
+            ? "等待登录"
+            : "等待输入"
+        : status.state === "done"
+          ? "已完成"
+          : status.state === "error"
+            ? "已失败"
+            : "空闲";
+  const parts = [label];
+  if (status.progress !== undefined) parts.push(`${status.progress}%`);
+  if (status.msg) parts.push(status.msg);
+  return parts.join(" · ");
 }
 
 function TerminalView({ tabId, theme, active, onResize }: TerminalViewProps) {
@@ -122,6 +145,34 @@ function TerminalView({ tabId, theme, active, onResize }: TerminalViewProps) {
       window.api.tab.writeInput(tabId, data);
     });
 
+    // OSC 52 — a program asking "the terminal" to set the clipboard (pi's
+    // /copy over SSH, nvim, tmux). xterm.js ignores it unless a handler is
+    // registered, which is exactly why remote copies silently did nothing.
+    const osc52 = term.parser.registerOscHandler(52, (data) => {
+      const text = decodeOsc52(data);
+      if (text !== null) void window.api.clipboard.writeText(text);
+      return true;
+    });
+
+    // OSC 7501 (Program Status Protocol) — pi only reports after the terminal
+    // answers its support query, so answering is what turns the feature on.
+    // The record lands in the tabs store and is drawn on the tab: a pi running
+    // in a pty is otherwise invisible to the app.
+    const osc7501 = term.parser.registerOscHandler(7501, (data) => {
+      const parsed = parseProgramStatus(data);
+      if (parsed.kind === "query") {
+        void window.api.tab.write(tabId, OSC7501_SUPPORT_REPLY);
+      } else if (parsed.kind === "report") {
+        const record = parsed.record;
+        if (record.state === "clear") {
+          useTabsStore.getState().setProgramStatus(tabId, null);
+        } else {
+          useTabsStore.getState().setProgramStatus(tabId, { ...record, at: Date.now() });
+        }
+      }
+      return true;
+    });
+
     // Copy / paste handling — terminal eats Ctrl+C/V so we intercept here.
     const keyHandler = (e: KeyboardEvent) => {
       // Shift+Enter → insert newline (pi keybinding `tui.input.newLine`)
@@ -190,6 +241,12 @@ function TerminalView({ tabId, theme, active, onResize }: TerminalViewProps) {
     });
     const offExit = window.api.onTabExit(tabId, () => {
       term.write("\r\n\x1b[2m[进程已退出]\x1b[0m\r\n");
+      // OSC 7501 lifetime: working/blocked/idle die with the process; done and
+      // error are meant to survive until the user has looked at them.
+      const status = useTabsStore.getState().programStatus[tabId];
+      if (status && (status.state === "working" || status.state === "blocked" || status.state === "idle")) {
+        useTabsStore.getState().setProgramStatus(tabId, null);
+      }
     });
 
     // Report initial size.
@@ -225,6 +282,8 @@ function TerminalView({ tabId, theme, active, onResize }: TerminalViewProps) {
       flushOutput();
       offData();
       offExit();
+      osc52.dispose();
+      osc7501.dispose();
       ro.disconnect();
       ime.detach();
       term.dispose();
@@ -232,6 +291,17 @@ function TerminalView({ tabId, theme, active, onResize }: TerminalViewProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabId]);
+
+  // OSC 7501 lifetime: done/error survive process exit and the shell prompt on
+  // purpose, so the user finds them after looking away. Coming back to the tab
+  // is that "looking" moment — clear then, and only then.
+  useEffect(() => {
+    if (!active) return;
+    const status = useTabsStore.getState().programStatus[tabId];
+    if (status && (status.state === "done" || status.state === "error")) {
+      useTabsStore.getState().setProgramStatus(tabId, null);
+    }
+  }, [active, tabId]);
 
   // Refocus when THIS tab becomes the active one (switching tabs must hand
   // the keyboard straight back to the terminal, not leave it unfocused).
@@ -318,6 +388,9 @@ const TabBar = memo(function TabBar({ visibleTabs, activeTab, onSelectTab, onClo
   // Connection tabs are live SSH terminals. They remain visible so a pending
   // password/keyboard-interactive prompt always has an accessible input surface.
   const active = visibleTabs.find((t) => t.id === activeTab);
+  // One map for every tab: the tab bar is the only consumer, and subscribing
+  // per-tab would mean one selector per rendered tab.
+  const programStatus = useTabsStore((s) => s.programStatus);
   // A pty-backed pi tab can switch to the chat view (local → in-process SDK,
   // remote/WSL → RPC). Chat-backed tabs (rpc/sdk) are already in the chat view.
   const canSwitchToChat = !!active && active.pi && (active.mode === "pty" || active.mode === undefined);
@@ -333,6 +406,7 @@ const TabBar = memo(function TabBar({ visibleTabs, activeTab, onSelectTab, onClo
           // and "host · host" are both suppressed.
           const project = projectLabelForTab(t);
           const hover = tabHoverInfo(t, project);
+          const panelStatus = programStatus[t.id];
           const showProject =
             !!project &&
             t.title.trim().length > 0 &&
@@ -352,6 +426,14 @@ const TabBar = memo(function TabBar({ visibleTabs, activeTab, onSelectTab, onClo
                   title={t.sshState === "ready" ? "SSH 已连接" : t.sshState === "failed" ? "SSH 连接失败" : "SSH 连接中"}
                   role="img"
                   aria-label={t.sshState === "ready" ? "SSH 已连接" : t.sshState === "failed" ? "SSH 连接失败" : "SSH 连接中"}
+                />
+              )}
+              {panelStatus && (
+                <span
+                  className={`tab-status ${panelStatus.state}${panelStatus.kind ? ` ${panelStatus.kind}` : ""}`}
+                  title={statusTooltip(panelStatus)}
+                  role="img"
+                  aria-label={statusTooltip(panelStatus)}
                 />
               )}
               {showProject && (

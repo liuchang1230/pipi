@@ -28,6 +28,7 @@ import { useLayoutStore } from "../stores/layoutStore";
 import { Icon, type IconName } from "../components/Icon";
 import { useOverlayDismiss } from "../components/overlay-dismiss";
 import { frameFor, readSavedSplit, splitFromPointer, SPLIT_DEFAULT, type SplitFrame } from "./sidebar-split";
+import { isRepeatedTreeToggle, type LastTreeToggle } from "./tree-toggle";
 import type {
   FileNode,
   ProjectGroup,
@@ -89,7 +90,6 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   const expandedProjects = useSessionsStore((s) => s.expandedProjects);
   const selectedSessions = useSessionsStore((s) => s.selectedSessions);
   const setSelectedSessions = useSessionsStore((s) => s.setSelectedSessions);
-  const loadSessions = useSessionsStore((s) => s.loadSessions);
   // Stable store actions (never recreated) — passing these directly keeps the
   // memoized Sidebar/sections from re-rendering on every session poll.
   const openSession = useSessionsStore((s) => s.openSession);
@@ -130,15 +130,18 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   const [filePrompt, setFilePrompt] = useState<{ kind: "file" | "dir" | "rename"; title: string; node: FileNode | null } | null>(null);
   const [fileConfirm, setFileConfirm] = useState<{ node: FileNode } | null>(null);
   const fsBusyRef = useRef(false); // guards overlapping fs mutations
-  const [ctxMenuSession, setCtxMenuSession] = useState<SessionItem | null>(null);
+  const [ctxMenuSession, setCtxMenuSession] = useState<{ session: SessionItem; project?: ProjectGroup } | null>(null);
   const [ctxMenuPos, setCtxMenuPos] = useState({ x: 0, y: 0 });
-  const [renameSession, setRenameSession] = useState<SessionItem | null>(null);
+  // The project the row belongs to travels with the rename: for SSH/WSL rows it
+  // IS the target (which server / distro owns the file); for local rows it is
+  // undefined and main uses the local path.
+  const [renameTarget, setRenameTarget] = useState<{ session: SessionItem; project?: ProjectGroup } | null>(null);
   const [renameValue, setRenameValue] = useState("");
   // Rename dialog: dismiss on a press AND release on the backdrop (a drag from the
   // input out of the dialog used to close it while typing — overlay-dismiss.ts).
-  // Declared next to `setRenameSession` it closes over: the hook reads its callback
+  // Declared next to `setRenameTarget` it closes over: the hook reads its callback
   // only from event handlers, but keeping the pair together removes the TDZ trap.
-  const overlayDismiss = useOverlayDismiss(() => setRenameSession(null));
+  const overlayDismiss = useOverlayDismiss(() => setRenameTarget(null));
 
   // --- Remote hydration: main's background hydration → per-project caches ---
   useEffect(() => {
@@ -493,31 +496,32 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
     [treeOp, refreshTree],
   );
 
-  // --- Session context menu ---
-  const handleSessionCtx = useCallback((e: React.MouseEvent, s: SessionItem) => {
+  // --- Session context menu (every section: local / SSH / WSL) ---
+  const handleSessionCtx = useCallback((e: React.MouseEvent, session: SessionItem, project?: ProjectGroup) => {
     e.preventDefault();
-    setCtxMenuSession(s);
+    setCtxMenuSession({ session, project });
     setCtxMenuPos({ x: e.clientX, y: e.clientY });
   }, []);
 
   const handleRenameStart = useCallback(() => {
     if (!ctxMenuSession) return;
-    setRenameSession(ctxMenuSession);
-    setRenameValue(ctxMenuSession.name || "");
+    setRenameTarget(ctxMenuSession);
+    setRenameValue(ctxMenuSession.session.name || "");
     setCtxMenuSession(null);
   }, [ctxMenuSession]);
 
   const handleRenameSubmit = useCallback(async () => {
-    if (!renameSession) return;
-    const r = await window.api.session.rename(renameSession.path, renameValue.trim());
+    if (!renameTarget) return;
+    const r = await useSessionsStore.getState().renameSession(renameTarget.session, renameValue, renameTarget.project);
     if (!r.ok) { useUiStore.getState().showToast(`重命名失败: ${r.error}`, "err"); return; }
-    setRenameSession(null);
-    loadSessions(cwd);
-  }, [renameSession, renameValue, cwd, loadSessions]);
+    setRenameTarget(null);
+  }, [renameTarget, renameValue]);
 
   const handleCtxDelete = useCallback(async () => {
     if (!ctxMenuSession) return;
-    await useSessionsStore.getState().deleteSession(ctxMenuSession);
+    // The project carries the remote/WSL target: without it a remote row's
+    // delete fell back to the active tab and reported "文件不存在".
+    await useSessionsStore.getState().deleteSession(ctxMenuSession.session, ctxMenuSession.project);
     setCtxMenuSession(null);
   }, [ctxMenuSession]);
 
@@ -530,7 +534,12 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   const newProjectSession = useSessionsStore((s) => s.newProjectSession);
 
   // --- Tree rendering ---
+  /** 上一次点击的是哪一行、什么时候：见 `tree-toggle.ts`（双击 = 打开，而不是打开再关）。 */
+  const lastTreeToggleRef = useRef<LastTreeToggle | null>(null);
   const toggleDir = useCallback((path: string) => {
+    const now = Date.now();
+    if (isRepeatedTreeToggle(lastTreeToggleRef.current, path, now)) return;
+    lastTreeToggleRef.current = { path, at: now };
     const s = useTreeStore.getState();
     const willExpand = !s.expanded.has(path);
     setExpanded((prev) => {
@@ -741,8 +750,9 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
         </>
       )}
 
-      {/* Rename dialog */}
-      {renameSession && (
+      {/* Rename dialog. Empty is refused (pi's own `set_session_name` does the
+          same), so a rename can never silently clear the name. */}
+      {renameTarget && (
         <div className="dialog-overlay" {...overlayDismiss}>
           <div className="dialog" onClick={(e) => e.stopPropagation()}>
             <div className="dialog-title">重命名会话</div>
@@ -757,8 +767,8 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
               />
             </div>
             <div className="dialog-actions">
-              <button className="btn" onClick={() => setRenameSession(null)}>取消</button>
-              <button className="btn btn-primary" onClick={() => void handleRenameSubmit()}>确定</button>
+              <button className="btn" onClick={() => setRenameTarget(null)}>取消</button>
+              <button className="btn btn-primary" disabled={!renameValue.trim()} onClick={() => void handleRenameSubmit()}>确定</button>
             </div>
           </div>
         </div>
@@ -870,7 +880,7 @@ interface SidebarProps {
   onOpenSession: (session: SessionItem, projectCwd?: string) => void;
   onOpenRemoteSession: (project: ProjectGroup, session: SessionItem) => void;
   onDeleteSession: (session: SessionItem, project?: ProjectGroup) => void;
-  onHandleSessionCtx: (e: React.MouseEvent, session: SessionItem) => void;
+  onHandleSessionCtx: (e: React.MouseEvent, session: SessionItem, project?: ProjectGroup) => void;
   onSelectAllSessions: (sessions: SessionItem[]) => void;
   onToggleSessionSelect: (path: string) => void;
   renderTree: (nodes: FileNode[], depth: number) => ReactNode;
@@ -949,7 +959,10 @@ const Sidebar = memo(function Sidebar({
           fills, bottom pane hugs its label) and the divider is unmounted — a
           handle that cannot move anything is worse than no handle. */}
       <div className="sidebar-top" ref={sideTopRef} style={treeCollapsed ? undefined : { height: `${sidebarSplit}%` }}>
-        <div className="panel-label">项目 / 会话</div>
+        {/* 这里曾有一行「项目 / 会话」分组头，与上面的 sidebar-title 逐字重复
+            （用户 2026-10-17 指出）。Apple 侧边栏只有一个区块标题：标题留在
+            header（它旁边是主题按钮），列表里直接用「本地项目 / 远程服务器 /
+            WSL」这些真正的分组头，不再先重复一遍总标题。 */}
         {selectedSessions.size > 0 && (
           <div className="batch-bar">
             <span>已选 {selectedSessions.size} 个</span>
@@ -995,6 +1008,7 @@ const Sidebar = memo(function Sidebar({
             onNewProjectSession={onNewProjectSession}
             onOpenRemoteSession={onOpenRemoteSession}
             onDeleteSession={onDeleteSession}
+            onHandleSessionCtx={onHandleSessionCtx}
             onSelectAllSessions={onSelectAllSessions}
             onToggleSessionSelect={onToggleSessionSelect}
             onAddServer={onAddRemoteServer}
@@ -1018,6 +1032,7 @@ const Sidebar = memo(function Sidebar({
             onNewProjectSession={onNewProjectSession}
             onOpenRemoteSession={onOpenRemoteSession}
             onDeleteSession={onDeleteSession}
+            onHandleSessionCtx={onHandleSessionCtx}
             onSelectAllSessions={onSelectAllSessions}
             onToggleSessionSelect={onToggleSessionSelect}
             onWslConnect={onWslConnect}
@@ -1092,7 +1107,7 @@ interface ProjectGroupSectionProps {
   onOpenSession?: (session: SessionItem, projectCwd?: string) => void;
   onOpenRemoteSession?: (project: ProjectGroup, session: SessionItem) => void;
   onDeleteSession: (session: SessionItem, project?: ProjectGroup) => void;
-  onHandleSessionCtx?: (e: React.MouseEvent, session: SessionItem) => void;
+  onHandleSessionCtx?: (e: React.MouseEvent, session: SessionItem, project?: ProjectGroup) => void;
   onSelectAllSessions: (sessions: SessionItem[]) => void;
   onToggleSessionSelect: (path: string) => void;
   isRemoteSection?: boolean;
@@ -1115,7 +1130,7 @@ interface ProjectItemProps {
   onOpenSession?: (session: SessionItem, projectCwd?: string) => void;
   onOpenRemoteSession?: (project: ProjectGroup, session: SessionItem) => void;
   onDeleteSession: (session: SessionItem, project?: ProjectGroup) => void;
-  onHandleSessionCtx?: (e: React.MouseEvent, session: SessionItem) => void;
+  onHandleSessionCtx?: (e: React.MouseEvent, session: SessionItem, project?: ProjectGroup) => void;
   onSelectAllSessions: (sessions: SessionItem[]) => void;
   onToggleSessionSelect: (path: string) => void;
 }
@@ -1156,6 +1171,9 @@ const ProjectItem = memo(function ProjectItem({
       <div
         className={`project-row${active ? " active" : ""}${disabled ? " disabled" : ""}`}
         onClick={() => {
+          // The row is a DISCLOSURE toggle (ADR 0020): collapsing it hides the
+          // session rows and touches nothing else — in particular it must not
+          // activate a tab, or "collapse the list" would switch the middle pane.
           // WSL / server projects: clicking a disconnected project auto-connects
           // its host (handled inside toggleProject) rather than no-op.
           if (!disabled || isWslSection || isRemoteSection) onToggleProject(project);
@@ -1212,7 +1230,7 @@ const ProjectItem = memo(function ProjectItem({
                   onToggleChecked={onToggleSessionSelect}
                   onOpen={() => onOpen(session)}
                   onDelete={() => onDeleteSession(session, isRemoteSection ? project : undefined)}
-                  onContextMenu={onHandleSessionCtx ? (e) => onHandleSessionCtx(e, session) : undefined}
+                  onContextMenu={onHandleSessionCtx ? (e) => onHandleSessionCtx(e, session, isRemoteSection ? project : undefined) : undefined}
                 />
               ))}
             </>
@@ -1294,6 +1312,7 @@ interface WslConnectionSectionProps {
   onNewProjectSession: (project: ProjectGroup) => void;
   onOpenRemoteSession?: (project: ProjectGroup, session: SessionItem) => void;
   onDeleteSession: (session: SessionItem, project?: ProjectGroup) => void;
+  onHandleSessionCtx?: (e: React.MouseEvent, session: SessionItem, project?: ProjectGroup) => void;
   onSelectAllSessions: (sessions: SessionItem[]) => void;
   onToggleSessionSelect: (path: string) => void;
   onWslConnect: (distro: string) => void;
@@ -1306,7 +1325,7 @@ const WslConnectionSection = memo(function WslConnectionSection({
   title, titleIcon, emptyText, connections, expandedProjects, projectLoading,
   projectSessionStatus, selectedSessions, activeSessionPath, isProjectActive,
   onToggleProject, onDeleteProject, onNewProjectSession, onOpenRemoteSession,
-  onDeleteSession, onSelectAllSessions, onToggleSessionSelect,
+  onDeleteSession, onHandleSessionCtx, onSelectAllSessions, onToggleSessionSelect,
   onWslConnect, onAddWslProject,
 }: WslConnectionSectionProps) {
   const [openConnections, setOpenConnections] = useState<Set<string>>(new Set());
@@ -1366,6 +1385,7 @@ const WslConnectionSection = memo(function WslConnectionSection({
                     onNewProjectSession={onNewProjectSession}
                     onOpenRemoteSession={onOpenRemoteSession}
                     onDeleteSession={onDeleteSession}
+                    onHandleSessionCtx={onHandleSessionCtx}
                     onSelectAllSessions={onSelectAllSessions}
                     onToggleSessionSelect={onToggleSessionSelect}
                   />
@@ -1395,6 +1415,7 @@ interface RemoteServerSectionProps {
   onNewProjectSession: (project: ProjectGroup) => void;
   onOpenRemoteSession?: (project: ProjectGroup, session: SessionItem) => void;
   onDeleteSession: (session: SessionItem, project?: ProjectGroup) => void;
+  onHandleSessionCtx?: (e: React.MouseEvent, session: SessionItem, project?: ProjectGroup) => void;
   onSelectAllSessions: (sessions: SessionItem[]) => void;
   onToggleSessionSelect: (path: string) => void;
   onAddServer: () => void;
@@ -1414,7 +1435,7 @@ const RemoteServerSection = memo(function RemoteServerSection({
   title, titleIcon, emptyText, servers, expandedProjects, projectLoading,
   projectSessionStatus, selectedSessions, activeSessionPath, isProjectActive,
   onToggleProject, onDeleteProject, onNewProjectSession, onOpenRemoteSession,
-  onDeleteSession, onSelectAllSessions, onToggleSessionSelect,
+  onDeleteSession, onHandleSessionCtx, onSelectAllSessions, onToggleSessionSelect,
   onAddServer, onConnectServer, onOpenServerTerminal, onAddProjectForServer,
 }: RemoteServerSectionProps) {
   const [openServers, setOpenServers] = useState<Set<string>>(new Set());
@@ -1518,6 +1539,7 @@ const RemoteServerSection = memo(function RemoteServerSection({
                     onNewProjectSession={onNewProjectSession}
                     onOpenRemoteSession={onOpenRemoteSession}
                     onDeleteSession={onDeleteSession}
+                    onHandleSessionCtx={onHandleSessionCtx}
                     onSelectAllSessions={onSelectAllSessions}
                     onToggleSessionSelect={onToggleSessionSelect}
                   />
