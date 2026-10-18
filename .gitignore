@@ -32,3 +32,6 @@ NUL
 
 # Vendored skills: pinned upstream clone (see skills/NOTICE.md + docs/adr/0004)
 .upstream-skills/
+
+# Codex protocol spike scratch install (see docs/)
+.codex-spike/
