@@ -49,10 +49,16 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * 扩展都已加载完，`pi.getAllTools()` 看得见别人注册的同名工具），不是模块加载时
  * （那时扩展加载顺序未定）。装了 rpiv 的人保留它的完整 TUI 覆盖层。
  *
- * 不加 `promptGuidelines`：它们是**每轮驻留**的系统提示文本（rpiv 那三条约
- * 1200 字符 ≈ 300 token/轮），而关键约束（边界、保留标签、一次问完、多选、
- * preview）已经写在 tool description 里 —— 同样驻留、不重复付钱。`promptSnippet`
- * 只有一行，留着。
+ * 一条 `promptGuidelines`（2026-10-12 补记六，取代初版的「完全不加」）：完全不加的
+ * 后果是「自动问」的引导只剩 promptSnippet 那一行分类词条，弱模型（glm flash 档
+ * 实测 10 会话 9 次调用，约为 deepseek 系的 1/5）把「什么时候该问」当成可选；
+ * 而远端 tab 不带 settings.json（ADR 0009），装 rpiv 包的机缘也只存在本地 —— 远端
+ * 会话里本扩展是唯一的信息源。所以保留一条最关键的引导（「underspecified 且无法
+ * 继续时必须问」，约 40 tok/轮），措辞向 rpiv 的同名 guideline 看齐（模型对那个
+ * 形状有先验），其余约束仍在 tool description 里 —— 不重复付钱的原则不变，只把
+ * 「一条都不驻留」改成「只驻留模型自己猜不出的那条」。同步改：pi-api-stub.d.ts
+ * 的 ExtensionToolDefinition（补上 promptGuidelines 字段）与本测试的 shipped
+ * artifact 段。
  *
  * 该文件由主进程启动时写入 ~/.pi/agent/extensions/（见 extension-sync.ts）。
  */
@@ -381,6 +387,12 @@ function toolResult(result: QuestionnaireResult, text: string) {
   return { content: [{ type: "text" as const, text }], details: { answers: result.answers, cancelled: result.cancelled } };
 }
 
+/** 唯一驻留的 guideline。写「什么时候该问」这一条模型自己猜不出的判断标准；
+ *  怎么问（边界/保留标签/一次问完）在 description 里，不在这重复。 */
+export const PROMPT_GUIDELINES: readonly string[] = [
+  `Use ask_user_question whenever the user's request is underspecified and you cannot proceed without concrete decisions — you can ask up to ${MAX_QUESTIONS} questions per invocation.`,
+];
+
 export default function (pi: ExtensionAPI) {
   pi.on("session_start", () => {
     if (alreadyProvidesAskUserQuestion(pi.getAllTools().map((t) => t.name))) {
@@ -394,6 +406,7 @@ export default function (pi: ExtensionAPI) {
       label: "Ask User Question",
       description: TOOL_DESCRIPTION,
       promptSnippet: `Ask the user up to ${MAX_QUESTIONS} structured questions (${MIN_OPTIONS}-${MAX_OPTIONS} options each) when requirements are ambiguous`,
+      promptGuidelines: [...PROMPT_GUIDELINES],
       parameters: ASK_USER_QUESTION_SCHEMA,
       // 等人回答的工具不该和别的工具并发跑：并发会让对话框和别的工具输出交错，
       // 也让「先答完再动手」的语义变得不可依赖。

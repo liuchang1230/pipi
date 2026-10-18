@@ -11,12 +11,12 @@ describe("themeCssVars (generated CSS custom properties)", () => {
     const css = themeCssVars();
     expect(css.indexOf(":root")).toBeLessThan(css.indexOf('[data-theme="light"]'));
     // Dark values present in :root, light values in the override.
-    expect(css).toContain("--bg: #1f1f28");
-    expect(css).toContain("--accent: #8abeb7");
-    expect(css).toContain("--hover: rgba(255, 255, 255, 0.04)");
-    expect(css).toContain('--bg: #eef0f4');
-    expect(css).toContain("--accent: #3d6bd0");
-    expect(css).toContain("--hover: rgba(0, 0, 0, 0.05)");
+    expect(css).toContain("--bg: #1c1c1e");
+    expect(css).toContain("--accent: #0a84ff");
+    expect(css).toContain("--hover: rgba(255, 255, 255, 0.05)");
+    expect(css).toContain('--bg: #f2f2f7');
+    expect(css).toContain("--accent: #0071e3");
+    expect(css).toContain("--hover: rgba(0, 0, 0, 0.045)");
     expect(css).toContain(`--mono: ${MONO_STACK}`);
   });
 

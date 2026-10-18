@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, powerMonitor, Menu, shell, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, powerMonitor, Menu, shell, clipboard, type MenuItemConstructorOptions } from "electron";
 import { spawn } from "node:child_process";
 import { isAbsolute, relative, sep, join, posix as posixPath, win32 as win32Path } from "node:path";
 import { unlinkSync, readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "node:fs";
@@ -11,7 +11,7 @@ import { specForModel } from "../shared/model-specs";
 import { lookupModelSpecs } from "./specs-lookup";
 import {
   createTab, closeTab, closeAllTabs, getTab, listTabs, setActiveTab,
-  resizeTab, writeTab, subscribeTab, getActiveTab, findSshBin,
+  resizeTab, writeTab, subscribeTab, getActiveTab, findSshBin, findWslBin,
   getRemoteBrowsePath, setRemoteBrowsePath, buildRemoteKey, setThemeMode,
   startGlobalPiInstall, classifyInstallStage, installGlobalPiFromBundled,
   onTabsChanged, setTabTitle, linkTabSession, listWslDistros, sanitizeRemoteAgentDir, remoteAgentDir,
@@ -27,15 +27,33 @@ import type { ModelEditorSpec, PiApi, ProviderEditorConfig } from "../shared/mod
 import { encodeCwd, listLocalProjects, parseSessionTextAsync, type SessionEntry } from "./session-list";
 import { parseTreeFileAsync } from "./tree-from-file";
 import { createSessionPages, targetFsByteSource } from "./session-pages";
-import type { TreePageRequest } from "../shared/session-page";
+import { coversAppendBoundary, mergeDelta, pageForDialog, planTail, TreePageCache, treePageCache, type CachedTail } from "./tree-page-cache";
+import type { TreeEntry } from "../shared/tree-build";
+import { PAGE_BUDGET, type TreePageRequest } from "../shared/session-page";
 import { requestedMinMessages, resolveTranscriptAttempt, transcriptFromContent, transcriptTailFromSource, type RawTranscriptEntry, type TranscriptTip } from "./transcript-from-file";
 import { parseRawEntry, rawCodec } from "../shared/session-page";
 import { sameSessionPaths } from "../shared/session-paths";
 import { pickWslEventTab } from "./wsl-event-tab";
 import { wslToWinPath, parseWslDistroList } from "./wsl";
 import { SessionIndex, localTarget, wslTarget, type SessionTarget } from "./session-index";
-import { ensureShippedAgentHome, syncAgentHomeViaSsh, syncExtensionsViaSftp, SHIPPED_EXTENSION_FILES, SHIPPED_AGENT_FILES, buildSshCatCommand } from "./extension-sync";
-import { ensureOfficialPackages, ensureSubagentModel } from "./pi-settings";
+import { appendSessionNameOnDisk, resolveRenameAnchor, sanitizeSessionName } from "./session-rename";
+import { ensureShippedAgentHome, syncAgentHomeViaSsh, syncExtensionsViaSftp, SHIPPED_EXTENSION_FILES, SHIPPED_AGENT_FILES, SHIPPED_GLOBAL_FILES, SHADOWED_CONTEXT_FILES, buildSshCatCommand } from "./extension-sync";
+import { ensureOfficialPackages, ensureSubagentModel, installOfficialPackagesViaExec } from "./pi-settings";
+import { runSsh2Command } from "./ssh2-exec";
+import { runWslCommand } from "./wsl-exec";
+import { inspectCapabilities } from "./capability-report";
+import { buildCapabilityReport, type CapabilityReport } from "../shared/capabilities";
+import { ensureDefaultSearchConfig, getWebSearchStatus, applySearchPreset, type WebSearchStatus } from "./search-config";
+import {
+  localSearchConfigBytes,
+  markSearchConfigCarried,
+  parseXdg,
+  searchConfigDue,
+  syncSearchConfigViaSftp,
+  syncSearchConfigViaSsh,
+  syncSearchConfigWsl,
+  xdgResolveCommand,
+} from "./search-config-sync";
 import { nodeContentIo, syncContent } from "./content-sync";
 import { runSshCommand } from "./ssh-exec";
 import { readLocalPackages, reconcilePackages } from "./package-mirror";
@@ -78,7 +96,7 @@ import { clearUiSurface, forgetUiSurface, getUiSurface, observeUiRequest } from 
 import { isSftpMissingPathError } from "./sftp-errors";
 import { describeConnectFailure, isSftpPathError, isSshAuthError } from "./sftp-failure";
 import {
-  closeAllRpcSessions, closeRpcTab, createRpcTab, getRpcSession, listRpcSessions,
+  closeAllRpcSessions, closeRpcTab, createRpcTab, emitTabNotice, getRpcSession, listRpcSessions,
   setUiRequestHandler, switchRpcToTerminal, switchTerminalToRpc,
   type ExtensionUiRequest,
 } from "./rpc-session";
@@ -88,11 +106,11 @@ import {
   ensureSdkWorkerStarted,
   setUiRequestHandler as setSdkUiRequestHandler,
 } from "./chat-backend/sdk-host";
-import { checkAppUpdate, checkRemotePiUpdate, openAppUpdateDownload, runRemotePiUpdate } from "./update-check";
+import { checkAppUpdate, checkRemotePiUpdate, openAppUpdateDownload, runRemotePiUpdate, syncRemotePackages } from "./update-check";
 import { getFileDiff, listFileChanges, getFileHistory, diffTextOf, rollbackFileContent, listGitCommits, getFileAt, type FileVersionEvent } from "./diff-session";
 import { FileTreeIndex } from "./file-tree-index";
 import { startWatching, stopWatching, onFilePath, onStatus } from "./session-watcher";
-import { getSettings, getSubagentModelSetting, updateSettings, type AppSettings } from "./settings";
+import { getSettings, getSubagentModelSetting, getSubagentToolsSetting, updateSettings, type AppSettings } from "./settings";
 import { addLocalProject, addRemoteProject, addWslProject, addModel, updateModel, deleteModel, deleteProject, listModels, listProjects, syncModelToPi, checkPiModelSync,
   verifyConfigFiles,
 } from "./projects";
@@ -452,6 +470,22 @@ function invalidateRemoteCaches(remote: RemoteOpts): void {
   }
 }
 
+/** Rewrite one session's hydrated name in the remote caches after a rename.
+ *
+ * A re-list is metadata-only (name/firstMessage come from a later hydration),
+ * and `mergeRemoteSessionEntries` carries a previous name forward — so without
+ * this the sidebar would snap back to the OLD name until the file was
+ * re-hydrated (or, on a big session, until the tail window happened to cover
+ * the appended entry again). No connection work: this is the cache we own. */
+function patchRemoteSessionName(remote: RemoteOpts, path: string, name: string): void {
+  const prefix = stableRemoteKey(remote);
+  for (const [key, entry] of remoteSessionCache.entries()) {
+    if (!key.startsWith(prefix)) continue;
+    if (!entry.sessions.some((s) => s.path === path && s.name !== name)) continue;
+    entry.sessions = entry.sessions.map((s) => (s.path === path ? { ...s, name } : s));
+  }
+}
+
 function setRemoteSessionHydrationPaused(key: string, paused: boolean): void {
   const hit = remoteSessionCache.get(key);
   if (!hit) return;
@@ -717,11 +751,17 @@ async function syncWslExtensions(distro: string): Promise<void> {
   try {
     const winHome = wslToWinPath(distro, await getWslHomeAsync(distro));
     const agentHome = join(winHome, ".pi", "agent");
+    // The root context file rides the same UNC sync, behind the CLAUDE guard:
+    // our AGENTS.md would silently outrank a user's CLAUDE.md (pi's candidate
+    // order — see SHADOWED_CONTEXT_FILES), so a distro that has one is skipped.
+    const shadowed = SHADOWED_CONTEXT_FILES.some((name) => existsSync(join(agentHome, name)));
+    if (shadowed) console.log(`[instructions] WSL ${distro}: standing down, a user context file lives in ${agentHome}`);
     for (const [dir, files, label] of [
       ["extensions", SHIPPED_EXTENSION_FILES, "extensions"],
       ["agents", SHIPPED_AGENT_FILES, "agents"],
+      ...(shadowed ? [] : ([["", SHIPPED_GLOBAL_FILES, "instructions"]] as const)),
     ] as const) {
-      const result = await syncContent(nodeContentIo(join(agentHome, dir)), files);
+      const result = await syncContent(nodeContentIo(dir ? join(agentHome, dir) : agentHome), files);
       if (result.written.length > 0 || result.retired.length > 0) {
         console.log(
           `[${label}] WSL ${distro}: wrote ${result.written.length}, kept ${result.diverged.length} edited, retired ${result.retired.length}`,
@@ -758,6 +798,11 @@ async function syncWslSkills(distro: string): Promise<void> {
  *  unchanged shipped extensions skips the ssh round-trip entirely; an app
  *  upgrade changes the digest and re-syncs on the next connect. */
 const remoteKeyExtSyncHash = new Map<string, string>();
+
+/** Servers/distros whose official-package ensure already ran in this process.
+ *  The clause is idempotent by itself (`test -d`), but asking costs a round
+ *  trip — and a reconnect is exactly when round trips are scarce (ADR 0018 补记). */
+const remotePackagesEnsured = new Set<string>();
 
 /** Digest of everything the app provisions into an agent dir — extensions AND
  *  agents AND the skills tree — so adding, removing or editing any of them
@@ -857,6 +902,24 @@ function syncKeyAuthExtensions(remote: RemoteOpts): void {
             console.log(`[packages] key-auth mirror: installed ${r.installed.join(", ")}, removed ${r.removed.join(", ")} -> ${key}`);
         })
         .catch((e) => console.error(`[packages] key-auth mirror error (${key}):`, e));
+    }
+    // web-search.json's managed keys cross to this server on connect (ADR
+    // 0018). Own digest gate: an unchanged config costs zero round trips;
+    // failures surface every connect until they succeed (never counted as
+    // carried). agentDir-override remotes already stood down above.
+    const searchRun: CommandRunner = (options) => runSshCommand({ remote, sshBin, ...options });
+    const bytes = localSearchConfigBytes();
+    if (searchConfigDue(key, bytes)) {
+      void syncSearchConfigViaSsh(searchRun, bytes)
+        .then((r) => {
+          if (r.ok) {
+            markSearchConfigCarried(key, bytes);
+            if (r.file) console.log(`[websearch] key-auth synced -> ${key}`);
+          } else {
+            console.error(`[websearch] key-auth sync failed (${key}): ${r.error ?? "unknown"}`);
+          }
+        })
+        .catch((e) => console.error(`[websearch] key-auth sync error (${key}):`, e));
     }
   })();
 }
@@ -1148,6 +1211,12 @@ if (gotSingleInstanceLock) {
   if (officialPackages.length > 0) {
     console.log(`[packages] ensured: ${officialPackages.join(", ")}`);
   }
+  // The keyless default for web search (ADR 0018): a brand-new install can
+  // search before the user configures anything. Create-only — a config that
+  // already holds ANY key of its own is the user's and stays untouched.
+  if (ensureDefaultSearchConfig()) {
+    console.log("[websearch] keyless default (anysearch) written");
+  }
   // The 「子代理模型」 pin, in the same file and by the same rule (ADR 0013): the
   // official pi-subagents package resolves a child's model from
   // `subagents.agentOverrides.<role>.model`, and never from PI_MODEL/PI_PROVIDER.
@@ -1434,57 +1503,49 @@ if (gotSingleInstanceLock) {
               console.error(`[skills] remote sync failed (${syncKey}):`, skillResult.error ?? "unknown");
             }
           }
+          // web-search.json's managed keys cross to this server on connect
+          // (ADR 0018) — own digest gate, so the steady state costs zero SFTP
+          // round trips. `lease.homeDir` is the remote's REAL home (from the
+          // sftp realPath), so the target chain resolves exactly as the remote
+          // pi-web-access would (agentDir override → env-pinned, else chain).
+          {
+            const bytes = localSearchConfigBytes();
+            if (searchConfigDue(syncKey, bytes)) {
+              // XDG before the path is chosen (ADR 0018 补记二): the remote pi
+              // inherits XDG_CONFIG_HOME from its interactive shell, and when it
+              // is set the extension reads $XDG/pi/web-search.json — writing the
+              // ~/.pi copy would leave the config silently unread. One extra exec,
+              // and only when there is something new to carry.
+              let xdg: string | undefined;
+              try {
+                const probe = await runSsh2Command({
+                  remote,
+                  command: "sh -s",
+                  stdin: `${xdgResolveCommand()}
+`,
+                  timeoutMs: 20_000,
+                });
+                xdg = probe.ok ? parseXdg(probe.stdout) : undefined;
+              } catch {
+                xdg = undefined;
+              }
+              const wsResult = await syncSearchConfigViaSftp(lease.client, lease.homeDir, remote.agentDir, bytes, xdg);
+              if (wsResult.ok) {
+                markSearchConfigCarried(syncKey, bytes);
+                if (wsResult.file) console.log(`[websearch] remote synced -> ${syncKey}`);
+              } else {
+                console.error(`[websearch] remote sync failed (${syncKey}):`, wsResult.error ?? "unknown");
+              }
+            }
+          }
           // User-package mirror (opt-in, src/main/package-mirror.ts). The sftp
           // lease has file IO only, so commands go through a one-shot ssh2
-          // exec with the SAME auth material the lease used (password or
-          // discovered keys) — never a second password prompt.
+          // exec — the password binding this app already uses for a password
+          // server (`runSsh2Command`), same auth material as the lease, so no
+          // second password prompt.
           if (getSettings().packageMirror?.enabled) {
             try {
-              const auth: Record<string, unknown> = { readyTimeout: 15000 };
-              if (remote.password) auth.password = remote.password;
-              else {
-                const keys = await defaultPrivateKeys();
-                if (keys.length) auth.privateKey = keys;
-              }
-              const run: CommandRunner = (options) =>
-                new Promise((resolve, reject) => {
-                  const conn = new SshClient();
-                  conn
-                    .on("ready", () =>
-                      conn.exec(options.command, (err, stream) => {
-                        if (err) {
-                          conn.end();
-                          reject(err);
-                          return;
-                        }
-                        let stdout = "";
-                        let stderr = "";
-                        stream.setEncoding("utf8");
-                        stream.stderr?.setEncoding("utf8");
-                        if (options.stdin) stream.write(options.stdin);
-                        stream.end();
-                        stream.on("data", (d: string) => (stdout += d));
-                        stream.stderr?.on("data", (d: string) => (stderr += d));
-                        stream.on("close", (code: number | undefined) => {
-                          conn.end();
-                          const ok = code === 0;
-                          resolve({
-                            ok,
-                            code: code ?? null,
-                            stdout,
-                            stderr,
-                            error: ok ? undefined : `exit ${code ?? "?"}`,
-                          });
-                        });
-                      }),
-                    )
-                    .on("error", reject)
-                    .connect({ host: remote.host, port: remote.port ?? 22, username: remote.user, ...auth });
-                  setTimeout(() => {
-                    conn.end();
-                    reject(new Error("timeout"));
-                  }, options.timeoutMs ?? 600_000);
-                });
+              const run: CommandRunner = (options) => runSsh2Command({ remote, ...options });
               const result = await reconcilePackages(run, readLocalPackages());
               if (!result.ok) console.error(`[packages] remote mirror failed (${syncKey}):`, result.error ?? "unknown");
               else if (result.installed.length || result.removed.length)
@@ -1493,6 +1554,28 @@ if (gotSingleInstanceLock) {
                 );
             } catch (e) {
               console.error(`[packages] remote mirror error (${syncKey}):`, e instanceof Error ? e.message : e);
+            }
+          }
+          // The official packages over the SAME one-shot exec (ADR 0018 补记):
+          // a password server has no key-auth install trailer, so before this
+          // the promise "every install has pi-subagents + pi-web-access" was
+          // silently missing exactly here — measured on 192.168.10.49, where
+          // pi-subagents was absent while the app claimed the capability. The
+          // clause's own `test -d` makes it idempotent; the set below makes a
+          // reconnect cost zero round trips. Independent of the mirror setting:
+          // this one is not the user's to opt out of.
+          if (!remotePackagesEnsured.has(syncKey)) {
+            try {
+              const run: CommandRunner = (options) => runSsh2Command({ remote, ...options });
+              const ensured = await installOfficialPackagesViaExec(run);
+              if (ensured.ok) {
+                remotePackagesEnsured.add(syncKey);
+                console.log(`[packages] ensure clause ran -> ${syncKey}`);
+              } else {
+                console.error(`[packages] ensure failed (${syncKey}):`, ensured.error ?? "unknown");
+              }
+            } catch (e) {
+              console.error(`[packages] ensure error (${syncKey}):`, e instanceof Error ? e.message : e);
             }
           }
           lease.lastUsedAt = Date.now();
@@ -1512,8 +1595,67 @@ if (gotSingleInstanceLock) {
     // (Theme sync deliberately skips WSL — the distro keeps its own settings;
     // extensions are needed for the tree-nav bridge, so ship them regardless.)
     if (opts.wsl) {
-      void syncWslExtensions(opts.wsl.distro);
-      void syncWslSkills(opts.wsl.distro);
+      const distro = opts.wsl.distro;
+      void syncWslExtensions(distro);
+      void syncWslSkills(distro);
+      // The official packages in the distro (ADR 0018 补记): the UNC file sync
+      // above CANNOT install them, so before this a WSL tab had no web tools
+      // and no subagents even though ADR 0013 claimed the trailer covered
+      // "remote/WSL". wslArgv already runs `bash -ic` with ADR 0010's PATH
+      // cleaning, which is why the clause's plain `command -v pi` finds the
+      // DISTRO's pi (never the Windows shim).
+      void (async () => {
+        try {
+          const key = `wsl:${distro}`;
+          if (remotePackagesEnsured.has(key)) return;
+          const run: CommandRunner = (options) => runWslCommand({ distro, wslBin: findWslBin(), ...options });
+          const ensured = await installOfficialPackagesViaExec(run);
+          if (ensured.ok) {
+            remotePackagesEnsured.add(key);
+            console.log(`[packages] WSL ${distro}: ensure clause ran`);
+          } else {
+            console.error(`[packages] WSL ${distro} ensure failed: ${ensured.error ?? "unknown"}`);
+          }
+        } catch (e) {
+          console.error(`[packages] WSL ${distro} ensure error:`, e instanceof Error ? e.message : e);
+        }
+      })();
+      // The distro's web-search.json follows the local one (ADR 0018: the
+      // managed keys cross on connect; an unchanged config costs nothing).
+      void (async () => {
+        try {
+          const winHome = wslToWinPath(distro, await getWslHomeAsync(distro));
+          const bytes = localSearchConfigBytes();
+          const key = `wsl:${distro}`;
+          if (!searchConfigDue(key, bytes)) return;
+          // XDG from the distro's own shell (ADR 0018 补记二): `wslArgv` already
+          // runs `bash -ic` with ADR 0010's PATH cleaning, so this is the same env
+          // the distro's pi inherits.
+          let xdg: string | undefined;
+          try {
+            const probe = await runWslCommand({
+              distro,
+              wslBin: findWslBin(),
+              command: "sh -s",
+              stdin: `${xdgResolveCommand()}
+`,
+              timeoutMs: 30_000,
+            });
+            xdg = probe.ok ? parseXdg(probe.stdout) : undefined;
+          } catch {
+            xdg = undefined;
+          }
+          const result = syncSearchConfigWsl(winHome, bytes, xdg);
+          if (result.ok) {
+            markSearchConfigCarried(key, bytes);
+            if (result.file) console.log(`[websearch] WSL ${distro}: synced -> ${result.file}`);
+          } else {
+            console.error(`[websearch] WSL ${distro} sync failed: ${result.error}`);
+          }
+        } catch (e) {
+          console.error(`[websearch] WSL ${distro} sync failed:`, e instanceof Error ? e.message : String(e));
+        }
+      })();
     }
     // Persist the server NODE (host/user/port/path) so it survives restarts,
     // but never a password: password persistence is opt-in via the UI's
@@ -1532,6 +1674,15 @@ if (gotSingleInstanceLock) {
 
   ipcMain.handle("theme:set-mode", (_e, mode: ThemeMode) => {
     setThemeMode(mode);
+    return true;
+  });
+  // OSC 52 出口：终端里跑的程序（pi 的 /copy、nvim、tmux）要求"终端"把文本放进
+  // 系统剪贴板。渲染进程的 navigator.clipboard 只在文档聚焦时可用，而"用户点了
+  // 别的标签复制"正是常态，所以走 main 的 clipboard 模块。
+  ipcMain.handle("clipboard:write", (_e, text: unknown) => {
+    if (typeof text !== "string") return false;
+    // 单条 OSC 52 已限长；这里再兜一次，避免一次误发把剪贴板撑爆。
+    clipboard.writeText(text.slice(0, 200_000));
     return true;
   });
   ipcMain.handle("tab:close", async (_e, id: string) => {
@@ -2392,9 +2543,76 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
       // not each re-derive it. The page reader then turns that channel's byte ranges into
       // ENTRIES — the dialog no longer reads the whole session to show the recent part
       // (docs/adr/0011-session-entry-paging.md).
-      const pages = createSessionPages(targetFsByteSource(targetFsFor(target)));
+      const fs = targetFsFor(target);
+      const pages = createSessionPages(targetFsByteSource(fs));
+      // Re-open fast path: the tail page of an append-only file is still good, so a
+      // re-open costs one `size` (the page engine stats anyway) instead of re-transferring
+      // megabytes the dialog already showed (measured 1.4–5s per re-open over SFTP;
+      // docs/diagnosis/2026-10-14.md). The cache holds BOTH reader shapes: the dialog's
+      // projected page from a previous open, or the raw tail the transcript read when the
+      // tab opened — the first dialog open on a fresh session then re-transfers nothing.
+      // Failures fall through to the normal read; the cache never answers on its own.
+      if (!opts?.before) {
+        try {
+          const cacheKey = TreePageCache.keyFor(target, sessionPath);
+          const currentSize = await fs.size(sessionPath);
+          if (currentSize !== null) {
+            const plan = planTail(treePageCache.get(cacheKey), currentSize);
+            if (plan.kind === "serve") {
+              const cached = treePageCache.get(cacheKey)!;
+              const out = pageForDialog(cached);
+              const entries = out.entries as typeof page.entries;
+              debugLog("tree", `tab ${tabId} from-file tail SERVED-CACHE entries=${entries.length} leaf=${entries[entries.length - 1]?.id ?? "-"} cursor=${out.cursor?.byteOffset ?? "-"} eof=${out.eof} ${Date.now() - startedAt}ms`);
+              return { ok: true, entries, leafId: entries[entries.length - 1]?.id ?? null, cursor: out.cursor, eof: out.eof, ...(out.degraded ? { degraded: out.degraded } : {}) };
+            }
+            if (plan.kind === "replay") {
+              const cached = treePageCache.get(cacheKey)!;
+              const deltaPage = await pages.tail(sessionPath, { ...PAGE_BUDGET, maxBytes: plan.deltaBytes, maxPageBytes: plan.deltaBytes, hardMaxBytes: plan.deltaBytes });
+              // Degraded window / read-to-file-start / unmergeable delta → the normal
+              // read below re-captures instead.
+              if (deltaPage.degraded === undefined && deltaPage.eof === false && coversAppendBoundary(deltaPage.cursor, plan.fromByte)) {
+                const raw = deltaPage.entries as unknown as Array<{ id: string }>;
+                const merged = cached.shape === "raw"
+                  ? mergeDelta(cached, raw)
+                  : mergeDelta(cached, raw as unknown as TreeEntry[]);
+                if (merged) {
+                  // Anchor on the DELTA's covered size (its pre-read stat): the newest
+                  // observation of the file, and it includes everything the cached page
+                  // covered (the merge just proved the delta chains onto it).
+                  const anchor = deltaPage.fileSize ?? currentSize;
+                  const next: CachedTail = { page: merged.page, shape: cached.shape, sizeBytes: anchor, at: 0 };
+                  treePageCache.put(cacheKey, next);
+                  const out = pageForDialog(next);
+                  const entries = out.entries as typeof page.entries;
+                  debugLog("tree", `tab ${tabId} from-file tail REPLAY entries=${entries.length} delta=${plan.deltaBytes}B fresh=${merged.fresh.length} ${Date.now() - startedAt}ms`);
+                  return { ok: true, entries, leafId: entries[entries.length - 1]?.id ?? null, cursor: out.cursor, eof: out.eof, ...(out.degraded ? { degraded: out.degraded } : {}) };
+                }
+              }
+            }
+          }
+        } catch (cacheErr) {
+          debugLog("tree", `tab ${tabId} cache path failed (fall through to read): ${cacheErr instanceof Error ? cacheErr.message : String(cacheErr)}`);
+        }
+      }
       const page = opts?.before ? await pages.before(sessionPath, opts.before) : await pages.tail(sessionPath);
       const entries = page.entries;
+      // A successful, honestly-bounded read captures the cache; a degraded one (whole-file
+      // fallback / unframeable region) must not — its entries can be a suffix of unknown
+      // extent, and `window-too-large` pages also carry `cursor: null` which would
+      // otherwise LIE about "nothing older exists" (the same reason the dialog refuses
+      // to page behind them).
+      if (!opts?.before) {
+        if (page.degraded === undefined) {
+          // Anchor freshness on the size the page engine STAT'd BEFORE reading (now
+          // surfaced as `fileSize`): a slow remote read with a mid-read append must not
+          // claim coverage of bytes it never fetched. Absent (mock sources) → don't cache.
+          if (page.fileSize !== undefined) {
+            treePageCache.put(TreePageCache.keyFor(target, sessionPath), { page: { entries, cursor: page.cursor, eof: page.eof }, shape: "projected", sizeBytes: page.fileSize });
+          }
+        } else {
+          treePageCache.invalidate(TreePageCache.keyFor(target, sessionPath));
+        }
+      }
       // Only the NEWEST page knows where the session currently is.
       const leafId = opts?.before ? null : (entries[entries.length - 1]?.id ?? null);
       debugLog(
@@ -2479,6 +2697,33 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     const earlyPath = pages ? (tab.sessionPath ?? null) : null;
     const earlyRead = earlyPath ? readTail(earlyPath) : null;
     if (earlyRead) void earlyRead.catch(() => undefined); // 孤儿 promise 不许变成未处理拒绝
+    // 早读窗口的两个结论（供后台对账）：是否完整覆盖上下文、解析出多少条消息。
+    let earlyWindowComplete: boolean | null = null;
+    let earlyWindowTotal = 0;
+    // 「文件先上屏」：文件窗口读完后**立即**发通知（`transcript_ready`），把**解析好
+    // 的消息**直接推给渲染层 —— 渲染层零下载上屏。之前这里要先等 get_state（实测
+    // 7–9.5s = pi 冷启动），文件早已读完却陪等 —— 远程打开会话的挂载被最慢的一条腿
+    // 拖着。一致性校验不删，改成**后台**：get_state 回来后对账。校验只在「同一会话
+    // 文件 + 窗口完整覆盖上下文」时按计数比（与 resolveTranscriptAttempt 的完整窗口
+    // 分支同一条真值语义）；非完整窗口是常态（上下文比窗口长），修正由挂载请求自己
+    // 的 tip 探针负责 —— 在这里按计数不等就重读，会把每次打开都变成一次 17–45s 的
+    // get_messages 往返，正是这条优化要消掉的浪费。
+    void (earlyRead ?? Promise.resolve(null))
+      .then(async (win) => {
+        if (!win || win.entries.length === 0) return;
+        earlyWindowComplete = win.complete;
+        earlyWindowTotal = win.messages.length;
+        // 早读窗口直接捕获树页缓存：用户「打开会话后立刻点分支」时，树的第一读
+        // 不必再抢在主路径（等 get_state）填缓存之前重传同一份字节。
+        if (win.degraded === undefined && win.fileSize !== null && target) {
+          treePageCache.put(TreePageCache.keyFor(target, earlyPath!), { page: { entries: win.entries, cursor: win.oldestCursor, eof: win.oldestCursor === null }, shape: "raw", sizeBytes: win.fileSize });
+        }
+        const payload = resolveTranscriptAttempt({ window: win, tip: null, expected: win.messages.length, tail: opts?.tail });
+        if (!payload.ok) return; // 解析失败：挂载请求照旧走完整校验路径
+        emitTabNotice(tabId, { type: "transcript_ready", total: win.messages.length, messages: payload.messages });
+        debugLog("transcript", `tab ${tabId} transcript-ready notified total=${win.messages.length} tag=${win.lastId ?? "-"}`);
+      })
+      .catch(() => undefined);
     const state = await session.request<{ messageCount?: number; sessionFile?: string }>(
       { type: "get_state", id: `${INTERNAL_RPC_ID_PREFIX}get_state` },
       TRANSCRIPT_STATE_TIMEOUT_MS,
@@ -2488,6 +2733,12 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     if (typeof expected !== "number") return { ok: false, reason: "no message count" };
     const sessionPath = state.data?.sessionFile || tab.sessionPath || (await findRecentSessionFile(tab));
     if (!sessionPath) return { ok: false, reason: "no session file" };
+    // 后台对账：只在「同一会话文件 + 窗口完整」时按计数比；不一致才通知重读。非完整
+    // 窗口的 tip 校验由挂载请求自己完成（见上）。
+    if (sessionPath === earlyPath && earlyWindowComplete === true && expected !== earlyWindowTotal) {
+      debugLog("transcript", `tab ${tabId} transcript reconcile: file total=${earlyWindowTotal} pi=${expected} — asking renderer to re-read via RPC`);
+      emitTabNotice(tabId, { type: "transcript_recheck", expected });
+    }
     try {
       if (target && pages) {
         // The renderer's request is authoritative (see requestedMinMessages): its `tail`
@@ -2517,6 +2768,22 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
           }
         }
         const attempt = resolveTranscriptAttempt({ window: win, tip, expected, tail: opts?.tail });
+        if (attempt.ok && win && win.degraded === undefined) {
+          // The same bytes the branch dialog's page cache wants (same channel, same
+          // append-only file): record the RAW window so the FIRST tree open on this
+          // session re-transfers nothing. Projection happens at serve time
+          // (pageForDialog) — raw entries never reach the renderer from here either.
+          // `eof` is PAGE semantics (nothing older in the file), NOT the transcript's
+          // `complete` (the whole CONTEXT is inside the window): a compaction-closed
+          // window still has pre-compaction entries above its cursor, and the dialog's
+          // 加载更早 must keep offering them — eof ⇔ cursor null, exactly what a
+          // SessionPage would have said for the same bytes.
+          // Verification may observe later RPC entries, but win.entries only covers
+          // win.fileSize. A post-read stat would falsely cache those unseen appends.
+          if (win.fileSize !== null) {
+            treePageCache.put(TreePageCache.keyFor(target, sessionPath), { page: { entries: win.entries, cursor: win.oldestCursor, eof: win.oldestCursor === null }, shape: "raw", sizeBytes: win.fileSize });
+          }
+        }
         if (!attempt.ok && win?.complete && attempt.reason.startsWith("file behind pi state")) {
           // The window WAS the whole context, so re-reading the file cannot change the
           // resolve — the whole-file path would pay the full read (the 50s this change
@@ -2615,6 +2882,12 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
   ipcMain.handle("update:run-target", (_e, tabId: string) => {
     const tab = getTab(tabId);
     return runRemotePiUpdate(tab ? targetFromTab(tab) : undefined);
+  });
+  // 目标机扩展包同步（ADR 0019）：与「对齐版本」同一条 target 桥，动作是把
+  // 目标机的包对齐到**本机已装版本**（不查 registry、不追新）。
+  ipcMain.handle("packages:sync-target", (_e, tabId: string) => {
+    const tab = getTab(tabId);
+    return syncRemotePackages(tab ? targetFromTab(tab) : undefined);
   });
   ipcMain.handle("app-update:check", (_e, force?: boolean) => checkAppUpdate(force));
   ipcMain.handle("app-update:download", (_e, url: string) => openAppUpdateDownload(url));
@@ -3130,26 +3403,62 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     return { ok: false, error: "文件不存在（可能已被删除）" };
   });
 
-  ipcMain.handle("session:rename", async (_e, path: string, name: string) => {
-    try {
-      // Async read/write: a multi-MB session JSONL must never be read+written
-      // synchronously on the main thread (it froze ALL IPC, incl. terminal
-      // streaming, for hundreds of ms on slow disks).
-      const raw = await readFile(path, "utf8");
-      const idx = raw.indexOf("\n");
-      if (idx < 0) return { ok: false, error: "empty session file" };
-      let header;
-      try { header = JSON.parse(raw.slice(0, idx)); } catch {
-        return { ok: false, error: "invalid header JSON" };
+  ipcMain.handle("session:rename", async (_e, path: string, name: string, ref?: TargetRef) => {
+    const clean = sanitizeSessionName(name);
+    if (!clean) return { ok: false, error: "名称不能为空" };
+    const fail = (err: unknown) => ({ ok: false as const, error: err instanceof Error ? err.message : String(err) });
+    // Local file first, same rule as session:delete: a path that exists on this
+    // machine is renamed here even when the active tab is remote.
+    if (existsSync(path)) {
+      try {
+        await appendSessionNameOnDisk(path, clean);
+        debugLog("session", `rename local ${path}`);
+        return { ok: true };
+      } catch (err) {
+        return fail(err);
       }
-      header.name = name || undefined;
-      const rest = raw.slice(idx);
-      await writeFile(path, JSON.stringify(header) + rest, "utf8");
-      sessionIndex.invalidateFile(path);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
+    const t = resolveTarget(ref);
+    if (t?.wsl) {
+      // WSL session paths are UNC (`\\\\wsl$\\<distro>\\…`); the Linux-path
+      // translation below only covers legacy/edge callers — mirrors delete.
+      const isUnc = /^\\\\wsl\$\\/i.test(path);
+      try {
+        const winPath = isUnc ? path : wslToWinPath(t.wsl.distro, await resolveWslPath(t.wsl.distro, path));
+        await appendSessionNameOnDisk(winPath, clean);
+        debugLog("session", `rename wsl ${winPath}`);
+        return { ok: true };
+      } catch (err) {
+        return fail(err);
+      }
+    }
+    if (t?.remote) {
+      try {
+        await withSftp(t.remote, async (client) => {
+          const info = await client.stat(path);
+          const size = typeof info?.size === "number" ? info.size : 0;
+          const resolved = await resolveRenameAnchor({
+            name: clean,
+            readTail: async (maxBytes) => {
+              const start = Math.max(0, size - maxBytes);
+              const raw = await client.get(path, undefined, { readStreamOptions: { start, end: Math.max(0, size - 1) } } as unknown as Parameters<typeof client.get>[2]);
+              const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw ?? "");
+              return { text, whole: start === 0 };
+            },
+          });
+          if ("error" in resolved) throw new Error(resolved.error);
+          await client.append(Buffer.from(resolved.payload, "utf8"), path);
+        });
+        // The sidebar's hydrated name comes from the remote cache, which would
+        // otherwise carry the OLD name over the next metadata-only re-list.
+        patchRemoteSessionName(t.remote, path, clean);
+        debugLog("session", `rename remote ${t.remote.host} ${path}`);
+        return { ok: true };
+      } catch (err) {
+        return fail(err);
+      }
+    }
+    return { ok: false, error: "文件不存在（可能已被删除）" };
   });
 
   // --- Project directory picker (opens a new tab in the chosen dir) ---
@@ -3186,6 +3495,123 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     // idempotent: no write when the pin is unchanged.
     if (patch.subagents !== undefined) ensureSubagentModel(getSubagentModelSetting());
     return next;
+  });
+
+  // --- 联网搜索（ADR 0018）：读取状态 / 应用预设，只碰本机 web-search.json ---
+  // Key 值永不回传渲染层（只报字段名）；远程跟随交给连接时的同步
+  // （search-config-sync.ts），这里的写入只对本机生效。
+  ipcMain.handle("websearch:get", (): WebSearchStatus => getWebSearchStatus());
+  ipcMain.handle("websearch:applyPreset", (_e, input: { key: string; apiKey?: string }): WebSearchStatus => {
+    return applySearchPreset(input.key, input.apiKey);
+  });
+
+  /**
+   * 手动把本机的联网搜索配置推到目标（「联网与委派」页的按钮）。
+   *
+   * 连接目标时已经自动过境一次（ADR 0018）；这个入口只解决「已经连着、刚改了
+   * 渠道或 Key」的那一拍。合并规则与自动同步**完全同源**（受管键覆盖、其余键
+   * 保留、XDG 分支按交互式 shell 的探测结果），所以手动推不会冲掉目标机的自定义键。
+   * 不做 digest 记账：下一次连接会照常比对，多一次幂等往返是无害的。
+   */
+  ipcMain.handle(
+    "websearch:push-target",
+    async (
+      _e,
+      input: { kind: "wsl"; distro: string } | { kind: "remote"; remote: RemoteOpts },
+    ): Promise<{ ok: boolean; error?: string; file?: string; changed?: boolean }> => {
+      const bytes = localSearchConfigBytes();
+      if (bytes === null) {
+        return { ok: false, error: "本机还没有 web-search.json（先在上面选一个渠道）" };
+      }
+      try {
+        if (input.kind === "wsl") {
+          const home = await getWslHomeAsync(input.distro);
+          // XDG 与连接时同一条探测：发行版自己的交互式 shell 说什么，就写哪一份。
+          let xdg: string | undefined;
+          try {
+            const probe = await runWslCommand({
+              distro: input.distro,
+              wslBin: findWslBin(),
+              command: "sh -s",
+              stdin: `${xdgResolveCommand()}
+`,
+              timeoutMs: 30_000,
+            });
+            xdg = probe.ok ? parseXdg(probe.stdout) : undefined;
+          } catch {
+            xdg = undefined;
+          }
+          const result = syncSearchConfigWsl(wslToWinPath(input.distro, home), bytes, xdg);
+          return result.ok ? { ok: true, file: result.file, changed: result.changed } : { ok: false, error: result.error };
+        }
+        const remote = input.remote;
+        return await withSftp(remote, async (client, homeDir) => {
+          let xdg: string | undefined;
+          try {
+            const probe = await runSsh2Command({
+              remote,
+              command: "sh -s",
+              stdin: `${xdgResolveCommand()}
+`,
+              timeoutMs: 20_000,
+            });
+            xdg = probe.ok ? parseXdg(probe.stdout) : undefined;
+          } catch {
+            xdg = undefined;
+          }
+          const result = await syncSearchConfigViaSftp(client, homeDir, remote.agentDir, bytes, xdg);
+          return result.ok ? { ok: true, file: result.file, changed: result.changed } : { ok: false, error: result.error };
+        });
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+  );
+
+  /**
+   * 能力体检（Capability report）：该 target 的 agent 目录里有什么。
+   *
+   * 三份文件走同一条 target-fs 缝（本机 / WSL UNC / SFTP 三个 adapter），
+   * 所以这里没有第三种「怎么读远端」的写法。远端只借一个 SFTP 租约把 home
+   * 解析成绝对路径（`remoteAgentDir` 需要 home），随后交给 targetFsFor。
+   * 连接失败也返回一张报表：原因写进「运行时」那一行，面板不会空着。
+   */
+  ipcMain.handle("capabilities:inspect", async (_e, ref?: TargetRef): Promise<CapabilityReport> => {
+    const t = resolveTarget(ref);
+    try {
+      if (t?.wsl) {
+        const home = await getWslHomeAsync(t.wsl.distro);
+        const root = posixPath.join(home, ".pi", "agent");
+        return await inspectCapabilities({
+          target: { kind: "wsl", label: `${t.wsl.distro} · ${root}` },
+          fs: targetFsFor(wslFsTarget(t.wsl.distro, root)),
+        });
+      }
+      if (t?.remote) {
+        const remote = t.remote;
+        const root = await withSftp(remote, async (_client, homeDir) => remoteAgentDir(remote, homeDir));
+        return await inspectCapabilities({
+          target: { kind: "remote", label: `${remote.user}@${remote.host} · ${root}` },
+          fs: targetFsFor(sftpTarget(remote, root)),
+        });
+      }
+      const root = agentDir();
+      return await inspectCapabilities({
+        target: { kind: "local", label: root },
+        fs: targetFsFor(localFsTarget(root)),
+      });
+    } catch (error) {
+      const kind = t?.wsl ? "wsl" : t?.remote ? "remote" : "local";
+      const label = t?.wsl?.distro
+        ?? (t?.remote ? `${t.remote.user}@${t.remote.host}` : agentDir());
+      return buildCapabilityReport({
+        target: { kind, label },
+        inventory: null,
+        inventoryProblem: `读取能力清单失败：${error instanceof Error ? error.message : String(error)}`,
+        models: null,
+        search: null,
+      });
+    }
   });
 
   // --- Remote file operations (SFTP) ---

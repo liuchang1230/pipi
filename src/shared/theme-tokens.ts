@@ -9,11 +9,12 @@
  *    text, terminalBg) so the terminal and the app chrome can never drift
  *    apart again (they already agreed — by coincidence, not by contract).
  *
- * Dark values are aligned to the embedded terminal's pipi-dark palette
- * (terminal-theme.ts) so the app chrome and the terminal share one color
- * family — the user-facing request was "match the terminal", and the two
- * used to be Catppuccin vs pipi, which clashed (plus a pure-black terminal
- * viewport). Light stays as the original neutral scheme.
+ * 2026-10-17 起配色改为 macOS 系统色板：系统灰阶（window / panel / input 三层）、
+ * 一枚系统蓝强调色（dark #0a84ff / light #0071e3）、Apple 语义色，并用
+ * `shadowSoft` / `shadowPop` 表达层级 —— Apple 的层次靠「两层阴影 + hairline」
+ * 而不是粗边框。xterm 的 background / cursor / selection / foreground 仍从这里
+ * 派生（terminal-theme.ts），所以终端表面与 chrome 不会漂移；pi TUI 自己的 51
+ * 个主题色仍是 pipi-dark/light（那是 pi 的调色板，不随 chrome 改）。
  */
 export type ThemeMode = "dark" | "light";
 
@@ -40,6 +41,11 @@ export interface AppThemeTokens {
   assistantBg: string;
   /** The terminal viewport background (xterm canvas + scrollbar area). */
   terminalBg: string;
+  /** Layered surfaces: resting elevation (cards, selected tab) and floating
+   *  elevation (dialogs, menus). Apple's hierarchy is carried by these two
+   *  weights plus hairlines — not by thick borders. */
+  shadowSoft: string;
+  shadowPop: string;
   // Semantic surface tokens (light mode must not be white-on-white).
   hover: string;
   hoverMedium: string;
@@ -48,59 +54,101 @@ export interface AppThemeTokens {
   hoverFaint: string;
 }
 
+/**
+ * UI type stack: Apple's system font where it exists (macOS/iOS), bundled Inter
+ * everywhere else (Windows/Linux), CJK fallbacks last. Inter is bundled because
+ * SF Pro cannot be redistributed — it is the closest open metric match and has
+ * no CJK glyphs, so Chinese still resolves to YaHei/PingFang/Noto.
+ */
+export const UI_STACK =
+  '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
+
 export const MONO_STACK =
-  '"Cascadia Code", "Consolas", "Courier New", monospace';
+  '"SF Mono", "SFMono-Regular", "Cascadia Code", "JetBrains Mono", "Consolas", "Courier New", monospace';
+
+/**
+ * DESIGN_SCALE — the measuring stick that is NOT theme-dependent.
+ *
+ * Colours live in THEME_TOKENS; spacing, radii, type sizes and elevation are the
+ * same in both themes, so they are emitted once as `:root` vars and reused by
+ * new/changed UI. Why it exists: 4336 lines of styles.css carried 227 font-size
+ * declarations in 10 sizes, 6 radii and hundreds of hand-picked px spacings — so
+ * "the same" card looked different from pane to pane, and an agent adding UI had
+ * nothing to reach for but eyeballed px (docs: appearance review 2026-10-17).
+ *
+ * Migrate on touch — do not mass-rewrite the file. New rules use vars.
+ */
+export const DESIGN_SCALE = {
+  space: { x1: "4px", x2: "6px", x3: "8px", x4: "12px", x5: "16px", x6: "24px" },
+  radius: { sm: "6px", md: "8px", lg: "12px", xl: "14px", pill: "999px" },
+  /** 语义字号：meta（角标）/ label（工具名、标签）/ body（界面正文）/
+   *  chat（聊天正文，比界面正文大半档）/ title（对话框标题）。
+   *  chat 曾试 14px：实测偏大（用户 2026-10-17 反馈），收敛到 13.5px。 */
+  font: { meta: "10.5px", label: "12px", body: "13px", chat: "13.5px", title: "15px" },
+} as const;
+
+/** `:root` declarations for DESIGN_SCALE (theme-independent). */
+export function designScaleCssVars(): string {
+  const lines: string[] = [];
+  for (const [key, value] of Object.entries(DESIGN_SCALE.space)) lines.push(`  --space-${key.slice(1)}: ${value};`);
+  for (const [key, value] of Object.entries(DESIGN_SCALE.radius)) lines.push(`  --radius-${key}: ${value};`);
+  for (const [key, value] of Object.entries(DESIGN_SCALE.font)) lines.push(`  --fs-${key}: ${value};`);
+  return lines.join("\n");
+}
 
 export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
   dark: {
-    // pipi-dark family (terminal-theme.ts vars + export.pageBg/cardBg):
-    // bg = pageBg, bgPanel = cardBg, bgInput = toolPendingBg,
-    // border = darkGray, textDim = gray, accent/success/danger = pi's own.
-    // Softened: not near-black (was #18181e), borders muted so the dark
-    // theme reads gentle rather than harsh.
-    bg: "#1f1f28",
-    bgPanel: "#26262f",
-    bgInput: "#2e2e38",
-    toolBg: "#1e2a20",
-    text: "#d4d4d4",
-    textDim: "#8a8a94",
-    border: "#3c3c46",
-    accent: "#8abeb7",
-    accentStrong: "#a9d8d0",
-    success: "#b5bd68",
-    danger: "#cc6666",
-    warning: "#d6a85d",
-    userBg: "rgba(51, 61, 85, 0.35)",
-    assistantBg: "rgba(38, 53, 43, 0.35)",
-    terminalBg: "#1f1f28",
-    hover: "rgba(255, 255, 255, 0.04)",
-    hoverMedium: "rgba(255, 255, 255, 0.06)",
-    hoverStrong: "rgba(255, 255, 255, 0.08)",
-    hoverSoft: "rgba(255, 255, 255, 0.05)",
-    hoverFaint: "rgba(255, 255, 255, 0.02)",
+    // macOS dark system palette (systemGray6 / secondarySystemBackground /
+    // tertiarySystemFill), softened away from pure black. Accent is systemBlue
+    // dark (#0a84ff); semantic colours are Apple's dark variants.
+    bg: "#1c1c1e",
+    bgPanel: "#242426",
+    bgInput: "#2c2c2e",
+    toolBg: "#232325",
+    text: "#f2f2f7",
+    textDim: "#98989f",
+    border: "#3a3a3c",
+    accent: "#0a84ff",
+    accentStrong: "#64a8ff",
+    success: "#30d158",
+    danger: "#ff453a",
+    warning: "#ff9f0a",
+    userBg: "rgba(10, 132, 255, 0.16)",
+    assistantBg: "rgba(255, 255, 255, 0.03)",
+    terminalBg: "#1c1c1e",
+    shadowSoft: "0 1px 2px rgba(0, 0, 0, 0.40)",
+    shadowPop: "0 18px 50px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.08)",
+    hover: "rgba(255, 255, 255, 0.05)",
+    hoverMedium: "rgba(255, 255, 255, 0.08)",
+    hoverStrong: "rgba(255, 255, 255, 0.12)",
+    hoverSoft: "rgba(255, 255, 255, 0.06)",
+    hoverFaint: "rgba(255, 255, 255, 0.03)",
   },
   light: {
-    // Softened light: no pure white — panels are off-white, page is a
-    // gentle gray, accents muted so the theme reads soft, not bright.
-    bg: "#eef0f4",
-    bgPanel: "#f7f8fa",
-    bgInput: "#e4e7ec",
-    toolBg: "#e2e8e3",
-    text: "#2e3038",
-    textDim: "#6b7280",
-    border: "#d8dbe2",
-    accent: "#3d6bd0",
-    accentStrong: "#2b4f9e",
-    success: "#3f9a63",
-    danger: "#cf4a4a",
-    warning: "#a66a16",
-    userBg: "rgba(61, 107, 208, 0.07)",
-    assistantBg: "rgba(63, 154, 99, 0.06)",
-    terminalBg: "#f8f8f8",
-    hover: "rgba(0, 0, 0, 0.05)",
+    // macOS light system palette (systemGroupedBackground + white panels).
+    // accent #0071e3 keeps 4.5:1 for accent *text* at 13px; accentStrong is the
+    // darker step for text on an accent-tinted surface.
+    bg: "#f2f2f7",
+    bgPanel: "#ffffff",
+    bgInput: "#e8e8ed",
+    toolBg: "#f7f7fa",
+    text: "#1c1c1e",
+    textDim: "#6e6e73",
+    border: "#d8d8dd",
+    accent: "#0071e3",
+    accentStrong: "#0056b3",
+    success: "#248a3d",
+    danger: "#d70015",
+    warning: "#b25000",
+    userBg: "rgba(0, 113, 227, 0.10)",
+    assistantBg: "rgba(36, 138, 61, 0.05)",
+    terminalBg: "#fbfbfd",
+    shadowSoft: "0 1px 2px rgba(16, 24, 40, 0.06)",
+    shadowPop: "0 18px 50px rgba(16, 24, 40, 0.18), 0 0 0 0.5px rgba(16, 24, 40, 0.08)",
+    hover: "rgba(0, 0, 0, 0.045)",
     hoverMedium: "rgba(0, 0, 0, 0.07)",
-    hoverStrong: "rgba(0, 0, 0, 0.1)",
-    hoverSoft: "rgba(0, 0, 0, 0.06)",
+    hoverStrong: "rgba(0, 0, 0, 0.10)",
+    hoverSoft: "rgba(0, 0, 0, 0.055)",
     hoverFaint: "rgba(0, 0, 0, 0.03)",
   },
 };
@@ -121,6 +169,8 @@ const TOKEN_VAR_MAP: Array<[keyof AppThemeTokens, string]> = [
   ["userBg", "--user-bg"],
   ["assistantBg", "--assistant-bg"],
   ["terminalBg", "--terminal-bg"],
+  ["shadowSoft", "--shadow-soft"],
+  ["shadowPop", "--shadow-pop"],
   ["hover", "--hover"],
   ["hoverMedium", "--hover-medium"],
   ["hoverStrong", "--hover-strong"],
@@ -137,5 +187,5 @@ export function themeCssVars(): string {
     const lines = TOKEN_VAR_MAP.map(([key, varName]) => `  ${varName}: ${tokens[key]};`);
     return lines.join("\n");
   };
-  return `:root {\n  --mono: ${MONO_STACK};\n${block(THEME_TOKENS.dark)}\n}\n[data-theme="light"] {\n${block(THEME_TOKENS.light)}\n}`;
+  return `:root {\n  --mono: ${MONO_STACK};\n${designScaleCssVars()}\n${block(THEME_TOKENS.dark)}\n}\n[data-theme="light"] {\n${block(THEME_TOKENS.light)}\n}`;
 }

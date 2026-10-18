@@ -4,7 +4,7 @@
 // 只服务目标机（ADR 0009 之后本机不分类漂移：本机那个 pi 在不在/好不好由
 // `local-pi` 的 `PiPresence` 回答）。
 import { describe, expect, it } from "vitest";
-import { classifyPiDrift, type PiProbeOutcome } from "../pi-drift";
+import { classifyPiDrift, isPiDriftActionable, piDriftAction, type PiProbeOutcome } from "../pi-drift";
 import { compareVersions } from "../version-compare";
 
 const bundled = "0.85.1";
@@ -58,6 +58,27 @@ describe("classifyPiDrift", () => {
   it("is unknown when even the contract version cannot be read", () => {
     expect(classify({ kind: "version", version: "0.90.0" }, null).state).toBe("unknown");
     expect(classify({ kind: "absent" }, null).state).toBe("unknown");
+  });
+});
+
+describe("the repair action a drift state implies", () => {
+  it("names the verb: missing = install, broken = reinstall, wrong version = align", () => {
+    expect(piDriftAction(classify({ kind: "absent" }))).toBe("install");
+    expect(piDriftAction(classify({ kind: "unrunnable" }))).toBe("reinstall");
+    expect(piDriftAction(classify({ kind: "version", version: "0.84.2" }))).toBe("align");
+    expect(piDriftAction(classify({ kind: "version", version: "0.90.0" }))).toBe("align");
+  });
+
+  it("offers an action for exactly the states we can fix (the banner's gate)", () => {
+    expect(isPiDriftActionable(classify({ kind: "absent" }))).toBe(true);
+    expect(isPiDriftActionable(classify({ kind: "unrunnable" }))).toBe(true);
+    expect(isPiDriftActionable(classify({ kind: "version", version: "0.84.2" }))).toBe(true);
+    // Nothing to say / nothing learned: no button, because pressing it would
+    // change a machine we have not looked at.
+    expect(isPiDriftActionable(classify({ kind: "version", version: bundled }))).toBe(false);
+    expect(isPiDriftActionable(classify({ kind: "timeout" }))).toBe(false);
+    expect(isPiDriftActionable(classify({ kind: "unverified" }))).toBe(false);
+    expect(isPiDriftActionable(classify({ kind: "version", version: null }))).toBe(false);
   });
 });
 

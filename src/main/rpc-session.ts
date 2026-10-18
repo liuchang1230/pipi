@@ -962,6 +962,18 @@ export function setUiRequestHandler(handler: UiRequestHandler): void {
   onUiRequest = handler;
 }
 
+/** Main-process → renderer notification on a tab's event channel (the same channel
+ *  `onRpcEvent` listens to). Used for state the renderer can act on BEFORE pi's first
+ *  RPC answer: the transcript handler sends `{type:"transcript_ready"}` the moment the
+ *  session FILE window is verified, so the chat can paint while pi is still booting
+ *  (measured: get_state 7–9.5s vs the file read 2.9s on the same remote — painting
+ *  waited on the slower leg for no reason). */
+export function emitTabNotice(tabId: string, notice: Record<string, unknown>): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    win.webContents.send(`tab:rpc-event:${tabId}`, notice);
+  }
+}
+
 export function getRpcSession(id: string): RpcSession | null {
   return sessions.get(id) ?? null;
 }

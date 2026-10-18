@@ -37,10 +37,12 @@ import {
   compactTrigger,
   describeWindow,
   computeOutputRoom,
+  estimatePayload,
   estimateTextTokens,
   findOutputBudget,
   foldWindowEvidence,
   formatTokens,
+  IMAGE_TOKENS,
   outputMargin,
   parseWindowRegistry,
   pessimisticTokens,
@@ -129,6 +131,67 @@ describe("CJK-aware estimate (the root cause pi's chars/4 misses)", () => {
     expect(pessimisticTokens(1_000)).toBeCloseTo(1_150, 5);
     expect(outputMargin(WINDOW_1M)).toBe(31_457); // 3% of the window, above the 8,192 floor
     expect(outputMargin(131_072)).toBe(8_192); // small window → the absolute floor wins
+  });
+});
+
+/**
+ * 2026-10-16 事故的纯函数回归：图片块的 base64 **不是文本**。
+ *
+ * 现场数字（远端 49 / deepseek-flash，窗口 1,048,576）：两张 4K 截图合计 7,081,368
+ * 字符 base64。旧写法 `estimateTextTokens(JSON.stringify(payload))` → 1,770,342 token
+ * （×1.15 = 2,035,893），而真实上下文只有 255,456（窗口的 24%）。
+ */
+describe("payload 估算：文本按文本、图片按图片（2026-10-16 的 177 万 token）", () => {
+  const blob = "A".repeat(4_251_384);
+
+  it("pi 内容块形状的图片不计 base64 字符数", () => {
+    const payload = {
+      max_tokens: 128_000,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "看图" }] },
+        {
+          role: "tool",
+          tool_call_id: "c1",
+          content: [
+            { type: "text", text: "Read image file [image/png]" },
+            { type: "image", mimeType: "image/png", data: blob },
+          ],
+        },
+      ],
+    };
+    const { tokens, images } = estimatePayload(payload);
+    expect(images).toBe(1);
+    // 425 万字符若当文本就是 100 万 token；这里只应多出 IMAGE_TOKENS
+    expect(tokens).toBeLessThan(IMAGE_TOKENS + 100);
+    expect(tokens).toBeGreaterThanOrEqual(IMAGE_TOKENS);
+  });
+
+  it("OpenAI 的 data: URL 形状也认（url 里带 data:image/ 前缀）", () => {
+    const payload = {
+      messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${blob}` } }] }],
+    };
+    expect(estimatePayload(payload)).toMatchObject({ images: 1 });
+    expect(estimatePayload(payload).tokens).toBeLessThan(IMAGE_TOKENS + 100);
+  });
+
+  it("Antthropic / Gemini 形状的 mime 兄弟字段也认", () => {
+    const anthropic = { messages: [{ role: "user", content: [{ type: "image", source: { media_type: "image/png", data: blob } }] }] };
+    const gemini = { contents: [{ parts: [{ inlineData: { mimeType: "image/png", data: blob } }] }] };
+    expect(estimatePayload(anthropic).images).toBe(1);
+    expect(estimatePayload(gemini).images).toBe(1);
+  });
+
+  it("普通长文本照旧按 CJK 口径算（图片规则不能漏成「长字符串都免单」）", () => {
+    const payload = { messages: [{ role: "user", content: "字".repeat(100_000) }] };
+    const { tokens, images } = estimatePayload(payload);
+    expect(images).toBe(0);
+    expect(tokens).toBeGreaterThan(60_000); // 100k 字 × 0.65
+  });
+
+  it("没有 mime 兄弟字段的 base64 不享受图片价（宁保守，不把可能的文本算漏）", () => {
+    const payload = { messages: [{ role: "user", content: blob }] };
+    expect(estimatePayload(payload).images).toBe(0);
+    expect(estimatePayload(payload).tokens).toBeGreaterThan(1_000_000);
   });
 });
 
@@ -382,6 +445,28 @@ describe("估算校准的接线（源码级守卫）", () => {
   });
 });
 
+describe("压缩触发与中断（2026-10-16 事故的源码级契约）", () => {
+  it("图片按图片计价：payload 估算不再直接 JSON.stringify 后当文本算", () => {
+    // 事故：两张 4K 截图的 base64 被按 0.25 token/字符 算成 177 万 token（真实 255k）
+    expect(source!.content).toContain("export function estimatePayload(");
+    expect(source!.content).toContain("const estimated = estimate.tokens;");
+    expect(source!.content).not.toContain("const estimated = estimateTextTokens(serialized);");
+    // 图片成本取 pi 自己的口径（ESTIMATED_IMAGE_CHARS 4800 / 4）
+    expect(source!.content).toContain("export const IMAGE_TOKENS = 1_200;");
+  });
+
+  it("压缩要两个口径都越线：估算口径 与 诚实口径", () => {
+    expect(source!.content).toContain("const byEstimate = shouldCompactContext(window, calibrated, ctx.model);");
+    expect(source!.content).toContain("const honest = Math.max(usage.tokens, piTokens);");
+    expect(source!.content).toContain("const byHonest = honest >= trigger;");
+    expect(source!.content).toContain("if (!byEstimate || !byHonest) return;");
+  });
+
+  it("只在空闲时压缩：compact() 会 abort 掉正在跑的回答", () => {
+    expect(source!.content).toContain("if (!ctx.isIdle()) return;");
+  });
+});
+
 describe("summary input chunking", () => {
   it("splits a full 1M-token conversation into even chunks under the per-call budget", () => {
     const text = "会话内容。".repeat(150_000); // 750,000 字符中文 ≈ 487,500 tokens
@@ -431,7 +516,7 @@ describe("orphan tool stripping (context_edit left the toolResult behind)", () =
     // 3) 剔除发生在估算之前（payload 变小了，估算要对真正发送的内容做）。
     expect(source!.content).toContain("!promised.has(callId)");
     expect(source!.content.indexOf("stripOrphanToolMessages(body)")).toBeLessThan(
-      source!.content.indexOf("estimateTextTokens(serialized)"),
+      source!.content.indexOf("estimatePayload(payload)"),
     );
     // best-effort：检查失败不阻塞请求（不变量 #5 + 修复不能变成新故障点）
     expect(source!.content).toContain("orphan-tool 检查失败（不阻塞请求）");

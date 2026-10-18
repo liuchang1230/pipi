@@ -16,6 +16,7 @@ import {
   normalizeApprovalTimeoutSeconds,
 } from "../shared/approval";
 import { normalizePackageMirror, type PackageMirrorSettings } from "../shared/package-mirror";
+import { DEFAULT_SUBAGENT_TOOLS_SETTINGS, normalizeSubagentTools, type SubagentToolsSettings } from "../shared/subagent-tools";
 
 /** The configured sub-agent model pin, or null to follow the session's model.
  *  Lives here rather than in pi-settings.ts so that module (whose pure parts are
@@ -33,6 +34,15 @@ export function getSubagentModelSetting(): SubagentModelSettings | null {
 // The shape lives in src/shared/approval.ts so preload + renderer can name it
 // without importing this module (which pulls in electron `app`).
 export type { ApprovalSettings };
+
+/** 子代理工具面开关，给 pi-settings 用（那个模块的纯部分不许 import electron）。 */
+export function getSubagentToolsSetting(): SubagentToolsSettings {
+  try {
+    return getSettings().subagentTools ?? DEFAULT_SUBAGENT_TOOLS_SETTINGS;
+  } catch {
+    return DEFAULT_SUBAGENT_TOOLS_SETTINGS;
+  }
+}
 import { readJsonRecoverable, writeJsonAtomic } from "./json-store";
 
 export interface AutoFollowSettings {
@@ -65,6 +75,9 @@ export interface AppSettings {
   /** Mirror the user's locally-installed pi extension packages onto
    *  remote/WSL targets. Absent = off (the ADR 0009 default, deliberately). */
   packageMirror?: PackageMirrorSettings;
+  /** 子代理工具面（ADR 0019 决策 3）：显式打开才裁 pi-subagents 的
+   *  `disabledFeatures`。缺席 = 不碰——那个键会影响用户终端里的 pi。 */
+  subagentTools?: SubagentToolsSettings;
 }
 
 const DEFAULTS: AppSettings = {
@@ -101,6 +114,7 @@ export function getSettings(): AppSettings {
     onboarding: r.onboarding,
     approval: normalizeApproval(r.approval),
     packageMirror: normalizePackageMirror(r.packageMirror),
+    subagentTools: normalizeSubagentTools(r.subagentTools),
   };
 }
 
@@ -142,6 +156,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     // timeout to a default the user never chose.
     approval: normalizeApproval({ ...prev.approval, ...(patch.approval ?? {}) }),
     packageMirror: normalizePackageMirror({ ...prev.packageMirror, ...(patch.packageMirror ?? {}) }),
+    subagentTools: normalizeSubagentTools({ ...prev.subagentTools, ...(patch.subagentTools ?? {}) }),
   };
   writeJsonAtomic(settingsPath(), next);
   return next;

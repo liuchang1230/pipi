@@ -88,6 +88,12 @@ export interface SessionPage<T = TreeEntry> {
   /** Bytes this page actually transferred — the "bounded read" claim, measurable in logs and
    *  tests. A page that grew its window counts only the bytes it did not already hold. */
   bytesRead?: number;
+  /** The file size the page engine STAT'd before reading — exactly the byte the page's
+   *  coverage ends at (appends DURING a slow read are not in the page). A caller caching
+   *  the page must anchor freshness on THIS, not on a post-read stat: a post-read stat
+   *  would claim coverage of bytes the read never fetched, and a later replay would
+   *  splice around them. */
+  fileSize?: number;
   degraded?: SessionPageDegradation;
 }
 

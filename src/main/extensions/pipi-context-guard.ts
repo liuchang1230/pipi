@@ -37,7 +37,9 @@ import {
  *      **正确性**机制：只要真实占用 ≤ 1.15×估算，请求就不可能越窗口（与上下文多大无关，
  *     上下文越大分给输出的预算越小）。附带把 pi 自己那份虚高的预算压回去。
  *   B. turn_end / agent_end：留给回答的空间低于下限时主动压缩。触发线很晚（1M 窗口约
- *      真实 95%），下限是唯一质量旋钮 —— 见下方 ANSWER_FLOOR_*。
+ *      真实 95%），下限是唯一质量旋钮 —— 见下方 ANSWER_FLOOR_*。**只在 ctx.isIdle()
+ *      时动手**（pi 的 compact() 开头就 `await this.abort()`，回合中途压一次 = 杀掉
+ *      正在跑的回答），且**估算口径与诚实口径都越过触发线**才压（见 maybeCompact）。
  *   C. session_before_compact：自己的分块摘要（被输出上限截断也接受、LLM 不可用时退回
  *      本地压缩记录），保证任何情况下都不会再出现"摘要失败/会话卡死"。
  *
@@ -57,6 +59,22 @@ import {
  *   2. `notify()` 必须吃下 void / promise / 抛异常三种形态：上游签名是
  *      `notify(...): void`，本地 SDK worker 与远端 rpc 都不返回 promise，
  *      `ctx.ui.notify(...).catch(...)` 必然抛 "reading 'catch'"。
+ *
+ * 第三条契约（2026-10-16 事故，远端 49 / deepseek-flash）：**图片块不能按文本计价**。
+ * 那次请求里有两张 4K 截图（`read` 工具的 image 块，base64 合计 708 万字符）：
+ * `JSON.stringify(payload)` 把它们按 0.25 token/字符 算，于是 est=1,977,824、
+ * pessimistic=2,274,498，而**真实上下文只有 255,456（窗口的 24%）**。两个后果同时发生：
+ *   1. 触发线被打穿：`calibrated = 2,274,498 × bias(0.63) = 1,443,726 ≥ 866,216` →
+ *      守卫在 24% 就「主动压缩」（同一行日志里它自己算的 piTokens=255,456 就在旁边）；
+ *      压完立即又压第二次（真实上下文已 40k）→ pi 回 "Nothing to compact"，
+ *      用户看到红字「Compaction failed: Nothing to compact (session too small)」。
+ *   2. 输出余量被打穿：`room` 长期为负 → max_tokens 被夹到地板 20,971，回答被截断。
+ * 修法（两处都要在，少一处就还留着这条链）：
+ *   - `estimatePayload()`：图片按 pi 自己的口径计价（`ESTIMATED_IMAGE_CHARS/4`），
+ *     不按 base64 字符数 —— 见 IMAGE_TOKENS；
+ *   - 触发要**双信号**：估算口径（本扩展）与诚实口径（pi 的 usage／会话投影）都越线。
+ * 归因取证（远端日志 + 会话文件 + 本机 app 日志三方可对账）：
+ * docs/diagnosis/2026-10-16-context-guard-image-payload.md
  *
  * 窗口校正：夹取的保证只与"配置的窗口"一样好，而 models.json 可以被人手改大
  * （2026-10-12：crscu/deepseek-flash 配了 1,310,720，上游网关只给 1,048,576）。
@@ -197,6 +215,62 @@ export function estimateTextTokens(text: string): number {
 	const cjk = (text.match(CJK_RE) ?? []).length;
 	const other = Math.max(0, text.length - cjk);
 	return cjk * CJK_TOKENS_PER_CHAR + other / OTHER_CHARS_PER_TOKEN;
+}
+
+/**
+ * 一张图片的计价（token）——**不按 base64 字符数**。
+ *
+ * 口径取 pi 自己的 `ESTIMATED_IMAGE_CHARS = 4800`（→ 1200 token），理由有二：
+ *   1. 与 pi 的会话投影估算保持一致 —— 两套数（本扩展的请求体估算 / pi 的投影）本来
+ *      就要能对账，2026-10-16 那次事故里对不上的正是图片；
+ *   2. 它离真实视觉成本不远（4K 图经视觉模型缩放后约 1–2k token），而 base64 字符数
+ *      离真实成本差 500 倍以上。
+ *
+ * 代价说清楚：如果某个网关真的把 base64 当文本计价，这里会低估 → 夹取不再保证不 400。
+ * 兜底是 `clampPromptEstimate` 的校准系数与 `CLAMP_SAFETY`（上游实报一旦偏高就会把系数
+ * 抬起来），以及 `updateBias` 里那条「假设被打破」的留痕。
+ */
+export const IMAGE_TOKENS = 1_200;
+
+/** 短于这个长度的字符串不可能是图片数据（避免把正常文本误判成图片）。 */
+const IMAGE_BLOB_MIN_CHARS = 1_024;
+
+/**
+ * 请求体的 token 估算：**文本按文本算，图片按图片算**。
+ *
+ * 走 `JSON.stringify` 的 replacer —— 它会以持有该值的对象为 `this` 调用，所以看得见
+ * 兄弟字段里的 mime 类型；命中的图片数据被换成占位符，其余原样序列化后仍按
+ * `estimateTextTokens` 计（保持文本路径与改动前逐值一致）。覆盖 pi 与各家 wire 形状：
+ *   - pi 内容块：`{ type:"image", mimeType:"image/png", data:"…base64…" }`
+ *   - Anthropic：`{ type:"image", source:{ media_type:"image/png", data:"…" } }`
+ *   - OpenAI：`{ type:"image_url", image_url:{ url:"data:image/png;base64,…" } }`
+ *   - Gemini：`{ inlineData:{ mimeType:"image/png", data:"…" } }`
+ *
+ * `images` 要进调试日志：事故里最先要回答的问题是「这次请求到底带图了没有」。
+ * 序列化失败（循环引用等）照旧抛给调用方去 best-effort 跳过夹取。
+ */
+export function estimatePayload(payload: unknown): { tokens: number; images: number } {
+	let images = 0;
+	const serialized =
+		JSON.stringify(payload, function (this: unknown, _key: string, value: unknown) {
+			if (!isImageData(this, value)) return value;
+			images += 1;
+			return "<image>";
+		}) ?? "";
+	return { tokens: estimateTextTokens(serialized) + images * IMAGE_TOKENS, images };
+}
+
+/** 这个字符串是不是图片的 base64（依据是 `data:image/` 前缀或兄弟字段里的 mime 类型）。 */
+function isImageData(holder: unknown, value: unknown): boolean {
+	if (typeof value !== "string" || value.length < IMAGE_BLOB_MIN_CHARS) return false;
+	if (/^data:image\//i.test(value)) return true;
+	if (!holder || typeof holder !== "object") return false;
+	const h = holder as Record<string, unknown>;
+	const source = h.source as Record<string, unknown> | undefined;
+	for (const mime of [h.mimeType, h.mime_type, h.media_type, source?.media_type, h.mediaType]) {
+		if (typeof mime === "string" && /^image\//i.test(mime)) return true;
+	}
+	return false;
 }
 
 /** 悲观口径：把估算乘上 ESTIMATE_SLACK 后再当"至少占这么多"用。 */
@@ -887,22 +961,21 @@ export default function (pi: ExtensionAPI) {
 
 		const budget = findOutputBudget(body);
 		const window = effectiveWindow(ctx);
-		let capNotice: string | null = null;
 		let skipReason: string | null = null;
 		if (!budget) {
 			skipReason = "payload 里没有已知的输出预算字段（max_tokens / max_completion_tokens / max_output_tokens / generationConfig.maxOutputTokens）";
 		} else if (window <= 0) {
 			skipReason = "拿不到模型窗口（contextWindow 为空）";
 		} else {
-			let serialized: string | null = null;
+			let estimate: { tokens: number; images: number } | null = null;
 			try {
-				serialized = JSON.stringify(payload) ?? "";
+				estimate = estimatePayload(payload);
 			} catch (error) {
 				// best-effort：序列化不了就不插手（循环引用等；留着 pi 自己的行为）
 				debug(`payload 序列化失败，跳过夹取: ${error instanceof Error ? error.message : String(error)}`);
 			}
-			if (serialized !== null) {
-				const estimated = estimateTextTokens(serialized);
+			if (estimate !== null) {
+				const estimated = estimate.tokens;
 				const pessimistic = pessimisticTokens(estimated);
 				lastPromptTokens = pessimistic;
 
@@ -918,14 +991,12 @@ export default function (pi: ExtensionAPI) {
 				// 不会把调用方（例如本扩展自己的摘要调用）显式要的小预算抬上去。
 				const next = Math.min(requested, Math.max(floor, room));
 				debug(
-					`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} configured=${ctx.model?.contextWindow ?? 0} belief=${describeWindow(currentWindowBelief(ctx), ctx.model?.contextWindow ?? 0)} field=${budget.label} est=${Math.round(estimated)} pessimistic=${Math.round(pessimistic)} bias=${describeBias(bias)} promptForRoom=${Math.round(promptForRoom)} room=${room} floor=${floor} requested=${requested} next=${next}`,
+					`payload model=${ctx.model?.provider}/${ctx.model?.id} window=${window} configured=${ctx.model?.contextWindow ?? 0} belief=${describeWindow(currentWindowBelief(ctx), ctx.model?.contextWindow ?? 0)} field=${budget.label} est=${Math.round(estimated)} images=${estimate.images} pessimistic=${Math.round(pessimistic)} bias=${describeBias(bias)} promptForRoom=${Math.round(promptForRoom)} room=${room} floor=${floor} requested=${requested} next=${next}`,
 				);
 				if (next < requested) {
 					budget.write(next);
-					capNotice =
-						`上下文守卫：输出预算 ${formatTokens(requested)} → ${formatTokens(next)}（窗口 ${formatTokens(window)}` +
-						`${currentWindowBelief(ctx)?.source === "learned-upstream" ? "，已按上游报出的真实窗口修正" : ""}，` +
-						`占用估算 ${formatTokens(estimated)}${bias && bias.samples >= BIAS_MIN_SAMPLES ? `（已按上游实报校准 ${describeBias(bias)} ⇒ ${formatTokens(Math.round(promptForRoom))}）` : ""}）`;
+					// 正常预算调整不是故障，不发用户通知；上面的 debug 已记录前后预算。
+
 				}
 			}
 		}
@@ -934,10 +1005,6 @@ export default function (pi: ExtensionAPI) {
 		if (orphans > 0 && Date.now() - lastCapNoticeAt > NOTIFY_INTERVAL_MS) {
 			lastCapNoticeAt = Date.now();
 			await notify(ctx, `上下文守卫：剔除 ${orphans} 条无主工具结果（调用方已被删除），否则会被 DeepSeek 拒收`, "warning");
-		}
-		if (capNotice && Date.now() - lastCapNoticeAt > NOTIFY_INTERVAL_MS) {
-			lastCapNoticeAt = Date.now();
-			await notify(ctx, capNotice, "warning");
 		}
 		if (skipReason && unguardedReason !== skipReason) {
 			// 静默是这里最贵的失败模式：守卫没生效必须能被用户看见（否则远端只能猜）。
@@ -957,6 +1024,11 @@ export default function (pi: ExtensionAPI) {
 	 */
 	async function maybeCompact(ctx: ExtensionContext): Promise<void> {
 		if (!guardEnabled || compacting) return;
+		// **只在空闲时压缩**（2026-10-16）：pi 的 `compact()` 开头就 `await this.abort()`
+		// （源码注释：“Aborts the current agent operation first”），所以回合中途压一次就等于
+		// 杀掉正在跑的回答 —— 用户看到的就是 red 的「模型错误：This operation was aborted」。
+		// turn_end 早到（agent 还要继续下一轮）时让给 agent_end；宁晚一点，不杀回合。
+		if (!ctx.isIdle()) return;
 		if (!compactionPrefs(ctx.model).enabled) return;
 		const usage = ctx.getContextUsage();
 		// 向上学：这一回合**没有**出现新的超限报错，就说明上次那个请求体塞得进窗口 ——
@@ -981,14 +1053,21 @@ export default function (pi: ExtensionAPI) {
 		const bias = biasFor(ctx);
 		const calibrated = Math.max(calibratedTokens(lastPromptTokens, bias), usage.tokens);
 		const trigger = compactTrigger(window, ctx.model);
+		const piTokens = piConversationTokens(ctx);
+		// **双信号**（2026-10-16）：估算口径与诚实口径都越过触发线才压。
+		// 估算口径会被请求体的形状带偏（那次是图片 base64 → 177 万 token vs 真实 255k），
+		// 而诚实口径（pi 的 usage／会话投影）是「确实占了这么多」的证据 —— 两个都要越线，
+		// 于是「估算虚高」这一类假阳性从此不可能单凭估算触发压缩。
+		const byEstimate = shouldCompactContext(window, calibrated, ctx.model);
+		const honest = Math.max(usage.tokens, piTokens);
+		const byHonest = honest >= trigger;
 		debug(
-			`guard piTokens=${usage.tokens} lastPayloadPessimistic=${Math.round(lastPromptTokens)} calibrated=${Math.round(calibrated)} bias=${describeBias(bias)} providerPrompt=${providerPrompt ?? "-"} trigger≈${Math.round(trigger)} window=${window} configured=${usage.contextWindow} belief=${describeWindow(currentWindowBelief(ctx), usage.contextWindow)} → ${shouldCompactContext(window, calibrated, ctx.model) ? "压缩" : "放行"}`,
+			`guard piTokens=${piTokens} usageTokens=${usage.tokens} honest=${Math.round(honest)} lastPayloadPessimistic=${Math.round(lastPromptTokens)} calibrated=${Math.round(calibrated)} bias=${describeBias(bias)} providerPrompt=${providerPrompt ?? "-"} trigger≈${Math.round(trigger)} window=${window} configured=${usage.contextWindow} belief=${describeWindow(currentWindowBelief(ctx), usage.contextWindow)} byEstimate=${byEstimate} byHonest=${byHonest} → ${byEstimate && byHonest ? "压缩" : "放行"}`,
 		);
-		if (!shouldCompactContext(window, calibrated, ctx.model)) return;
+		if (!byEstimate || !byHonest) return;
 
 		// pi 自己的投影太小就压不出东西（Nothing to compact，切点落在开头），
 		// 因为它按自己的 chars/4 估算和 keepRecentTokens 决定切点。
-		const piTokens = piConversationTokens(ctx);
 		const keep = compactionPrefs(ctx.model).keepRecentTokens;
 		if (piTokens <= keep) {
 			if (Date.now() - lastSkipNoticeAt > NOTIFY_INTERVAL_MS) {
@@ -1005,7 +1084,7 @@ export default function (pi: ExtensionAPI) {
 		compacting = true;
 		await notify(
 			ctx,
-			`上下文守卫：上下文约 ${formatTokens(Math.round(calibrated))}／窗口 ${formatTokens(window)}，留给回答的空间不足 ${formatTokens(answerFloor(ctx.model, window))}，主动压缩（估算口径 ${formatTokens(pessimistic)}，已按上游实报校准 ${describeBias(bias)}）`,
+			`上下文守卫：上下文约 ${formatTokens(Math.round(calibrated))}／窗口 ${formatTokens(window)}（诚实口径 ${formatTokens(Math.round(honest))}），留给回答的空间不足 ${formatTokens(answerFloor(ctx.model, window))}，主动压缩（估算口径 ${formatTokens(pessimistic)}，已按上游实报校准 ${describeBias(bias)}）`,
 			"warning",
 		);
 		ctx.compact({
@@ -1019,6 +1098,9 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
+	// 两个时点都挂上，但 `maybeCompact` 自己要求 `ctx.isIdle()`：turn_end 只在「agent 已经
+	// 闲下来」这种不常见时序下才会真动手（2026-10-16 之前它会在这里中途压缩，把正在跑的
+	// 回答 abort 掉，用户看到「模型错误：This operation was aborted」）；agent_end 是常规入口。
 	pi.on("turn_end", async (_event, ctx) => {
 		await maybeCompact(ctx);
 	});

@@ -59,6 +59,32 @@ export interface PiDrift {
   detail?: string;
 }
 
+/** 目标机 pi 漂移状态下，app 能执行的那个动作。三个名字对应同一条
+ *  `runRemotePiUpdate`（`pi-version.ts` 的 `align`）：`install` 是「那里根本没有
+ *  可执行文件」，`reinstall` 是「有但起不来」，`align` 是「有、能跑，但不是契约
+ *  版本」。分开命名是因为用户看到的动词不同 —— 把「装一个没有的东西」说成"对齐"
+ *  正是这次要修的那个死路（ADR 0015）。 */
+export type PiDriftAction = "install" | "reinstall" | "align";
+
+export function piDriftAction(drift: PiDrift): PiDriftAction {
+  if (drift.state === "absent") return "install";
+  if (drift.state === "unrunnable") return "reinstall";
+  return "align";
+}
+
+/** 这个漂移状态值不值得给用户一个可点的修复动作。
+ *
+ * `pinned` 不给（没事可说）；`unknown` 不给 —— 探测超时 / 传输失败 / 在场但读不
+ * 出版本时我们连目标机上有什么都还不知道，摆一个按钮就是让用户按下去改一件我们
+ * 没看清的事（ADR 0008 第 3 条）。
+ *
+ * 这是「横幅该不该出现」的**唯一**判据：此前渲染层用的是 `hasUpdate`，而它在
+ * `absent` / `unrunnable` 时是 false（没有 `current` 可比较）——于是最该修的那两
+ * 种状态反而没有入口，只剩一条说不清原因的 toast。 */
+export function isPiDriftActionable(drift: PiDrift): boolean {
+  return drift.state !== "pinned" && drift.state !== "unknown";
+}
+
 export interface PiDriftFacts {
   bundled: string | null;
   probe: PiProbeOutcome;

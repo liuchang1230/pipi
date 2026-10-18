@@ -19,8 +19,11 @@
 import { BrowserWindow } from "electron";
 import {
   applySurfaceFrame,
+  controlSignalOf,
   emptySurface,
+  isControlStatusFrame,
   isSurfaceMethod,
+  type ControlSignal,
   type ExtensionUiSurface,
 } from "../shared/extension-ui";
 import { debugLogDebug } from "./debug-log";
@@ -51,10 +54,33 @@ function push(tabId: string, entry: Entry): void {
 }
 
 /**
+ * 控制信号（`CONTROL_STATUS_KEY` 那条 setStatus）走自己的频道：它不是界面面，
+ * 没有 seq、不进快照，也不该让任何消费者以为「面变了」。用专门的频道而不是
+ * `tab:rpc-event`，是因为那条频道上跑的是 **pi 自己的协议帧**（isInternalProbeId、
+ * applyEvent 都在上面认字段），混进去一条我们的控制帧只会让下一个读它的人困惑。
+ */
+function pushControl(tabId: string, control: ControlSignal): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    win.webContents.send(`tab:control:${tabId}`, control);
+  }
+}
+
+/** 一条来自扩展的控制信号（目前只有「导航已被取消」，带它属于哪次请求）。 */
+export type ExtensionControl = ControlSignal;
+
+/**
  * 看一条到来的 UI 帧。返回 true 表示这是**面**的帧（已被这里消化，调用方不要
  * 再把它当原始帧转发给渲染层）；false 表示调用方照旧转发。
  */
 export function observeUiRequest(tabId: string, req: Record<string, unknown>): boolean {
+  // 控制信号先看一眼：它是 setStatus 形状，但**不属于面**——留着它会让「导航已取消」
+  // 显示成一个状态芯片，并且在下一条帧之前一直挂着。保留 key 上的一律消化：
+  // 未知取值（更老的 app 配更新的扩展）只是不做动作，也不能漏成声明。
+  if (isControlStatusFrame(req)) {
+    const control = controlSignalOf(req);
+    if (control) pushControl(tabId, control);
+    return true;
+  }
   if (!isSurfaceMethod(req.method)) return false;
   const prev = surfaces.get(tabId) ?? { surface: emptySurface(), seq: 0 };
   const next = applySurfaceFrame(prev.surface, req);

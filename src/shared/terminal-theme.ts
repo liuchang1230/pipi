@@ -65,8 +65,12 @@ const dark = {
   piName: "pipi-dark",
   colorfgbg: "15;0", // fg white, bg black → pi detects "dark"
   pi: {
-    $schema:
-      "https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/src/modes/interactive/theme/theme-schema.json",
+    // pi 1.2.0 moved the published schema to pi.dev and started validating
+    // startup-loaded themes against it (strict objects: extra top-level keys or
+    // extra `colors` keys are rejected, reusable colors belong under `vars`).
+    // The old GitHub raw URL only fed editor tooling; anything editor-facing
+    // should point at the canonical location.
+    $schema: "https://pi.dev/schemas/theme.schema.json",
     name: "pipi-dark",
     vars: {
       cyan: "#00d7ff",
@@ -169,8 +173,7 @@ const light = {
   piName: "pipi-light",
   colorfgbg: "0;15", // fg black, bg white → pi detects "light"
   pi: {
-    $schema:
-      "https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/src/modes/interactive/theme/theme-schema.json",
+    $schema: "https://pi.dev/schemas/theme.schema.json",
     name: "pipi-light",
     vars: {
       teal: "#5a8080",

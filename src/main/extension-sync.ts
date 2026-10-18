@@ -1,16 +1,17 @@
 /**
- * Ship app-internal pi content into an agent dir's extensions/ and agents/ so
- * every pi spawned by a tab picks it up via auto-discovery (see pi's
- * docs/extensions.md), on the local machine, in WSL, and on remote servers.
+ * Ship app-internal pi content into an agent dir's extensions/, agents/ and
+ * the agent-dir root (the global instructions file) so every pi spawned by a
+ * tab picks it up via auto-discovery (see pi's docs/extensions.md), on the
+ * local machine, in WSL, and on remote servers.
  *
- * Two destinations, two ownership postures (both live in content-sync.ts):
+ * Three destinations, two ownership postures (both live in content-sync.ts):
  *
  *   - extensions/: the app-owned extension sources are code WE maintain and the
  *     user is not invited to edit, so they are shipped with
  *     `policy: "overwrite"` — an out-of-date copy is a bug, and a diverged copy
  *     is an unsupported state.
- *   - agents/: the sub-agent briefs are text the user is expected to tune, so
- *     they keep the default `preserve` policy: their edits win, are logged, and
+ *   - agents/ and the root AGENTS.md: text the user is expected to tune, so they
+ *     keep the default `preserve` policy: their edits win, are logged, and
  *     are never overwritten. They need a journal for the same reason the skills
  *     tree does — see content-sync.ts.
  *
@@ -69,7 +70,9 @@ import modelSyncSource from "./extensions/pipi-model-sync.ts?raw";
 import approvalGateSource from "./extensions/pipi-approval-gate.ts?raw";
 import askUserQuestionSource from "./extensions/pipi-ask-user-question.ts?raw";
 import contextGuardSource from "./extensions/pipi-context-guard.ts?raw";
+import capabilitiesSource from "./extensions/pipi-capabilities.ts?raw";
 import analystAgentSource from "./agents/analyst.md?raw";
+import globalInstructionsSource from "./agents/global-instructions.md?raw";
 
 const AGENT_HOME = join(homedir(), ".pi", "agent");
 export const EXTENSIONS_DIR = join(AGENT_HOME, "extensions");
@@ -92,6 +95,9 @@ export const SHIPPED_EXTENSIONS: ShippedExtension[] = [
   { fileName: "pipi-approval-gate.ts", content: approvalGateSource },
   { fileName: "pipi-ask-user-question.ts", content: askUserQuestionSource },
   { fileName: "pipi-context-guard.ts", content: contextGuardSource },
+  // 能力清单：只读、原子写、绝不抛（见该文件头）。它是能力体检的事实来源，
+  // 因此必须随包分发到本机与远端/WSL（ADR 0005 的同一条通路）。
+  { fileName: "pipi-capabilities.ts", content: capabilitiesSource },
 ];
 
 /** Everything the app installs into <agentHome>/extensions: our own extension
@@ -109,6 +115,28 @@ export const SHIPPED_EXTENSION_FILES: ShippedFile[] = [
 export const SHIPPED_AGENT_FILES: ShippedFile[] = [
   { relPath: "analyst.md", content: analystAgentSource },
 ];
+
+/** The agent-dir-root context file: pi loads EXACTLY ONE context file per dir
+ *  (resource-loader.js: AGENTS.override.md → AGENTS.md → CLAUDE.md → …), and
+ *  the agent dir's copy is the GLOBAL instructions for every session on that
+ *  machine — ADR 0018's "保守档" collaboration policy lands here. `preserve`
+ *  like the briefs: the user's own global instructions (if any) win and are
+ *  never overwritten. The CLAUDE shadow guard below keeps us from silently
+ *  outranking a user's existing CLAUDE.md — ours would BEAT theirs in the
+ *  candidate order, which is a regression we must not ship. */
+export const SHIPPED_GLOBAL_FILES: ShippedFile[] = [
+  { relPath: "AGENTS.md", content: globalInstructionsSource },
+];
+
+/** The context-file names that would be SHADOWED by our AGENTS.md (pi's
+ *  candidate order puts AGENTS.md first). When one exists, the root sync
+ *  stands down for that machine — the user's own context file stays live. */
+export const SHADOWED_CONTEXT_FILES = ["CLAUDE.md", "CLAUDE.MD"] as const;
+
+/** The remote roots, as POSIX expressions the REMOTE shell expands. Key-auth
+ *  provisioning is skipped when the remote uses an agentDir override (index.ts),
+ *  so `$HOME` is always the right root there. */
+const REMOTE_AGENT_ROOT = "$HOME/.pi/agent";
 
 /**
  * Files that EARLIER app versions shipped and that we no longer ship. They must be
@@ -223,6 +251,21 @@ export function shouldRetire(content: string, spec: RetiredFile): boolean {
   return spec.markers.every((m) => content.includes(m));
 }
 
+/** True when the agent home root already holds a context file our AGENTS.md
+ *  would outrank in pi's candidate order — the root sync stands down then. */
+export function contextFileShadowed(agentHome: string): boolean {
+  return SHADOWED_CONTEXT_FILES.some((name) => existsSync(join(agentHome, name)));
+}
+
+/** The ssh (key-auth) form of the same guard, as a `sh -s` script: argv stays
+ *  content-free (this codebase's transport convention — content rides stdin),
+ *  and the script always exits 0 with the verdict on stdout so that a transport
+ *  failure cannot masquerade as "clear". */
+export function buildSshContextGuard(agentHome = REMOTE_AGENT_ROOT): string {
+  const probes = SHADOWED_CONTEXT_FILES.map((name) => `[ -f ${agentHome}/${name} ]`).join(" || ");
+  return `if ${probes}; then echo shadowed; else echo clear; fi\n`;
+}
+
 /**
  * Delete files we no longer ship. Best-effort like the sync itself: a failure is
  * logged, never fatal (the app must still start). `agentHome` is overridable for
@@ -276,31 +319,46 @@ export function ensureShippedAgents(dir = AGENTS_DIR): string[] {
 }
 
 export interface AgentHomeSyncResult {
-  /** Rel paths written, e.g. "pipi-tree-nav.ts", "reviewer.md". */
+  /** Rel paths written, e.g. "pipi-tree-nav.ts", "reviewer.md", "AGENTS.md". */
   extensions: string[];
   agents: string[];
+  /** The agent-dir-root context file (global instructions, ADR 0018). */
+  instructions: string[];
   /** Kept because the user edited them (never overwritten). */
   diverged: string[];
   /** Removed: no longer shipped, and unedited. */
   retired: string[];
+  /** The root sync stood down: a user context file (CLAUDE.md) already
+   *  occupies the agent dir, and ours would outrank it. Not an error. */
+  instructionsShadowed: boolean;
 }
 
 /**
- * The whole local startup provisioning step, in one call: both roots of the
- * agent home, plus the pre-journal retirement. Synchronous on purpose — the
- * content must exist BEFORE any tab can spawn pi, which is why this runs at
- * startup rather than on first use (same contract as ensureShippedSkills).
- * Failures are logged, never fatal: the app must still start.
+ * The whole local startup provisioning step, in one call: both subdirectories
+ * of the agent home plus its root context file, plus the pre-journal
+ * retirement. Synchronous on purpose — the content must exist BEFORE any tab
+ * can spawn pi, which is why this runs at startup rather than on first use
+ * (same contract as ensureShippedSkills). Failures are logged, never fatal:
+ * the app must still start.
  */
 export function ensureShippedAgentHome(agentHome = AGENT_HOME): AgentHomeSyncResult {
   const extensions = ensureContent(join(agentHome, "extensions"), SHIPPED_EXTENSION_FILES, "extensions");
   const agents = ensureContent(join(agentHome, "agents"), SHIPPED_AGENT_FILES, "agents");
+  // The CLAUDE guard: shipping AGENTS.md where a CLAUDE.md lives would
+  // silently outrank it (pi tries AGENTS.md first), so the root sync stands down.
+  const instructionsShadowed = contextFileShadowed(agentHome);
+  if (instructionsShadowed) console.log(`[instructions] standing down: a user context file (CLAUDE.md) lives in ${agentHome}`);
+  const instructions = instructionsShadowed
+    ? { written: [] as string[], diverged: [] as string[], retired: [] as string[] }
+    : ensureContent(agentHome, SHIPPED_GLOBAL_FILES, "instructions");
   const retired = retireShippedFiles(agentHome);
   return {
     extensions: extensions.written,
     agents: agents.written,
-    diverged: [...extensions.diverged, ...agents.diverged],
-    retired: [...extensions.retired, ...agents.retired, ...retired],
+    instructions: instructions.written,
+    diverged: [...extensions.diverged, ...agents.diverged, ...instructions.diverged],
+    retired: [...extensions.retired, ...agents.retired, ...instructions.retired, ...retired],
+    instructionsShadowed,
   };
 }
 
@@ -384,13 +442,43 @@ export async function syncAgentHomeViaSsh(
         timeoutMs,
       )
     : { ok: false, written: [], diverged: [], retired: [], error: extensions.error };
+  // The root context file rides the same key-auth transport, behind the CLAUDE
+  // guard: remote users can have their own CLAUDE.md, and our AGENTS.md would
+  // silently outrank it in pi's candidate order (see SHADOWED_CONTEXT_FILES).
+  let instructions: { ok: boolean; written: string[]; diverged: string[]; retired: string[]; error?: string } = {
+    ok: true,
+    written: [],
+    diverged: [],
+    retired: [],
+  };
+  let instructionsShadowed = false;
+  if (agents.ok) {
+    const guard = await run({ command: buildSshInstallCommand(), stdin: buildSshContextGuard(), timeoutMs });
+    if (!guard.ok) {
+      instructions = { ok: false, written: [], diverged: [], retired: [], error: guard.error ?? "context guard failed" };
+    } else if (guard.stdout.includes("shadowed")) {
+      instructionsShadowed = true;
+      console.log(`[instructions] remote key-auth: standing down, a user context file lives in the agent root`);
+    } else {
+      instructions = await syncContentViaSsh(
+        run,
+        { remoteRoot: REMOTE_AGENT_ROOT, label: "instructions", displayRoot: "~/.pi/agent" },
+        SHIPPED_GLOBAL_FILES,
+        timeoutMs,
+      );
+    }
+  } else {
+    instructions = { ok: false, written: [], diverged: [], retired: [], error: agents.error };
+  }
   return {
-    ok: extensions.ok && agents.ok,
-    error: extensions.error ?? agents.error,
+    ok: extensions.ok && agents.ok && instructions.ok,
+    error: extensions.error ?? agents.error ?? instructions.error,
     extensions: extensions.written,
     agents: agents.written,
-    diverged: [...extensions.diverged, ...agents.diverged],
-    retired: [...extensions.retired, ...agents.retired],
+    instructions: instructions.written,
+    diverged: [...extensions.diverged, ...agents.diverged, ...instructions.diverged],
+    retired: [...extensions.retired, ...agents.retired, ...instructions.retired],
+    instructionsShadowed,
   };
 }
 
@@ -400,6 +488,8 @@ export interface RemoteExtensionsSyncResult {
   uploaded: string[];
   /** Paths removed because we no longer ship them (see RETIRED_FILES). */
   retired?: string[];
+  /** The root context file stood down: a user CLAUDE.md occupies the dir. */
+  instructionsShadowed?: boolean;
 }
 
 /**
@@ -418,6 +508,18 @@ export async function syncExtensionsViaSftp(
   const uploaded: string[] = [];
   const base = remoteAgentDir({ agentDir: agentDirRemote }, homeDir);
   const retired: string[] = [];
+  const existsRemote = async (path: string): Promise<boolean> => {
+    try {
+      // ssh2-sftp-client: false when absent, the type char ('-'/'d'/'l') when
+      // present — truthiness is the contract (content-sync relies on it too).
+      return Boolean(await client.exists(path));
+    } catch {
+      return false;
+    }
+  };
+  const instructionsShadowed =
+    (await existsRemote(`${base}/CLAUDE.md`)) || (await existsRemote(`${base}/CLAUDE.MD`));
+  if (instructionsShadowed) console.log(`[instructions] remote sftp: standing down, a user context file lives in ${base}`);
   try {
     // Retire first: a retired extension must not survive the sync that stops
     // shipping it (pi loads it from disk regardless of what the app renders).
@@ -454,6 +556,7 @@ export async function syncExtensionsViaSftp(
     for (const [root, files] of [
       [`${base}/extensions`, SHIPPED_EXTENSION_FILES],
       [`${base}/agents`, SHIPPED_AGENT_FILES],
+      ...(!instructionsShadowed ? ([[`${base}`, SHIPPED_GLOBAL_FILES]] as const) : []),
     ] as const) {
       const result = await syncContent(sftpContentIo(client, root), files);
       for (const relPath of result.written) uploaded.push(`${root}/${relPath}`);
@@ -466,5 +569,5 @@ export async function syncExtensionsViaSftp(
       retired,
     };
   }
-  return { ok: true, uploaded, retired };
+  return { ok: true, uploaded, retired, instructionsShadowed };
 }

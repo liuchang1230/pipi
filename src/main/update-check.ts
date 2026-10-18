@@ -14,6 +14,7 @@ import { buildRemoteKey, findSshBin, findWslBin } from "./pty";
 import { bundledPiVersion } from "./local-pi";
 import { classifyPiDrift, type PiDrift, type PiProbeOutcome } from "../shared/pi-drift";
 import { compareVersions } from "../shared/version-compare";
+import { describePackageDrift, probeRemotePackages, readLocalPackages, reconcilePackages, type PackageDrift } from "./package-mirror";
 import type { Target } from "./target-fs";
 import { runSshCommand } from "./ssh-exec";
 import { runSsh2Command } from "./ssh2-exec";
@@ -36,6 +37,10 @@ export interface RemoteUpdateInfo {
   /** 目标机上那个 pi 的漂移（ADR 0008）：与契约不一致、不在、跑不起来，
    *  是四种不同的事。`drift.bundled` 就是提议对齐的目标版本。 */
   drift: PiDrift;
+  /** 目标机上 pi 的**扩展包**与本机已装版本的对账（ADR 0019）：参照物就是
+   *  「你本机装的那个版本」（不查 registry、不追新）。探测失败时缺席——那是
+   *  「没探明」，不应假装成「已同步」。 */
+  packages?: PackageDrift;
   error?: string;
 }
 
@@ -110,13 +115,18 @@ export async function openAppUpdateDownload(url: string): Promise<boolean> {
  * control warnings) from a remote command's stderr. These two lines sit
  * ABOVE the real error (bash prints them at startup), so tail-selection
  * never reaches them and the update banner would otherwise open with two
- * lines of misleading "Inappropriate ioctl" before the actual npm error. */
+ * lines of misleading "Inappropriate ioctl" before the actual npm error.
+ *
+ * 相邻重复行也去重：安装命令的 `npm … || npm … --registry=…` 在 npm 不存在时把
+ * 同一句 `bash: npm: command not found` 印两遍，用户看到的是一条像是两个错误的
+ * 失败（实测）。只去**相邻**重复 —— 非相邻的相同 stderr 往往真的是两次失败。 */
 export function stripShellNoise(stderr: string): string {
   const kept: string[] = [];
   for (const raw of stderr.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
     if (/cannot set terminal process group|no job control in this shell/i.test(line)) continue;
+    if (kept.length > 0 && kept[kept.length - 1] === line) continue;
     kept.push(line);
   }
   const text = kept.join("\n");
@@ -139,6 +149,25 @@ export function stripShellNoise(stderr: string): string {
  * syncs within hours, so the hint is a paste-ready mirror install command.
  */
 export function friendlyRemoteInstallError(raw: string, version: string): string {
+  // 没有 npm / Node 时，再推荐 registry 镜像、再重跑 npm 都没用 —— 这台机器上
+  // 根本没有可以执行安装的东西。pi 官方安装器能自己带一个 Node，但它**无终端时
+  // 拒绝自动装**（实测：印 ”No terminal detected; install Node.js … and run
+  // this installer again”），而我们是 `bash -ic` 非交互跑的 —— 所以这一步只能交
+  // 给用户在他的终端里做，app 负责给出可复制的那一行（ADR 0015 补记）。
+  if (/npm: (command )?not found|npm: not found|node: (command )?not found|bun: (command )?not found/i.test(raw)) {
+    return [
+      "建议：服务器上没有 npm / Node，app 无法在那里安装 pi。",
+      "在服务器终端里执行（它会引导安装 Node）：",
+      "  curl -fsSL https://pi.dev/install.sh | sh",
+      "装完后重新打开标签页。",
+    ].join("\n");
+  }
+  // 目标机上的 pi 来自 pi.dev 官方安装器的托管树（`pi-node`）：`buildRemoteAlignCommand`
+  // 的守卫会拒绝 npm 覆盖它（2026-10-07 事故），这个拒绝不是死路 —— 它自己有
+  // 升级通道。把下一步说出来，否则横幅上那个「对齐版本」按钮会永远失败。
+  if (/pipi-align-blocked/.test(raw)) {
+    return "建议：这台服务器上的 pi 由 pi.dev 官方安装器管理（pi-node 托管树），npm 全局安装会破坏它。在服务器终端里执行：pi update";
+  }
   if (/ETARGET|notarget|No matching version/i.test(raw)) {
     // If npmmirror itself answered the ETARGET, the mirror genuinely lags
     // (fresh bundle not yet synced) — the mirror command just failed, so
@@ -275,8 +304,47 @@ export async function checkRemotePiUpdate(target: Target | undefined): Promise<R
     outcome = remoteProbeOutcome(e);
   }
   const info = buildRemoteInfo(target, current, bundled, outcome, probeStderr);
+  // 扩展包对账（ADR 0019）：与本次探测**同一次往返**里问一句远端包清单。
+  // 与 pi 漂移是两个独立事实（pi 可以对齐而包落后，反之亦然），所以各自
+  // 缺席 / 存在；探测失败就缺席——「没探明」不能假装成「已同步」。
+  const local = readLocalPackages();
+  if (local.length > 0) {
+    const probe = await probeRemotePackages(port.run, { agentHome: agentHomeFor(target) });
+    if (probe.ok) {
+      info.packages = describePackageDrift(local, probe.packages);
+      if (info.packages.entries.length > 0 || info.packages.extra.length > 0) {
+        console.log(
+          `[update] ${targetLabel(target)} packages: ${info.packages.entries.length} out of sync, ${info.packages.extra.length} extra`,
+        );
+      }
+    }
+  }
   console.log(`[update] ${targetLabel(target)} pi ${current ?? "?"} → bundled ${bundled ?? "?"}${info.hasUpdate ? " (version mismatch)" : ""}${info.error ? ` error=${info.error.slice(0, 80)}` : ""}`);
   return info;
+}
+
+/** 远端 pi 数据目录的 shell 表达式：只有显式 agentDir 覆盖才不同。 */
+function agentHomeFor(target: Target): string | undefined {
+  return target.kind === "ssh" ? target.remote.agentDir : undefined;
+}
+
+/** 把目标机的扩展包同步到本机已装版本（ADR 0019 的按钮）。复用镜像的对账
+ *  （probe → plan → apply）：升/降/装/删都由它决定，所以「横幅列出来的」与
+ *  「点下去做的」永远同一批。*/
+export async function syncRemotePackages(target: Target | undefined): Promise<UpdateRunResult> {
+  if (!target) return { ok: false, output: "", error: "目标标签不存在" };
+  const port = portForTarget(target);
+  if (!port) return { ok: false, output: "", error: "本机标签不适用：扩展包同步只对目标机有意义" };
+  const wanted = readLocalPackages();
+  if (wanted.length === 0) return { ok: false, output: "", error: "本机没有可参照的扩展包清单（pi 的 settings.json 里没有 packages）" };
+  try {
+    const result = await reconcilePackages(port.run, wanted, { agentHome: agentHomeFor(target) });
+    if (!result.ok) return { ok: false, output: "", error: result.error ?? "同步失败" };
+    const changed = [...result.installed, ...result.removed];
+    return { ok: true, output: changed.join("\n") };
+  } catch (e) {
+    return { ok: false, output: "", error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 /** Align the remote/WSL pi to the app's bundled version (not npm latest).
@@ -307,6 +375,8 @@ export async function runRemotePiUpdate(target: Target | undefined): Promise<Upd
     const raw = remoteProbeFailureText(e);
     const cleaned = stripShellNoise(raw);
     const hint = friendlyRemoteInstallError(raw, bundled);
-    return { ok: false, output: "", error: `远程安装失败：${cleaned}${hint ? `\n${hint}` : ""}` };
+    // 不再自带「远程安装失败：」前缀：渲染层按动作说「安装失败：/重装失败：/
+    // 对齐失败：」，两层前缀叠起来就是「安装失败：远程安装失败：…」（实测）。
+    return { ok: false, output: "", error: `${cleaned}${hint ? `\n${hint}` : ""}` };
   }
 }

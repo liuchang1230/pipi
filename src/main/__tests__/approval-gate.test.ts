@@ -600,11 +600,20 @@ describe("settings persistence (src/main/settings.ts)", () => {
 });
 
 describe("piEnv / piShellPrefix — one choke point for everything pi is told", () => {
-  it("carries both the subagent-model and the approval variables", () => {
+  it("carries both the approval variables and the clipboard channel", () => {
     const env = piEnv();
     expect(env[shared.APPROVAL_POLICY_ENV]).toBeDefined();
     expect(env[shared.APPROVAL_TIMEOUT_ENV]).toBeDefined();
+    // pi 1.2.0: OSC 52 is how a pi running on a remote host reaches OUR
+    // clipboard. Both delivery forms must carry it or remote copies stay dead.
+    expect(env.PI_CLIPBOARD_OSC52).toBe("1");
+    // pi 1.1.0: OSC 7501 reports only after a terminal support handshake; our
+    // terminal always supports it, so the protocol's own override is set rather
+    // than relying on the handshake (see pi-env.ts for the measurement).
+    expect(env.PI_PROGRAM_STATUS).toBe("1");
     expect(piShellPrefix()).toContain(`${shared.APPROVAL_POLICY_ENV}=`);
+    expect(piShellPrefix()).toContain("export PI_CLIPBOARD_OSC52=1;");
+    expect(piShellPrefix()).toContain("export PI_PROGRAM_STATUS=1;");
   });
 
   it("passes the configured policy through", () => {

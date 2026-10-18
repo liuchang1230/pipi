@@ -8,7 +8,7 @@
 // consumption of surface frames so they cannot fall through to the dialog path.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { DEGRADED_UI_MEMBERS } from "../../shared/extension-ui";
+import { CONTROL_STATUS_KEY, CONTROL_TREE_NAV_CANCELLED, DEGRADED_UI_MEMBERS } from "../../shared/extension-ui";
 
 const sent: Array<{ channel: string; payload: unknown }> = [];
 
@@ -99,6 +99,42 @@ describe("observeUiRequest", () => {
     observeUiRequest("t1", { method: "setTitle", title: "one" });
     forgetUiSurface("t1");
     expect(getUiSurface("t1")).toEqual({ seq: 0, surface: { status: {}, widgets: {}, title: "" } });
+  });
+
+  // 控制信号（CONTROL_STATUS_KEY）：借 setStatus 的形状，但语义是**事件**不是面。
+  // 它走自己的频道，因为 tab:rpc-event 上跑的是 pi 自己的协议帧。
+  describe("control signals", () => {
+    it("forwards the reserved key on tab:control and keeps it out of the surface", () => {
+      expect(observeUiRequest("t1", statusFrame(CONTROL_STATUS_KEY, CONTROL_TREE_NAV_CANCELLED))).toBe(true);
+      expect(sent).toEqual([
+        { channel: "tab:control:t1", payload: { kind: CONTROL_TREE_NAV_CANCELLED, requestId: null } },
+      ]);
+      // 带回请求 id 的形态（桥命令 --request <id>）：app 据此分辨是哪一次被取消。
+      sent.length = 0;
+      expect(observeUiRequest("t1", statusFrame(CONTROL_STATUS_KEY, `${CONTROL_TREE_NAV_CANCELLED}:tree-nav-123`))).toBe(true);
+      expect(sent).toEqual([
+        { channel: "tab:control:t1", payload: { kind: CONTROL_TREE_NAV_CANCELLED, requestId: "tree-nav-123" } },
+      ]);
+      // 关键：它没被当成扩展声明。否则「导航已取消」会变成一个挂在输入栏上的状态芯片。
+      expect(getUiSurface("t1").surface.status).toEqual({});
+      expect(getUiSurface("t1").seq).toBe(0);
+    });
+
+    it("clearing the key is not a signal (the extension clears right after setting it)", () => {
+      expect(observeUiRequest("t1", statusFrame(CONTROL_STATUS_KEY, undefined))).toBe(true);
+      expect(sent).toEqual([]);
+    });
+
+    it("ignores a value this app version does not know (older app, newer extension)", () => {
+      expect(observeUiRequest("t1", statusFrame(CONTROL_STATUS_KEY, "some-future-signal"))).toBe(true);
+      expect(sent).toEqual([]);
+      expect(getUiSurface("t1").surface.status).toEqual({});
+    });
+
+    it("does not steal an ordinary status key", () => {
+      expect(observeUiRequest("t1", statusFrame("rewind", "3 checkpoints"))).toBe(true);
+      expect(sent).toEqual([{ channel: "tab:rpc-ui-state:t1", payload: { seq: 1, surface: { status: { rewind: "3 checkpoints" }, widgets: {}, title: "" } } }]);
+    });
   });
 });
 

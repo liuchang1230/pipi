@@ -56,6 +56,24 @@ describe("friendlyRemoteInstallError", () => {
     expect(hint2).toContain("@0.85.0");
   });
 
+  it("maps a missing npm / Node to the official installer one-liner", () => {
+    // 服务器上连 npm 都没有：再推荐 registry 镜像 / 再重跑 npm 都是空话。
+    // pi 官方安装器自己带 Node，但它无终端时拒绍自动装，所以只能给可复制的命令。
+    const hint = friendlyRemoteInstallError("bash: npm: command not found\nbash: npm: command not found", "1.0.4");
+    expect(hint).toContain("服务器上没有 npm / Node");
+    expect(hint).toContain("curl -fsSL https://pi.dev/install.sh | sh");
+    expect(hint).not.toContain("--registry=");
+  });
+
+  it("maps the pi-node managed-install guard to the upgrade path that actually works", () => {
+    // 装了官方安装器之后，npm 对齐会被守卫拒绍（2026-10-07）；这条建议必须把
+    // 用户引到 pi 自己的升级命令，而不是让横幅按钮永远失败。
+    const raw = "pipi-align-blocked: pi 来自 pi.dev 安装器（pi-node 托管树），请在目标机上用 pi 自带的升级命令更新，或卸载托管版后重试对齐";
+    const hint = friendlyRemoteInstallError(raw, "1.0.4");
+    expect(hint).toContain("pi update");
+    expect(hint).toContain("官方安装器");
+  });
+
   it("returns empty for unrelated failures (no misleading hint)", () => {
     expect(friendlyRemoteInstallError("npm error code EACCES", "0.85.1")).toBe("");
     expect(friendlyRemoteInstallError("", "0.85.1")).toBe("");
@@ -144,6 +162,16 @@ describe("stripShellNoise", () => {
 
   it("passes clean text through untouched", () => {
     expect(stripShellNoise("npm error code ETARGET\n")).toBe("npm error code ETARGET");
+  });
+
+  it("collapses an adjacent duplicate (npm missing → the same line twice)", () => {
+    // `npm … || npm … --registry=…` 在 npm 不存在时会把同一句印两遍；用户看到
+    // 的是一条像是两个错误的失败。
+    expect(stripShellNoise("bash: npm: command not found\nbash: npm: command not found\n")).toBe(
+      "bash: npm: command not found",
+    );
+    // 非相邻的相同行不去重（那往往是两次真失败）。
+    expect(stripShellNoise("a\nb\na")).toBe("a\nb\na");
   });
 });
 

@@ -19,6 +19,8 @@ import {
   shouldRetire,
   SHIPPED_AGENT_FILES,
   SHIPPED_EXTENSION_FILES,
+  SHIPPED_GLOBAL_FILES,
+  SHADOWED_CONTEXT_FILES,
   syncAgentHomeViaSsh,
   syncExtensionsViaSftp,
   buildSshCatCommand,
@@ -69,6 +71,10 @@ describe("the shipped bundle", () => {
     }
     // Agent definitions are prompts people tune → never overwritten.
     for (const file of SHIPPED_AGENT_FILES) expect(file.policy).toBeUndefined();
+    // Same for the agent-dir-root context file (ADR 0018): global instructions
+    // belong to the user; only a machine with nobody else's copy gets ours.
+    expect(SHIPPED_GLOBAL_FILES.map((f) => f.relPath)).toEqual(["AGENTS.md"]);
+    for (const file of SHIPPED_GLOBAL_FILES) expect(file.policy).toBeUndefined();
     // Only the brief with no upstream counterpart: the official package ships
     // its own reviewer/scout briefs (ADR 0013).
     expect(SHIPPED_AGENT_FILES.map((f) => f.relPath)).toEqual(["analyst.md"]);
@@ -124,12 +130,41 @@ describe("ensureShippedAgents / ensureShippedAgentHome", () => {
     const result = ensureShippedAgentHome(home);
     expect(result.extensions).toHaveLength(SHIPPED_EXTENSION_FILES.length);
     expect(result.agents).toHaveLength(SHIPPED_AGENT_FILES.length);
+    expect(result.instructions).toEqual(["AGENTS.md"]);
     expect(result.diverged).toEqual([]);
     // Separate journals: retiring a file in one root cannot touch the other.
     const extJournal = parseJournal(readFileSync(join(home, "extensions", JOURNAL_FILE), "utf8"));
     const agentJournal = parseJournal(readFileSync(join(home, "agents", JOURNAL_FILE), "utf8"));
+    const rootJournal = parseJournal(readFileSync(join(home, JOURNAL_FILE), "utf8"));
     expect(Object.keys(extJournal.shipped)).toHaveLength(SHIPPED_EXTENSION_FILES.length);
     expect(Object.keys(agentJournal.shipped)).toHaveLength(SHIPPED_AGENT_FILES.length);
+    expect(Object.keys(rootJournal.shipped)).toEqual(["AGENTS.md"]);
+  });
+
+  it("keeps a user's own global AGENTS.md and never overwrites it", () => {
+    const home = tempDir();
+    const mine = "# 我的全局指令\n\n随我安排。\n";
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "AGENTS.md"), mine, "utf8");
+    const result = ensureShippedAgentHome(home);
+    // Preserve policy: differs from ours, no journal record → theirs, kept.
+    expect(result.instructions).toEqual([]);
+    expect(result.diverged).toContain("AGENTS.md");
+    expect(readFileSync(join(home, "AGENTS.md"), "utf8")).toBe(mine);
+  });
+
+  it("stands down when a CLAUDE.md occupies the agent dir root", () => {
+    const home = tempDir();
+    mkdirSync(home, { recursive: true });
+    for (const name of SHADOWED_CONTEXT_FILES) {
+      writeFileSync(join(home, name), "# theirs\n", "utf8");
+      const result = ensureShippedAgentHome(home);
+      expect(result.instructionsShadowed).toBe(true);
+      expect(result.instructions).toEqual([]);
+      // Ours would OUTRANK theirs in pi's candidate order — never ship it.
+      expect(existsSync(join(home, "AGENTS.md"))).toBe(false);
+      rmSync(join(home, name));
+    }
   });
 
   it("is a no-op on the second run and takes the legacy retire with it", () => {
@@ -138,6 +173,7 @@ describe("ensureShippedAgents / ensureShippedAgentHome", () => {
     const again = ensureShippedAgentHome(home);
     expect(again.extensions).toEqual([]);
     expect(again.agents).toEqual([]);
+    expect(again.instructions).toEqual([]);
     expect(again.retired).toEqual([]);
     // A pre-journal file carrying our markers is removed by the same call.
     // Looked up by name, not index: RETIRED_FILES grows, and a positional
@@ -174,12 +210,14 @@ describe("key-auth ssh transport (unit shape)", () => {
   });
 
   it("sends one probe→apply per root, extensions first, and the retire only with them", async () => {
-    const { run, calls } = fakeRunner([{}, {}, {}, {}]);
+    // Six trips for the three roots (probe+apply each) plus the context guard;
+    // the guard is a `sh -s` script like the rest — argv stays content-free.
+    const { run, calls } = fakeRunner([{}, {}, {}, {}, {}, {}, {}]);
     const result = await syncAgentHomeViaSsh(run, 20_000);
     expect(result.ok).toBe(true);
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(7);
     expect(calls.every((c) => c.command === "sh -s")).toBe(true);
-    // Probe then apply, and the two roots never share a trip: the probe has to
+    // Probe then apply, and the roots never share a trip: the probe has to
     // report the remote's own bytes for THIS root before the plan is made.
     expect(calls[0]!.stdin).toContain(".pi/agent/extensions");
     // Shipped content is one of OUR sources; the delegation tree is not shipped
@@ -190,11 +228,20 @@ describe("key-auth ssh transport (unit shape)", () => {
     expect(apply).not.toContain("delegation/");
     expect(calls[1]!.stdin).toContain("delegation/index.ts");
     // The official packages ride the same apply: their settings.json is the one
-    // file the app never carries over (ADR 0009 + ADR 0013).
+    // file the app never carries over (ADR 0009 + ADR 0013 + ADR 0018). The
+    // install runs inside an interactive shell — that is where pi AND its node
+    // live for an nvm/asdf install (ADR 0018 补记).
     expect(calls[1]!.stdin).toContain("pi install npm:pi-subagents");
-    expect(calls[1]!.stdin).toContain("command -v pi");
+    expect(calls[1]!.stdin).toContain("pi install npm:pi-web-access");
+    expect(calls[1]!.stdin).toContain("bash -ic 'PI_CODING_AGENT_DIR=$HOME/.pi/agent pi install");
     expect(calls[2]!.stdin).toContain(".pi/agent/agents");
     expect(calls[3]!.stdin).toContain("analyst.md");
+    // The CLAUDE guard runs before the root sync, as a stdin script (the
+    // transport convention: argv stays content-free).
+    expect(calls[4]!.stdin).toContain("CLAUDE.md");
+    expect(calls[4]!.stdin).toContain("shadowed");
+    expect(calls[5]!.stdin).toContain(".pi/agent/");
+    expect(calls[6]!.stdin).toContain("AGENTS.md");
     // The pre-journal retire rides on the extensions apply (no extra round trip).
     expect(calls[1]!.stdin).toContain("pipi-mode-switch.ts");
     expect(calls[3]!.stdin).not.toContain("pipi-mode-switch.ts");
@@ -203,13 +250,24 @@ describe("key-auth ssh transport (unit shape)", () => {
     // do. The probe's own shell syntax may quote freely — it is a script, not an
     // argv — but the bytes we install must never need escaping.
     for (const call of calls) {
-      expect(call.command).not.toMatch(/['"]/);
       for (const line of call.stdin.split("\n")) {
         if (line.includes("base64 -d >")) expect(line).not.toMatch(/['"]/);
       }
     }
     expect(result.extensions).toHaveLength(SHIPPED_EXTENSION_FILES.length);
     expect(result.agents).toHaveLength(SHIPPED_AGENT_FILES.length);
+    expect(result.instructions).toHaveLength(SHIPPED_GLOBAL_FILES.length);
+  });
+
+  it("stands the root sync down when the remote already has a CLAUDE.md", async () => {
+    // Call order: ext probe/apply, agents probe/apply, guard → shadowed.
+    const { run, calls } = fakeRunner([{}, {}, {}, {}, { ok: true, stdout: "shadowed\n" }]);
+    const result = await syncAgentHomeViaSsh(run, 20_000);
+    expect(result.ok).toBe(true);
+    expect(result.instructionsShadowed).toBe(true);
+    expect(result.instructions).toEqual([]);
+    expect(calls).toHaveLength(5);
+    expect(calls[4]!.stdin).toContain("CLAUDE.md");
   });
 
   it("aborts before the agents root when the extensions probe fails", async () => {
@@ -324,7 +382,7 @@ describe("syncExtensionsViaSftp", () => {
     };
   }
 
-  it("uploads both roots on the first sync, journals included", async () => {
+  it("uploads all three roots on the first sync, journals included", async () => {
     const files = new Map<string, string | Buffer>();
     const { client, puts, mkdirs } = mockClient(files);
     const result = await syncExtensionsViaSftp(client as never, "/home/user", undefined);
@@ -335,12 +393,14 @@ describe("syncExtensionsViaSftp", () => {
     const installed = [...files.keys()];
     expect(installed).toContain("/home/user/.pi/agent/extensions/pipi-tree-nav.ts");
     expect(installed).toContain("/home/user/.pi/agent/agents/analyst.md");
+    expect(installed).toContain("/home/user/.pi/agent/AGENTS.md");
     expect(installed).toContain("/home/user/.pi/agent/extensions/.pipi.json");
     expect(installed).toContain("/home/user/.pi/agent/agents/.pipi.json");
-    expect(installed).toHaveLength(SHIPPED_EXTENSION_FILES.length + SHIPPED_AGENT_FILES.length + 2);
+    expect(installed).toContain("/home/user/.pi/agent/.pipi.json");
+    expect(installed).toHaveLength(SHIPPED_EXTENSION_FILES.length + SHIPPED_AGENT_FILES.length + SHIPPED_GLOBAL_FILES.length + 3);
     expect(mkdirs).toContain("/home/user/.pi/agent/extensions");
     expect(mkdirs).toContain("/home/user/.pi/agent/agents");
-    expect(result.uploaded).toHaveLength(SHIPPED_EXTENSION_FILES.length + SHIPPED_AGENT_FILES.length);
+    expect(result.uploaded).toHaveLength(SHIPPED_EXTENSION_FILES.length + SHIPPED_AGENT_FILES.length + SHIPPED_GLOBAL_FILES.length);
     expect(result.uploaded).toContain("/home/user/.pi/agent/extensions/pipi-tree-nav.ts");
     // The retired delegation tree is not part of an upload (ADR 0013). sftp has
     // no exec channel, so its remote half of the package ensure is a gap we
@@ -349,12 +409,24 @@ describe("syncExtensionsViaSftp", () => {
     expect(result.uploaded.some((p) => p.includes("/delegation/"))).toBe(false);
   });
 
+  it("stands the root sync down when the remote agent dir already holds a CLAUDE.md", async () => {
+    const files = new Map<string, string | Buffer>([["/home/user/.pi/agent/CLAUDE.md", "# theirs\n"]]);
+    const { client } = mockClient(files);
+    const result = await syncExtensionsViaSftp(client as never, "/home/user", undefined);
+    expect(result.ok).toBe(true);
+    expect(result.instructionsShadowed).toBe(true);
+    expect(files.has("/home/user/.pi/agent/AGENTS.md")).toBe(false);
+    // The two subdirectory roots still sync — the guard is only about the root.
+    expect(files.has("/home/user/.pi/agent/extensions/pipi-tree-nav.ts")).toBe(true);
+  });
+
   it("honors an absolute agentDir override when computing the remote base", async () => {
     const { client, puts } = mockClient(new Map());
     const result = await syncExtensionsViaSftp(client as never, "/home/user", "/srv/shared-pi");
     expect(result.ok).toBe(true);
     for (const p of puts) expect(p.path.startsWith("/srv/shared-pi/")).toBe(true);
     expect(result.uploaded.some((p) => p.startsWith("/srv/shared-pi/agents/"))).toBe(true);
+    expect(result.uploaded).toContain("/srv/shared-pi/AGENTS.md");
   });
 
   it("expands a ~/ agentDir override against the remote home", async () => {

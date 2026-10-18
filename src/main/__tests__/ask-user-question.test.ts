@@ -465,6 +465,22 @@ describe("shipped artifact", () => {
     }
   });
 
+  it("registers exactly one resident guideline — the when-to-ask rule, not the how-to rules", () => {
+    // 补记六：远端 tab 不带 settings.json（ADR 0009）且 app 不装 rpiv，本扩展是
+    // 远端会话唯一的信息源；「什么时候该问」必须驻留。但 how-to 规则（保留标签、
+    // 边界、多选、preview）仍在 description，不允许搬进 guidelines 重复付钱 ——
+    // 钉法：恰好 1 条、含「underspecified」这个判据、不含保留标签与边界数字。
+    const match = shipped!.content.match(/promptGuidelines: \[\.\.\.PROMPT_GUIDELINES\]/);
+    expect(match).not.toBeNull();
+    const guidelinesBlock = shipped!.content.match(/export const PROMPT_GUIDELINES[^;]+;/s);
+    expect(guidelinesBlock).not.toBeNull();
+    const text = guidelinesBlock![0];
+    expect(text.match(/`/g)).toHaveLength(2); // 恰好一条 guideline（一对反引号）
+    expect(text).toContain("underspecified");
+    expect(text).not.toContain("Type something");
+    expect(text).not.toContain("multiSelect");
+  });
+
   it("the real pi-ai validator (the one pi runs) enforces this schema", () => {
     // 上一轮的残余风险当场关闭：不用等真实对话，pi 运行时用的那个校验器
     // 在这里直接跑。它接受合法参数、拒绝越界参数。

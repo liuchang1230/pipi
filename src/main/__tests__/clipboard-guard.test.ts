@@ -50,7 +50,7 @@ const available = existsSync(sdkEntry) && existsSync(probe);
 const PROBE_TIMEOUT_MS = 30_000;
 
 describe.skipIf(!available)("the SDK import must not load the clipboard native addon", () => {
-  it("the native addon is gone from the pi 1.0.4 tree — canary: red means re-evaluate the TERMUX guard", () => {
+  it("the native addon is gone from the pi 1.3.0 tree — canary: red means re-evaluate the TERMUX guard", () => {
     // The crash vector this suite guards against was the external native
     // clipboard dependency; pi 0.86.0 removed it. If it ever comes back
     // (upstream revert, resolution quirk), this is where we find out — the

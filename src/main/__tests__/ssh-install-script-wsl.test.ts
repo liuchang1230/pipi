@@ -25,9 +25,13 @@ import {
   RETIRED_FILES,
   SHIPPED_AGENT_FILES,
   SHIPPED_EXTENSION_FILES,
+  SHIPPED_GLOBAL_FILES,
+  SHADOWED_CONTEXT_FILES,
   syncAgentHomeViaSsh,
 } from "../extension-sync";
 import { parseJournal, SHIPPED_SKILL_FILES, syncSkillsViaSsh, type CommandRunner } from "../skill-sync";
+import { syncSearchConfigViaSsh } from "../search-config-sync";
+import { installOfficialPackagesViaExec } from "../pi-settings";
 import { TMP_SUFFIX } from "../content-sync";
 
 function pickDistro(): string | null {
@@ -117,6 +121,12 @@ describe.skipIf(!ENABLED || !DISTRO)("shipped content on real Linux (WSL)", () =
       expect(first.ok).toBe(true);
       expect(first.extensions.sort()).toEqual(SHIPPED_EXTENSION_FILES.map((f) => f.relPath).sort());
       expect(first.agents.sort()).toEqual(SHIPPED_AGENT_FILES.map((f) => f.relPath).sort());
+      // The agent-dir ROOT context file (ADR 0018) rides the same trip; its
+      // bytes must survive the base64 round-trip like everything else.
+      expect(first.instructions).toEqual(SHIPPED_GLOBAL_FILES.map((f) => f.relPath));
+      for (const { relPath, content } of SHIPPED_GLOBAL_FILES) {
+        expect(wsl(["sha256sum", `${home}/.pi/agent/${relPath}`]).split(" ")[0], relPath).toBe(sha256(content));
+      }
       for (const { relPath, content } of SHIPPED_EXTENSION_FILES) {
         expect(wsl(["sha256sum", `${extensions}/${relPath}`]).split(" ")[0], relPath).toBe(sha256(content));
       }
@@ -129,7 +139,7 @@ describe.skipIf(!ENABLED || !DISTRO)("shipped content on real Linux (WSL)", () =
 
       // 2. Second run: nothing to do, and it says so.
       const second = await syncAgentHomeViaSsh(run, 60_000);
-      expect(second).toMatchObject({ ok: true, extensions: [], agents: [], diverged: [], retired: [] });
+      expect(second).toMatchObject({ ok: true, extensions: [], agents: [], instructions: [], diverged: [], retired: [] });
 
       // 3. The user tunes an agent brief — the preserve class (their text is a
       // prompt, not our code). Only `analyst` is ours to ship (ADR 0013); the
@@ -174,6 +184,9 @@ describe.skipIf(!ENABLED || !DISTRO)("shipped content on real Linux (WSL)", () =
         SHIPPED_AGENT_FILES.map((f) => f.relPath).filter((p) => p !== tunedAgent),
       );
       expect(Object.keys(agentJournal.diverged)).toEqual([tunedAgent]);
+      // …and the ROOT journal records exactly our one context file.
+      const rootJournal = parseJournal(wsl(["cat", `${home}/.pi/agent/.pipi.json`]));
+      expect(Object.keys(rootJournal.shipped)).toEqual(SHIPPED_GLOBAL_FILES.map((f) => f.relPath));
       // Nothing we installed is invisible to the journal: the extensions root
       // holds our sources, the journal, and the file the user wrote — nothing else.
       expect(wsl(["bash", "-c", `ls -1A ${extensions} | sort | tr '\\n' ' '`]).trim()).toBe(
@@ -186,6 +199,119 @@ describe.skipIf(!ENABLED || !DISTRO)("shipped content on real Linux (WSL)", () =
       cleanup(home);
     }
     // ~10s alone, but each wsl.exe call gets slower under a full parallel suite.
+  }, 120_000);
+
+  /**
+   * The CLAUDE shadow guard on a real disk (ADR 0018): our AGENTS.md would
+   * outrank a user's CLAUDE.md in pi's candidate order, so the root half of the
+   * sync must stand down when one exists — proven here because the guard is a
+   * shell `test` on the remote, not a TS predicate.
+   */
+  it("stands the root sync down when the agent dir already holds a CLAUDE.md", async () => {
+    const home = `/tmp/pipi-e2e-guard-${process.pid}-${Date.now()}`;
+    const run = wslRunner(home);
+    try {
+      seed(`${home}/.pi/agent/${SHADOWED_CONTEXT_FILES[0]}`, "# theirs\n");
+      const result = await syncAgentHomeViaSsh(run, 60_000);
+      expect(result.ok).toBe(true);
+      expect(result.instructionsShadowed).toBe(true);
+      expect(result.instructions).toEqual([]);
+      // Ours must NOT exist: writing it would silently disable the user's file.
+      expect(wsl(["bash", "-c", `test -f ${home}/.pi/agent/AGENTS.md && echo yes || echo no`]).trim()).toBe("no");
+      // The two subdirectory roots still sync — the guard only covers the root.
+      expect(result.extensions).toHaveLength(SHIPPED_EXTENSION_FILES.length);
+    } finally {
+      cleanup(home);
+    }
+  }, 120_000);
+
+  /**
+   * The pi-resolution fix on real Linux (ADR 0018 补记).
+   *
+   * The bug was environment-shaped: an nvm/asdf install puts `pi` on a PATH that
+   * only an INTERACTIVE shell has (.bashrc), and the clause used to probe with a
+   * plain `command -v pi` in a non-interactive shell — so the guaranteed install
+   * silently never happened. Measured on crscu@192.168.10.49 (2026-10-15):
+   * pi-subagents absent, `command -v pi` empty, `bash -ic 'command -v pi'` →
+   * ~/.nvm/versions/node/v22.23.2/bin/pi.
+   *
+   * Proven here with a fake `pi` that is reachable ONLY through .bashrc and
+   * records how it was called; the outer shell stays non-interactive, exactly
+   * like the ssh binding.
+   */
+  it("finds an interactive-only pi and installs through it (the ssh shape)", async () => {
+    const scratchHome = `/tmp/pipi-e2e-pipath-${process.pid}-${Date.now()}`;
+    const fakeBin = `${scratchHome}/fakebin`;
+    const callLog = `${scratchHome}/calls.log`;
+    try {
+      seed(`${fakeBin}/pi`, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${callLog}\nexit 0\n`);
+      wsl(["chmod", "+x", `${fakeBin}/pi`]);
+      // The nvm shape: the PATH entry exists only for interactive shells.
+      seed(`${scratchHome}/.bashrc`, `export PATH=${fakeBin}:$PATH\n`);
+
+      // A real REMOTE server shape: non-interactive shell, and a PATH with no
+      // /mnt/* in it. Without the explicit PATH, WSL interop leaks the Windows
+      // PATH into the distro and `command -v pi` finds this repo's own
+      // node_modules/.bin/pi shim — ADR 0010's leak, which the production WSL
+      // argv cleans away (wslInnerCommand) and which must not decide this test.
+      const env = [`HOME=${scratchHome}`, "PATH=/usr/bin:/bin"];
+      const sshShapeRunner: CommandRunner = ({ command, stdin }) => {
+        if (command !== "sh -s") throw new Error(`unexpected command: ${command}`);
+        try {
+          return Promise.resolve({ ok: true, code: 0, stdout: wsl(["env", ...env, "bash", "-s"], stdin ?? ""), stderr: "" });
+        } catch (error) {
+          return Promise.resolve({ ok: false, code: 1, stdout: "", stderr: String(error), error: String(error) });
+        }
+      };
+
+      // 1. The premise: a non-interactive probe sees nothing — exactly what the
+      //    old clause asked, and why it skipped the install on such a server.
+      expect(wsl(["env", ...env, "sh", "-c", "command -v pi || true"]).trim()).toBe("");
+
+      // 2. The clause, driven exactly as production drives it: `sh -s` + stdin.
+      const result = await installOfficialPackagesViaExec(sshShapeRunner, {
+        agentHome: `${scratchHome}/.pi/agent`,
+      });
+      expect(result.ok).toBe(true);
+
+      // 3. Both packages were installed by absolute path, through the fake pi.
+      const log = wsl(["cat", callLog]);
+      expect(log).toContain("install npm:pi-subagents");
+      expect(log).toContain("install npm:pi-web-access");
+      expect(log).not.toContain("--registry"); // first attempt succeeded
+    } finally {
+      cleanup(scratchHome);
+    }
+  }, 120_000);
+
+  /**
+   * The XDG branch of the search-config chain on a real Linux box (ADR 0018
+   * 补记二). The extension checks XDG_CONFIG_HOME FIRST and, when it is set,
+   * never looks at the agent-dir copy — so writing ~/.pi/agent/web-search.json
+   * on such a machine would leave the config silently unread.
+   *
+   * Proven the only way that counts: a scratch HOME whose .bashrc exports
+   * XDG_CONFIG_HOME (the non-interactive outer shell does not have it, exactly
+   * like real ssh), an existing XDG config to merge into, and an assertion that
+   * the ~/.pi copy was NOT created.
+   */
+  it("resolves the XDG config path when the machine exports XDG_CONFIG_HOME", async () => {
+    const scratchHome = `/tmp/pipi-e2e-xdg-${process.pid}-${Date.now()}`;
+    const xdgDir = `${scratchHome}/xdg`;
+    try {
+      seed(`${scratchHome}/.bashrc`, `export XDG_CONFIG_HOME=${xdgDir}`);
+      seed(`${xdgDir}/pi/web-search.json`, '{"summaryModel":"keep/me"}');
+
+      const result = await syncSearchConfigViaSsh(wslRunner(scratchHome), '{"provider":"bocha"}');
+      expect(result.ok).toBe(true);
+      // It wrote the XDG file, not the agent-dir one.
+      expect(result.file).toBe(`${xdgDir}/pi/web-search.json`);
+      const written = JSON.parse(wsl(["cat", `${xdgDir}/pi/web-search.json`]));
+      expect(written).toEqual({ summaryModel: "keep/me", provider: "bocha" });
+      expect(wsl(["bash", "-c", `test -e ${scratchHome}/.pi/agent/web-search.json && echo yes || echo no`]).trim()).toBe("no");
+    } finally {
+      cleanup(scratchHome);
+    }
   }, 120_000);
 
   /**

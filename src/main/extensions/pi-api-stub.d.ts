@@ -6,7 +6,7 @@
  *
  * This file is the inventory of the pi surface we admit to depending on:
  * every member here must match the real package (checked against pi
- * 1.0.4's dist/core/extensions/types.d.ts), and a member that is no longer
+ * 1.3.0's dist/core/extensions/types.d.ts), and a member that is no longer
  * used by any shipped extension should be removed, not kept "just in case".
  *
  * 这份声明是**权威**的：扩展只看到这里写的东西，`node_modules` 里真包的
@@ -16,6 +16,12 @@
  * 有没有被用到」不能只改它的类型就下结论——没被用到的成员改坏了也不报错
  * （我改 `hasUI: boolean → number` 就什么也没发生）。正确做法是把该成员从
  * 接口里删掉，看哪个 shipped 扩展报错。
+ *
+ * 升到 1.3.0 时上游的**加法**（我们一个都没采用，所以没写进这里）：工具渲染上下文的
+ * `durationMs`/`outputPad`、`ToolDefinition.reachesTools`、namespace `aliases`、
+ * `agent_settled.aborted`、toolResult `nestedCalls`、assistant `thinkingLevel`。
+ * 同一版把 `before_agent_start` 拆成 union（`messageType: "user" | "custom"`）——
+ * 我们六个扩展没有一个挂这个事件，所以 stub 里也不声明它。
  *
  * Members we deliberately do NOT honour are marked **降级成员** and listed in
  * `DEGRADED_UI_MEMBERS` (src/shared/extension-ui.ts) + docs/adr/0006; the full
@@ -204,6 +210,9 @@ declare module "@earendil-works/pi-coding-agent" {
     description: string;
     /** One-line entry in the system prompt's "Available tools" section. */
     promptSnippet?: string;
+    /** Guideline bullets appended to the system prompt's rules section while
+     *  this tool is active (pi: promptGuidelines?: string[]). */
+    promptGuidelines?: string[];
     parameters: Record<string, unknown>;
     /** "sequential": must not run concurrently with other tool calls
      *  (docs/extensions.md 「executionMode」). */

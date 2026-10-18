@@ -135,6 +135,22 @@ describe("align", () => {
     expect(fake.calls).toHaveLength(4);
   });
 
+  it("drops the probe cache even when the install failed", async () => {
+    // 真实下一步：安装失败 → 用户拿官方安装器那一行命令去服务器上跑 → 回到 app。
+    // 那次失败的尝试也必须清掉缓存，否则 6 小时前的 `absent` 会一直挡着刚装好
+    // 的 pi（探针缓存失败也缓存，PROBE_CACHE_TTL_MS）。
+    const fake = fakeRunner([
+      { ok: false, code: 127, stderr: "bash: pi: command not found", error: "exit 127" }, // 初始探测：absent
+      { ok: false, code: 127, stderr: "bash: npm: command not found", error: "exit 127" }, // 安装失败
+      { stdout: "1.0.4\n" }, // 用户手动装好后重新探测
+    ]);
+    const port = portWith(fake.run);
+    await cachedProbe(port).catch(() => undefined);
+    await align(port, "1.0.4").catch(() => undefined);
+    expect((await cachedProbe(port)).version).toBe("1.0.4");
+    expect(fake.calls).toHaveLength(3);
+  });
+
   it("does not judge the version itself — a different version is still a fact", async () => {
     const fake = fakeRunner([{ stdout: "installed\n" }, { stdout: "0.84.0\n" }]);
     const result = await align(portWith(fake.run), "0.85.1");

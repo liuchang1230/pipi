@@ -38,7 +38,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { compareVersions } from "../shared/version-compare";
+import type { PackageDrift, PackageDriftEntry } from "../shared/package-drift";
 import type { CommandRunner } from "./runner";
+import { interactiveShellCommand } from "./pi-settings";
 
 /** 一条镜像目标：包名 + 本机钉住的版本。 */
 export interface MirrorSpec {
@@ -145,23 +148,77 @@ export function planMirror(
   return { install, remove };
 }
 
-/**
- * 一次 reconcile 的脚本：先删多余（pi remove），再装缺失（pi install）。
- * 删除失败不阻断安装（失败模式是「包已经不在」，无害）；安装失败让退出码
+/** 一台远端已装（或未装）的包 vs 本机 pin —— 给用户看的状态（ADR 0019）。
+ *
+ * `direction` 是**给文案用的方向**，不是分类口径的另一种真值：比对口径与
+ * `planMirror` 一致（`stripRange` 后逐段比数字），所以“状态里列出来的”与
+ * “点一下会同步的”永远同一批（否则会出现「横幅说落后、按钮却什么也不做」）。
+ * `behind` 含「远端没有这个包」。 */
+/** 一台远端已装（或未装）的包 vs 本机 pin —— 给用户看的状态（ADR 0019）。
+ *
+ * 形状住在 `shared/package-drift.ts`（渲染层要读）；这里只有判定。
+ * `direction` 是给文案用的方向，而比对口径与 `planMirror` 逐字一致（`stripRange`
+ * 后比较），所以「横幅列出来的」与「点一下会同步的」永远同一批（否则会出现
+ * 「横幅说落后、按钮却什么也不做」）。 */
+export type { PackageDrift, PackageDriftEntry };
+
+/** 纯函数：本机 pin × 远端 dependencies → 待同步清单。 */
+export function describePackageDrift(wanted: MirrorSpec[], installed: RemotePkg[]): PackageDrift {
+  const have = new Map(installed.map((p) => [p.name.toLowerCase(), stripRange(p.range)]));
+  const wantedNames = new Set(wanted.map((s) => s.name.toLowerCase()));
+  const entries: PackageDriftEntry[] = [];
+  for (const spec of wanted) {
+    const local = stripRange(spec.version);
+    const remote = have.get(spec.name.toLowerCase());
+    if (remote === undefined) {
+      entries.push({ name: spec.name, local, direction: "missing" });
+      continue;
+    }
+    if (remote === local) continue;
+    const direction = compareVersions(remote, local) < 0 ? "behind" : "ahead";
+    entries.push({ name: spec.name, remote, local, direction });
+  }
+  const extra = installed.filter((p) => !wantedNames.has(p.name.toLowerCase())).map((p) => p.name);
+  return { entries, extra };
+}
+
+/** 只读探测：远端 `npm/package.json` 的 dependencies（不写任何东西）。
+ *  与 `reconcilePackages` 的 probe 同一命令与容错：读不到就是空清单 + ok，
+ *  因为“读不到”不能当成“没装”（删除决策靠它）。 */
+export async function probeRemotePackages(
+  run: CommandRunner,
+  opts: { agentHome?: string; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; packages: RemotePkg[]; error?: string }> {
+  const result = await run({ command: `cat ${npmManifestPath(opts.agentHome)} 2>/dev/null || true`, timeoutMs: opts.timeoutMs ?? 60_000 });
+  if (!result.ok) return { ok: false, packages: [], error: result.error ?? "probe failed" };
+  return { ok: true, packages: parseRemoteDeps(result.stdout) };
+}
+
+/** 删除失败不阻断安装（失败模式是「包已经不在」，无害）；安装失败让退出码
  * 暴露出去。npmmirror 兜底与对齐命令同款理由：国内服务器直连 registry 常
  * 年超时，镜像数小时内同步官方源。结尾哨兵行用于区分「脚本跑完」与
  * 「sh -s 半路死了但退出码是 0」的传输假象。
+ *
+ * pi 的解析共用 `buildPiResolutionLine()`（ADR 0018 补记）：本脚本跑在
+ * 非交互 ssh / 一次性 exec 里，而不经 .bashrc 的 PATH 看不到 nvm/asdf 装的 pi
+ * ——2026-10-15 在 `crscu@192.168.10.49` 实测（`command -v pi` 为空，
+ * `bash -ic 'command -v pi'` 才有）。解析出来的绝对路径走 `"$P"`，因为
+ * 裸 `pi` 会在同一次 PATH 查找上再次失败。
  */
 export function buildMirrorScript(params: { install: MirrorSpec[]; remove: string[] }): string {
   const parts: string[] = [];
+  if (params.remove.length === 0 && params.install.length === 0) return "";
+  // 每条命令都经交互式 shell（`interactiveShellCommand`）：真正的远端上 `pi` 与
+  // 它背后的 `node` 都在 .bashrc 才有的 PATH 里（nvm/asdf），非交互调用会
+  // 双重失败——找不到 pi，或找到了却 `/usr/bin/env: node` 退出 127。2026-10-15 实测。
   for (const name of params.remove) {
-    parts.push(`pi remove npm:${name} >/dev/null 2>&1 || true`);
+    parts.push(`${interactiveShellCommand(`pi remove npm:${name}`)} >/dev/null 2>&1 || true`);
   }
   for (const spec of params.install) {
     const source = specToSource(spec);
-    parts.push(`pi install ${source} || pi install ${source} --registry=https://registry.npmmirror.com`);
+    const attempt = (extra = "") => `${interactiveShellCommand(`pi install ${source}${extra}`)} >/dev/null 2>&1`;
+    parts.push(`${attempt()} || ${attempt(" --registry=https://registry.npmmirror.com")}`);
   }
-  if (parts.length === 0) return "";
   parts.push("echo PIPI_MIRROR_DONE");
   return parts.join("\n");
 }
@@ -174,8 +231,14 @@ export interface MirrorResult {
   error?: string;
 }
 
-/** 远程 pi 包清单的绝对路径（探测用；home 由远程 shell 解析）。 */
-export const REMOTE_NPM_PACKAGE_JSON = `"$HOME/.pi/agent/npm/package.json"`;
+/** 远端 pi 包清单文件的路径（探测用）。`agentHome` 由远程 shell 展开
+ *  （默认 `$HOME/.pi/agent`）；带 agentDir 覆盖的目标用那个目录。 */
+export function npmManifestPath(agentHome = "$HOME/.pi/agent"): string {
+  return `"${agentHome}/npm/package.json"`;
+}
+
+/** 旧名，保留给已有调用点与测试。 */
+export const REMOTE_NPM_PACKAGE_JSON = npmManifestPath();
 
 /**
  * 跑一轮镜像（probe → plan → apply）。run 由调用方绑定到具体传输
@@ -185,11 +248,13 @@ export const REMOTE_NPM_PACKAGE_JSON = `"$HOME/.pi/agent/npm/package.json"`;
 export async function reconcilePackages(
   run: CommandRunner,
   wanted: MirrorSpec[],
-  timeoutMs = 600_000,
+  opts: number | { timeoutMs?: number; agentHome?: string } = 600_000,
 ): Promise<MirrorResult> {
+  const timeoutMs = typeof opts === "number" ? opts : (opts.timeoutMs ?? 600_000);
+  const agentHome = typeof opts === "number" ? undefined : opts.agentHome;
   if (wanted.length === 0) return { ok: true, installed: [], removed: [] };
   const probe = await run({
-    command: `cat ${REMOTE_NPM_PACKAGE_JSON} 2>/dev/null || true`,
+    command: `cat ${npmManifestPath(agentHome)} 2>/dev/null || true`,
     timeoutMs: 60_000,
   });
   // 探测失败（连接断）：不区分「没装」与「读不到」——读不到就收手，

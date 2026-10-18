@@ -32,7 +32,7 @@
  */
 import { parseTreeFileAsync } from "./tree-from-file";
 import { TRANSCRIPT_WINDOW_MESSAGES, compactionClosesContext, sessionContextMessages, type TranscriptEntry } from "../shared/transcript";
-import { PAGE_BUDGET, type SessionPageBudget, type SessionPageDegradation } from "../shared/session-page";
+import { PAGE_BUDGET, type SessionPageBudget, type SessionPageCursor, type SessionPageDegradation } from "../shared/session-page";
 import type { SessionPages } from "./session-pages";
 
 /** Raw entries as the tail reader keeps them: every parsed line has a string id. */
@@ -98,6 +98,15 @@ export interface TranscriptWindow {
   complete: boolean;
   /** Newest entry id in the window — the `since` cursor for the tip probe. */
   lastId: string | null;
+  /** The page cursor at the window's OLDEST edge (`null` once the walk reached the file
+   *  start, and on a degraded walk — the same honesty rule a SessionPage obeys). The
+   *  transcript does not page backwards today, but it records its window into the tree
+   *  page cache, which must not LOSE the "load earlier" cursor when it does. */
+  oldestCursor: SessionPageCursor | null;
+  /** The file size the LAST page read covered (the engine's pre-read stat). The cache
+   *  anchor for "what these bytes prove": appends during a slow multi-page walk are not
+   *  in the window, and a post-read stat would claim them anyway. */
+  fileSize: number | null;
   degraded?: SessionPageDegradation;
   /**
    * 每一页带回了什么（诊断用）。存在的理由：这条路的代价全在**往回翻了几页**上，
@@ -157,6 +166,8 @@ export async function transcriptTailFromSource(
     ms: at() - pageStart,
     closes: contextClosed,
   });
+  // The newest page defines the covered EOF; older-page stats do not extend it.
+  const coveredSize: number | null = newest.fileSize ?? null;
   let cursor = newest.cursor;
   let degraded = newest.degraded;
   let messages = resolve(entries);
@@ -176,6 +187,9 @@ export async function transcriptTailFromSource(
     }
     entries = [...older.entries, ...entries];
     cursor = older.cursor;
+    // Each older page has a smaller end boundary; its own fileSize can include
+    // appends that happened after the newest page was read. Cache freshness must
+    // remain anchored to the newest page's pre-read stat, whose tail we actually hold.
     messages = resolve(entries);
     contextClosed = compactionClosesContext(entries, leafOf(entries));
     trace.push({
@@ -210,6 +224,8 @@ export async function transcriptTailFromSource(
           messages: resolve(whole.entries),
           complete: whole.cursor === null, // `all` reads the file from 0: it is the context
           lastId: whole.entries[whole.entries.length - 1]!.id,
+          oldestCursor: whole.cursor,
+          fileSize: whole.fileSize ?? null,
           pages: trace,
         };
       }
@@ -220,6 +236,11 @@ export async function transcriptTailFromSource(
     messages,
     complete: completeAlready,
     lastId: entries.length > 0 ? entries[entries.length - 1]!.id : null,
+    // A whole-file-read window reached byte 0 (nothing older); anything else keeps the
+    // walk's cursor. Same honesty rule as a SessionPage: a degraded window cannot prove
+    // what lies before it, so it must not hand out a cursor.
+    oldestCursor: degraded === "whole-file-read" ? null : cursor,
+    fileSize: coveredSize,
     pages: trace,
     ...(degraded !== undefined ? { degraded } : {}),
   };

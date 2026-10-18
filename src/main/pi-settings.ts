@@ -6,10 +6,10 @@
  *
  *   - `packages`: the official packages the app needs present. ADR 0013 retired
  *     the hand-written delegation extension and made `npm:pi-subagents` the
- *     runner for the shipped sub-agent briefs, so the app now guarantees that
- *     package instead of maintaining its own engine. pi's package manager
- *     installs a configured-but-missing package while it resolves settings at
- *     startup, so one entry here IS the mechanism — no installer spawn.
+ *     runner for the shipped sub-agent briefs; ADR 0018 added `npm:pi-web-access`
+ *     so web search/fetch exists on every install. pi's package manager installs
+ *     a configured-but-missing package while it resolves settings at startup,
+ *     so one entry here IS the mechanism — no installer spawn.
  *   - `subagents.agentOverrides.<role>.model`: the user's 「子代理模型」 pin.
  *     `pi-subagents` resolves a child's model as: per-run override →
  *     `agentOverrides.<name>.model` → the agent brief's frontmatter `model` →
@@ -28,17 +28,33 @@
  * which the app does not ferry (ADR 0009) — `buildOfficialPackagesClause` covers
  * the package half on those machines via `pi install`; the sub-agent model pin
  * has no remote path yet (see ADR 0013).
+ *
+ * That remote half has two transports of its own (ADR 0018 补记): the key-auth
+ * install trailer (extension-sync.ts) and, since a password/SFTP server has no
+ * trailer at all, `installOfficialPackagesViaExec` over whatever exec channel
+ * the target has (index.ts: the one-shot ssh2 exec for SFTP remotes, wsl.exe for
+ * distros). `buildPiResolutionLine` is the other half of the fix: every remote
+ * `pi` invocation here goes through an INTERACTIVE shell, because that is where
+ * nvm/asdf put pi and where the app's own session spawn already looks.
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isWriteBlocked, readJsonRecoverable, writeJsonAtomic } from "./json-store";
+import type { CommandRunner } from "./runner";
 import type { SubagentModelSettings } from "./settings";
 
 /**
  * `npm:` sources pi install accepts verbatim. Kept as data so the local merge
- * and the remote install trailer cannot drift apart.
+ * and the remote install trailer cannot drift apart. The order is load order,
+ * not priority — pi resolves settings before any tab spawns pi.
+ *
+ *   - `npm:pi-subagents` (ADR 0013): runs the shipped sub-agent briefs.
+ *   - `npm:pi-web-access` (ADR 0018): web search/fetch for every session. Key
+ *     tool of the "开箱即用" collaboration layer — web tools need no per-user
+ *     authorization, so presence IS the feature (fetch works keyless; search
+ *     gets the keyless default or the user's BYOK preset, search-config.ts).
  */
-export const OFFICIAL_AGENT_PACKAGES = ["npm:pi-subagents"] as const;
+export const OFFICIAL_AGENT_PACKAGES = ["npm:pi-subagents", "npm:pi-web-access"] as const;
 
 /** The sub-agent roles the 「子代理模型」 pin applies to. */
 export const SUBAGENT_ROLES = ["analyst", "reviewer", "scout"] as const;
@@ -188,20 +204,133 @@ export function ensureSubagentModel(model: SubagentModelSettings | null, agentHo
 }
 
 /**
- * The remote/WSL half of the package guarantee: a shell clause for the existing
- * install trailer, so the official packages arrive on the same trip as the
- * content (no extra round trip) and can never fail that trip.
+ * Run a command the way the SESSION runs pi: through an INTERACTIVE shell.
  *
- * `test -d` first: an already-installed package is left exactly as it is (no
- * network call on every reconnect, and no version chasing — the same posture the
- * user-package mirror takes). Silent: this runs inside another install's output.
- * `command -v pi` first: a machine that has no pi yet is a normal state, not an
- * error to report.
+ * Why this is the whole trick (ADR 0018 补记, measured on `crscu@192.168.10.49`):
+ * an nvm / asdf / bun install puts BOTH `pi` and the `node` behind it on a PATH
+ * that only a shell sourcing .bashrc has. A non-interactive ssh shell therefore
+ * fails twice over — first it cannot even find `pi` (`command -v pi` empty; the
+ * old clause silently skipped the install), and even after resolving pi's
+ * absolute path, invoking it dies with `/usr/bin/env: 'node': No such file or
+ * directory` (exit 127; the nvm shim starts with `#!/usr/bin/env node`). The app's
+ * own session spawn uses `bash -ic` for exactly this reason, so the guarantee
+ * below does the same instead of inventing a second way to find pi.
+ *
+ * The command is single-quoted; callers must keep it free of `'`.
+ */
+export function interactiveShellCommand(command: string): string {
+  return `bash -ic '${command}'`;
+}
+
+/**
+ * 用户显式打开「精简子代理工具面」时我们写进 `subagents.disabledFeatures` 的功能族
+ * （ADR 0019 决策 3）。
+ *
+ * 为什么是这三个：`panes`（pi 的 TUI 分屏，app 不是 TUI）、`schedules`
+ * （定时启动的 run）、`lane-metadata`（workflow lane 的元数据显示）在 app 里都没有
+ * 消费者，而 `watchdog` / `gates` / `preflight` 是审查与安全检查——省 schema 不能拿
+ * 它们换；`missions` 留着，因为它承载 run 的可恢复状态（用户终端里可能在用）。
+ *
+ * 诚实边界：**没有实测这三个族具体省多少字符**（全关的上限是 18,239 → 10,263）。
+ * 这条清单只承诺「不碰语义」，不承诺某个数字。
+ */
+export const OWN_SUBAGENT_DISABLED_FEATURES = ["panes", "schedules", "lane-metadata"] as const;
+
+/** 只有「缺席」或「完全落在我们自己写过的集合里」才认为那个键是我们的。
+ *  用户手写过别的组合（哪怕只是加了 `watchdog`）→ 一律不动。 */
+export function isOwnDisabledFeatures(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return value.every((v) => typeof v === "string" && (OWN_SUBAGENT_DISABLED_FEATURES as readonly string[]).includes(v));
+}
+
+/**
+ * Pure: project the app's 「精简子代理工具面」 switch onto
+ * `subagents.disabledFeatures`, preserving every other key under `subagents`
+ * (the model pin, the user's `defaultModel`, other overrides) exactly as
+ * mergeSubagentOverrides does. Only our own value is ever rewritten or removed.
+ */
+export function mergeSubagentDisabledFeatures(
+  settings: Record<string, unknown>,
+  enabled: boolean,
+): { settings: Record<string, unknown>; changed: boolean } {
+  if (!isPlainObject(settings.subagents) && settings.subagents !== undefined) return { settings, changed: false };
+  const subagents: Record<string, unknown> = { ...(settings.subagents as Record<string, unknown> | undefined) };
+  const current = subagents.disabledFeatures;
+  if (current !== undefined && !isOwnDisabledFeatures(current)) return { settings, changed: false };
+
+  if (enabled) {
+    if (isOwnDisabledFeatures(current)) return { settings, changed: false };
+    subagents.disabledFeatures = [...OWN_SUBAGENT_DISABLED_FEATURES];
+  } else {
+    if (current === undefined) return { settings, changed: false };
+    delete subagents.disabledFeatures;
+  }
+  const next: Record<string, unknown> = { ...settings };
+  if (Object.keys(subagents).length === 0) delete next.subagents;
+  else next.subagents = subagents;
+  return { settings: next, changed: true };
+}
+
+/** Best-effort: write (or clear) the disabledFeatures key. Returns whether the
+ *  file changed. */
+export function ensureSubagentToolSurface(enabled: boolean, agentHome = agentHomeDir()): boolean {
+  return updatePiSettings(agentHome, (settings) => mergeSubagentDisabledFeatures(settings, enabled));
+}
+
+/**
+ * The remote/WSL half of the package guarantee: a shell clause that installs
+ * every official package a machine is missing. Two callers, both over stdin
+ * scripts (see installOfficialPackagesViaExec and extension-sync's trailer):
+ *   - the key-auth install trailer (rides the content apply — same trip, zero
+ *     extra round trips);
+ *   - the SFTP/password and WSL paths (their own one-shot exec — ADR 0018 补记,
+ *     because a password server has no install trailer at all).
+ *
+ * Properties, all three load-bearing:
+ *   - `test -d` first: an already-installed package is left exactly as it is (no
+ *     network call on every reconnect, no version chasing — the posture the
+ *     user-package mirror takes);
+ *   - the install runs in an interactive shell (see interactiveShellCommand),
+ *     and the retry uses npmmirror, the same fallback the user-package mirror
+ *     uses (China networks time out on the official registry for hours);
+ *   - `|| true` on every clause: a machine without pi/node, a registry timeout,
+ *     or a failed install is a normal state that must not fail the script
+ *     carrying it.
+ *
+ * On WSL the outer shell is ALREADY `bash -ic` with ADR 0010's PATH cleaning
+ * (`wslArgv`), so the inner shell inherits the cleaned PATH and can only ADD to
+ * it — the distro's pi stays the one that gets used.
  */
 export function buildOfficialPackagesClause(agentHome = "$HOME/.pi/agent"): string {
   const installs = OFFICIAL_AGENT_PACKAGES.map((source) => {
     const name = source.replace(/^npm:/, "").split("@")[0]!;
-    return `( test -d ${agentHome}/npm/node_modules/${name} || ( command -v pi >/dev/null 2>&1 && PI_CODING_AGENT_DIR=${agentHome} pi install ${source} >/dev/null 2>&1 ) || true )`;
+    const attempt = (extra = "") =>
+      `${interactiveShellCommand(`PI_CODING_AGENT_DIR=${agentHome} pi install ${source}${extra}`)} >/dev/null 2>&1`;
+    return `( test -d ${agentHome}/npm/node_modules/${name} || ${attempt()} || ${attempt(
+      " --registry=https://registry.npmmirror.com",
+    )} || true )`;
   });
   return `${installs.join("\n")}\n`;
+}
+
+/**
+ * Run the package guarantee over any exec-capable channel — the SFTP/password
+ * one-shot ssh2 exec, wsl.exe, or a test double. The clause rides stdin as a
+ * `sh -s` script (this repo's transport contract: argv stays short and
+ * content-free), which is also why the clause may quote.
+ *
+ * Never throws: a failed install comes back as `{ ok: false, error }` so a
+ * connect flow can log it and move on. The timeout covers a cold `npm install`
+ * of every official package (minutes, not seconds).
+ */
+export async function installOfficialPackagesViaExec(
+  run: CommandRunner,
+  opts: { agentHome?: string; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; error?: string }> {
+  const result = await run({
+    command: "sh -s",
+    stdin: buildOfficialPackagesClause(opts.agentHome),
+    timeoutMs: opts.timeoutMs ?? 300_000,
+  });
+  return result.ok ? { ok: true } : { ok: false, error: result.error ?? "install clause failed" };
 }

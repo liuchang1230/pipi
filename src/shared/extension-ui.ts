@@ -74,6 +74,64 @@ export function isDialogUiMethod(method: unknown): boolean {
   return typeof method === "string" && (DIALOG_UI_METHODS as readonly string[]).includes(method);
 }
 
+/**
+ * `setStatus` 上留给**我们自己的扩展**给 app 发控制信号的那个 key。
+ *
+ * 为什么借 `setStatus`：跨机器的扩展→app 只有这一族通道（dialog / notify /
+ * setStatus / setWidget / setEditorText 都在 ADR 0006 里），而其中唯一「带 key、
+ * 一次性、不需要用户动作」的就是 setStatus。它的语义在这里被**覆盖**：主进程
+ * 看到这个 key 就把它消化成控制帧（`tab:control:{tabId}`），它永远不进扩展
+ * 界面面，因此也永远不会被画成一个状态芯片。
+ *
+ * 为什么需要它（2026-10-16 实测）：远程/WSL 的会话树导航走 `/pipi-tree-nav`
+ * 提示词桥，没有 `navigate_tree` 响应帧；pi-rewind 在 `session_before_tree` 里
+ * 取消导航时（「取消导航」/「↩ 撤销上次回退」）只发一条 notify，app 读不到，
+ * 于是树窗口要等满 60s 兜底超时才解锁（实测 59.8s；本地 SDK 那条路有响应帧，
+ * 308ms）。见 scripts/diagnose-tree-dock.mjs。
+ */
+export const CONTROL_STATUS_KEY = "pipi-control";
+
+/** 控制信号取值：会话树导航已被扩展取消（`ctx.navigateTree` 返回 cancelled）。 */
+export const CONTROL_TREE_NAV_CANCELLED = "tree-nav-cancelled";
+
+/**
+ * 一条控制信号。
+ *
+ * `requestId` 是我们发起那次导航时带的请求 id（桥命令 `--request <id>`，扩展原样回来）：
+ * **没有它就会认错人** —— 用户「改主意」的路径上，被取消的那一次与新的那一次会重叠，
+ * 一条陈旧的取消回执照样会把新等待清掉（2026-10-16 实测：换目标后导航真的执行了，
+ * 但 app 不再等它，窗口一直不关）。
+ *
+ * `null` = 旧版扩展（没收到 `--request`，或那台机器上的包还没同步）：接受但不精确，
+ * 宁可偶尔提前解锁（树照常 3s 刷新，叶子会自己更新），也不要照旧锁满 60s。
+ */
+export interface ControlSignal {
+  kind: typeof CONTROL_TREE_NAV_CANCELLED;
+  requestId: string | null;
+}
+
+/**
+ * 这条帧是**保留 key**上的 setStatus 吗？（不管值是什么都算 —— key 一旦保留，
+ * 它就永远不是一条扩展声明，不能因为值是未来才认识的就漏成状态芯片。）
+ */
+export function isControlStatusFrame(req: Record<string, unknown>): boolean {
+  return req.method === "setStatus" && req.statusKey === CONTROL_STATUS_KEY;
+}
+
+/**
+ * 这条帧携带的控制信号 —— 不是已知信号（含「清掉 key」与未来新增的信号）就返回 null。
+ * 未知信号只是「不做动作」，仍由 isControlStatusFrame 挡在面之外。
+ */
+export function controlSignalOf(req: Record<string, unknown>): ControlSignal | null {
+  if (!isControlStatusFrame(req)) return null;
+  const text = typeof req.statusText === "string" ? req.statusText : "";
+  if (text === CONTROL_TREE_NAV_CANCELLED) return { kind: CONTROL_TREE_NAV_CANCELLED, requestId: null };
+  if (text.startsWith(`${CONTROL_TREE_NAV_CANCELLED}:`)) {
+    return { kind: CONTROL_TREE_NAV_CANCELLED, requestId: text.slice(CONTROL_TREE_NAV_CANCELLED.length + 1) || null };
+  }
+  return null;
+}
+
 /** 这些帧我们**会**处理（含对话框）：渲染层照做，绝不当成对话框去渲染。 */
 export const HANDLED_UI_METHODS = [
   // 面（判定在 applySurfaceFrame）

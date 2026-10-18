@@ -67,6 +67,21 @@ const reader = (source: ByteSource, uncapped = true) =>
   createSessionPages(source, { codec: rawCodec, wholeFileUncapped: uncapped });
 
 describe("transcriptTailFromSource", () => {
+  it("anchors a multi-page window on the newest read, not a later older-page stat", async () => {
+    const content = Buffer.from(chain(10));
+    let stats = 0;
+    const pages = reader({
+      size: async () => content.length + (stats++ === 0 ? 0 : 500),
+      read: async (_path, start, length) => content.subarray(start, start + length),
+      readAll: async () => content,
+    });
+    const win = await transcriptTailFromSource(pages, "s.jsonl", {
+      minMessages: 4, maxPages: 2, escalateMaxBytes: 0,
+      budget: { maxEntries: 2, maxBytes: content.length, maxPageBytes: content.length, hardMaxBytes: content.length },
+    });
+    expect(win?.entries.map((e) => e.id)).toEqual(["e6", "e7", "e8", "e9"]);
+    expect(win?.fileSize).toBe(content.length);
+  });
   it("resolves the same messages as the whole file, for the tail the chat shows", async () => {
     const content = chain(400);
     const all = (await transcriptFromContent(content))!;
@@ -319,7 +334,7 @@ describe("resolveTranscriptAttempt", () => {
   /** A window over e0→e2 with all three resolved, ready for the attempt helper's inputs. */
   const windowOf = (ids: string[], opts: { complete?: boolean } = {}): TranscriptWindow => {
     const entries = ids.map((id, i) => entry(id, i === 0 ? null : ids[i - 1]!));
-    return { entries, messages: entries.map((e) => e.message), complete: opts.complete ?? false, lastId: ids[ids.length - 1] ?? null };
+    return { entries, messages: entries.map((e) => e.message), complete: opts.complete ?? false, lastId: ids[ids.length - 1] ?? null, oldestCursor: null, fileSize: null };
   };
 
   it("keeps the historical count check when the window IS the whole context", () => {

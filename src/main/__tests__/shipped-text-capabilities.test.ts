@@ -22,7 +22,7 @@
 // writes to disk (SHIPPED_*), not against the source modules.
 import { describe, expect, it } from "vitest";
 import { SHIPPED_SKILL_FILES } from "../skill-sync";
-import { SHIPPED_AGENT_FILES, SHIPPED_EXTENSION_FILES } from "../extension-sync";
+import { SHIPPED_AGENT_FILES, SHIPPED_EXTENSION_FILES, SHIPPED_GLOBAL_FILES } from "../extension-sync";
 import { OFFICIAL_AGENT_PACKAGES, buildOfficialPackagesClause } from "../pi-settings";
 
 const shipped = (files: { relPath: string; content: string }[], relPath: string): string => {
@@ -103,5 +103,57 @@ describe("the shipped text and the shipped mechanism agree", () => {
     // silently skip fact-finding or invent a tool that isn't there.
     expect(text).toMatch(/If no sub-agent tool exists/);
     expect(text).toMatch(/note in the round that you did so/);
+  });
+});
+
+describe("the shipped global instructions match the shipped mechanism (ADR 0018)", () => {
+  const instructions = (): string => shipped(SHIPPED_GLOBAL_FILES, "AGENTS.md");
+
+  it("authorizes exactly what the app ensures: named workflows, not a blanket", () => {
+    const text = instructions();
+    // The conservative tier: subagents are authorized where shipped text names
+    // them (that is a mechanism the app really ships), and NOT for size alone.
+    expect(text).toMatch(/authorized for any workflow whose own text names them/i);
+    expect(text).toMatch(/Do not spawn subagents for\s+size or complexity alone/i);
+    // A blanket "always delegate" would fight pi-subagents' own authorization
+    // rule and burn the user's tokens — the file must not contain one.
+    expect(text.toLowerCase()).not.toMatch(/always delegate|whenever possible, delegate/);
+  });
+
+  it("tells the model the web/ask tools need no permission and where the fallback is", () => {
+    const text = instructions();
+    // Presence is the feature for pi-web-access (also ensured above): the model
+    // may use it on its own judgment, and must not grind on a missing provider.
+    expect(text).toMatch(/Web search\/fetch tools and `ask_user_question`/);
+    expect(text).toMatch(/no permission\s+needed/i);
+    expect(text).toMatch(/联网搜索/);
+    // The file is global context in EVERY session on that machine — keep it
+    // small enough that it never becomes a per-turn tax.
+    expect(text.length).toBeLessThan(2048);
+  });
+
+  it("pins the 形状触发 ask-first rule (2026-10-15)", () => {
+    const text = instructions();
+    // The failure this rule exists for: an agent that had already picked an
+    // option per decision wrote the whole set out as prose (❓(a)(b)(c)+➡️选),
+    // because every tool guideline — ours AND rpiv's — triggers on "you cannot
+    // proceed", which never fires when the agent believes it can. The trigger
+    // here is therefore the agent's OWN OUTPUT SHAPE, which is self-detectable.
+    expect(text).toMatch(/two or more decisions with options/i);
+    expect(text).toMatch(/call `ask_user_question` once FIRST/);
+    // ≤4 questions is the tool's hard cap; the exemption list keeps the
+    // interruption rate down (single offers / trivia / already-settled).
+    expect(text).toMatch(/up to 4\s+questions/);
+    expect(text).toMatch(/already settled here or in an ADR stay in prose/);
+  });
+
+  it("every package the instructions lean on is one the app ensures", () => {
+    const text = instructions();
+    const packageNames = OFFICIAL_AGENT_PACKAGES.map((s) => s.replace(/^npm:/, ""));
+    // The instructions name `pi-subagents` behaviour (skills/agent briefs). If
+    // that package ever left the ensure list, the text would promise a mechanism
+    // that is not there — exactly the failure this file exists to catch.
+    if (/subagents/i.test(text)) expect(packageNames).toContain("pi-subagents");
+    if (/web search|web_search|联网搜索/i.test(text)) expect(packageNames).toContain("pi-web-access");
   });
 });

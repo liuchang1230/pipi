@@ -155,7 +155,7 @@ export function createSessionPages<T extends { id: string }>(source: ByteSource,
       // (the file was rewritten mid-read). Keep whatever WAS framed — one huge OLD line
       // must not blank the recent conversation — and stop: no cursor, so the UI cannot
       // click its way into a loop, and nothing is silently skipped.
-      return { entries: newestFirst.slice().reverse(), cursor: null, eof: false, degraded, bytesRead };
+      return { entries: newestFirst.slice().reverse(), cursor: null, eof: false, degraded, bytesRead, fileSize: size };
     }
     const eof = boundary <= 0;
     return {
@@ -163,6 +163,7 @@ export function createSessionPages<T extends { id: string }>(source: ByteSource,
       cursor: eof ? null : { byteOffset: boundary, firstId: newestFirst[newestFirst.length - 1]!.id },
       eof,
       bytesRead,
+      fileSize: size,
       ...(degraded !== undefined ? { degraded } : {}),
     };
 
@@ -263,13 +264,18 @@ export function createSessionPages<T extends { id: string }>(source: ByteSource,
     const end = endByte === null ? all.length : Math.min(endByte, all.length);
     const win = lines.page(all.subarray(0, end), uncapped ? { ...budget, maxEntries: Number.MAX_SAFE_INTEGER } : budget);
     const bytesRead = end;
-    if (win.entries.length === 0) return { entries: [], cursor: null, eof: true, bytesRead, ...(degraded !== undefined ? { degraded } : {}) };
+    // The read covers exactly [0, end): a tail read under a mid-read append does NOT
+    // include the appended bytes, and the cache must anchor on that boundary, not on
+    // "whatever the file looks like now".
+    const fileSize = end;
+    if (win.entries.length === 0) return { entries: [], cursor: null, eof: true, bytesRead, fileSize, ...(degraded !== undefined ? { degraded } : {}) };
     const eof = !win.droppedOlder;
     return {
       entries: win.entries,
       cursor: eof ? null : { byteOffset: win.oldestOffset!, firstId: win.entries[0]!.id },
       eof,
       bytesRead,
+      fileSize,
       ...(degraded !== undefined ? { degraded } : {}),
     };
   }

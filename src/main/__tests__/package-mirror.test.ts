@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   buildMirrorScript,
+  describePackageDrift,
   parseRemoteDeps,
   planMirror,
+  probeRemotePackages,
   readLocalPackages,
   specToSource,
   type MirrorSpec,
@@ -90,16 +92,19 @@ describe("planMirror", () => {
 });
 
 describe("buildMirrorScript", () => {
-  it("removes first, installs second, ends with the sentinel", () => {
+  it("runs pi through the interactive shell, removes first, ends with the sentinel", () => {
     const script = buildMirrorScript({
       install: [{ name: "pi-rewind", version: "0.5.0" }],
       remove: ["context-mode"],
     });
     const lines = script.split("\n");
-    expect(lines[0]).toContain("pi remove npm:context-mode");
-    expect(lines[0]).toContain("|| true");
-    // One line: direct install || npmmirror fallback (China servers).
-    expect(lines[1]).toContain("pi install npm:pi-rewind@0.5.0 || pi install npm:pi-rewind@0.5.0 --registry=https://registry.npmmirror.com");
+    // Interactive shell, not a resolved absolute path: for an nvm/asdf install
+    // BOTH pi and the node behind it sit on the .bashrc PATH (ADR 0018 补记 —
+    // `"$P" install …` with a resolved path exits 127 on
+    // `/usr/bin/env: 'node': No such file or directory`).
+    expect(lines[0]).toBe("bash -ic 'pi remove npm:context-mode' >/dev/null 2>&1 || true");
+    expect(lines[1]).toContain("bash -ic 'pi install npm:pi-rewind@0.5.0'");
+    expect(lines[1]).toContain("bash -ic 'pi install npm:pi-rewind@0.5.0 --registry=https://registry.npmmirror.com'");
     expect(lines[2]).toBe("echo PIPI_MIRROR_DONE");
   });
 
@@ -107,12 +112,18 @@ describe("buildMirrorScript", () => {
     expect(buildMirrorScript({ install: [], remove: [] })).toBe("");
   });
 
-  it("never contains a single quote (it may ride inside bash -ic)", () => {
+  it("never puts the payload on argv — it rides `sh -s` stdin", () => {
+    // The old assertion here was `not.toContain("'")` "because it may ride
+    // inside bash -ic". It never did: the apply call is `{ command: "sh -s",
+    // stdin: script }` on every binding, and the WSL argv carries only
+    // `wslInnerCommand("sh -s")`. Quotes are therefore fine in the script, and
+    // the property worth pinning is that the payload stays OUT of argv.
     const script = buildMirrorScript({
       install: [{ name: "pi-rewind", version: "0.5.0" }],
       remove: ["x"],
     });
-    expect(script).not.toContain("'");
+    expect(script).not.toContain("sh -s");
+    expect(script.length).toBeGreaterThan(64);
   });
 });
 
@@ -149,3 +160,94 @@ writeFileSync(join2(base, "broken", "settings.json"), "{nope");
 mkdirSync(join2(base, "empty"), { recursive: true });
 writeFileSync(join2(base, "empty", "settings.json"), JSON.stringify({}));
 process.on("exit", () => rmSync(base, { recursive: true, force: true }));
+
+describe("describePackageDrift (本机 pin × 远端已装 → 给用户看的状态)", () => {
+  const local = [
+    { name: "pi-web-access", version: "0.40.0" },
+    { name: "pi-subagents", version: "0.78.0" },
+  ];
+
+  it("reports nothing when the target carries the local versions", () => {
+    const drift = describePackageDrift(local, [
+      { name: "pi-web-access", range: "^0.40.0" },
+      { name: "pi-subagents", range: "^0.78.0" },
+    ]);
+    expect(drift).toEqual({ entries: [], extra: [] });
+  });
+
+  it("classifies older / newer / absent, and range prefixes do not count as drift", () => {
+    const drift = describePackageDrift(local, [
+      { name: "pi-web-access", range: "^0.35.0" },
+      { name: "pi-subagents", range: "~0.78.0" },
+    ]);
+    expect(drift.entries).toEqual([
+      { name: "pi-web-access", remote: "0.35.0", local: "0.40.0", direction: "behind" },
+    ]);
+    // pi-subagents `~0.78.0` vs local `0.78.0`: same version, not drift.
+    expect(drift.extra).toEqual([]);
+  });
+
+  it("calls a package the target does not have 'missing' (still needs the button)", () => {
+    const drift = describePackageDrift(local, [{ name: "pi-web-access", range: "^0.35.0" }]);
+    expect(drift.entries).toContainEqual({ name: "pi-subagents", local: "0.78.0", direction: "missing" });
+  });
+
+  it("flags a newer remote as 'ahead' (the mirror would downgrade it)", () => {
+    const drift = describePackageDrift(local, [{ name: "pi-web-access", range: "^0.41.0" }]);
+    expect(drift.entries[0]).toMatchObject({ direction: "ahead", remote: "0.41.0", local: "0.40.0" });
+  });
+
+  it("lists target-only packages as extra (they would be removed)", () => {
+    const drift = describePackageDrift(local, [
+      { name: "pi-web-access", range: "^0.40.0" },
+      { name: "pi-subagents", range: "^0.78.0" },
+      { name: "pi-rewind", range: "^0.5.0" },
+    ]);
+    expect(drift.extra).toEqual(["pi-rewind"]);
+  });
+
+  it("agrees with planMirror: everything it lists is something the apply would change", () => {
+    // The button's promise is "what the banner lists is what clicking does".
+    const installed = [
+      { name: "pi-web-access", range: "^0.35.0" },
+      { name: "pi-rewind", range: "^0.5.0" },
+    ];
+    const drift = describePackageDrift(local, installed);
+    const plan = planMirror(local, installed);
+    expect(plan.install.map((s) => s.name).sort()).toEqual(
+      drift.entries.map((e) => e.name).sort(),
+    );
+    expect(plan.remove.sort()).toEqual([...drift.extra].sort());
+  });
+});
+
+describe("probeRemotePackages (只读)", () => {
+  it("reads the manifest and parses dependencies, touching nothing", async () => {
+    const calls: Array<{ command: string; timeoutMs?: number }> = [];
+    const run = async (options: { command: string; timeoutMs?: number }) => {
+      calls.push(options);
+      return { ok: true, code: 0, stdout: '{"dependencies":{"pi-rewind":"^0.5.0"}}', stderr: "" };
+    };
+    const result = await probeRemotePackages(run, { agentHome: "/srv/pi" });
+    expect(result.ok).toBe(true);
+    expect(result.packages).toEqual([{ name: "pi-rewind", range: "^0.5.0" }]);
+    expect(calls[0]!.command).toBe('cat "/srv/pi/npm/package.json" 2>/dev/null || true');
+  });
+
+  it("defaults to the $HOME layout the remote shell expands", async () => {
+    let command = "";
+    const run = async (options: { command: string }) => {
+      command = options.command;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    };
+    await probeRemotePackages(run);
+    expect(command).toContain('"$HOME/.pi/agent/npm/package.json"');
+  });
+
+  it("reports a transport failure as ok:false rather than an empty list", async () => {
+    const run = async () => ({ ok: false, code: 1, stdout: "", stderr: "", error: "no route to host" });
+    const result = await probeRemotePackages(run);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("no route");
+  });
+});

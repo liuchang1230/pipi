@@ -16,10 +16,15 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   OFFICIAL_AGENT_PACKAGES,
+  OWN_SUBAGENT_DISABLED_FEATURES,
   SUBAGENT_ROLES,
   buildOfficialPackagesClause,
   ensureOfficialPackages,
   ensureSubagentModel,
+  ensureSubagentToolSurface,
+  mergeSubagentDisabledFeatures,
+  installOfficialPackagesViaExec,
+  interactiveShellCommand,
   mergePackageSources,
   mergeSubagentOverrides,
 } from "../pi-settings";
@@ -48,8 +53,17 @@ describe("mergePackageSources", () => {
     expect(settings).toEqual({ theme: "dark", packages: [...OFFICIAL_AGENT_PACKAGES] });
   });
 
-  it("keeps what the user already had, in their order, and adds nothing twice", () => {
+  it("keeps what the user already had, in their order, and adds only the missing official package", () => {
+    // The user already has one of the two official packages: the merge adds the
+    // missing one after THEIR entries and never re-adds what is there.
     const mine = ["npm:pi-rewind@0.5.0", "npm:pi-subagents"];
+    const { settings, added } = mergePackageSources({ packages: mine }, OFFICIAL_AGENT_PACKAGES);
+    expect(added).toEqual(["npm:pi-web-access"]);
+    expect(settings.packages).toEqual([...mine, "npm:pi-web-access"]);
+  });
+
+  it("adds nothing when every official package is already listed", () => {
+    const mine = ["npm:pi-rewind@0.5.0", ...OFFICIAL_AGENT_PACKAGES];
     const { settings, added } = mergePackageSources({ packages: mine }, OFFICIAL_AGENT_PACKAGES);
     expect(added).toEqual([]);
     expect(settings.packages).toEqual(mine);
@@ -116,20 +130,78 @@ describe("ensureOfficialPackages", () => {
   });
 });
 
-describe("buildOfficialPackagesClause (remote install trailer)", () => {
-  it("installs only when the package is missing, only if pi exists, and never fails", () => {
+describe("buildOfficialPackagesClause (remote install half)", () => {
+  it("installs only when the package is missing, and never fails the script carrying it", () => {
     const clause = buildOfficialPackagesClause();
     for (const source of OFFICIAL_AGENT_PACKAGES) {
       const name = source.replace(/^npm:/, "");
       expect(clause).toContain(`test -d $HOME/.pi/agent/npm/node_modules/${name}`);
-      expect(clause).toContain(`pi install ${source}`);
+      // The install runs INSIDE an interactive shell, as one single-quoted
+      // command: that is where pi AND its node live for an nvm/asdf install
+      // (ADR 0018 补记 — invoking a resolved absolute pi path dies with
+      // `/usr/bin/env: 'node': No such file or directory`).
+      expect(clause).toContain(`bash -ic 'PI_CODING_AGENT_DIR=$HOME/.pi/agent pi install ${source}'`);
     }
-    expect(clause).toContain("command -v pi");
-    // The clause rides an install payload that is quote-sensitive and must be
-    // unable to fail the sync that carries it.
-    expect(clause).not.toMatch(/['"]/);
-    expect(clause).toMatch(/\|\| true \)/);
+    // The npmmirror retry is the user-package mirror's own fallback (China
+    // networks time out on the official registry for hours).
+    expect(clause).toContain("--registry=https://registry.npmmirror.com");
+    // Every clause ends in `|| true`: a registry failure, or a machine with no
+    // pi at all, must not abort the apply script the clause rides on.
+    expect(clause.match(/\|\| true \)/g)).toHaveLength(OFFICIAL_AGENT_PACKAGES.length);
     expect(clause.trim().split("\n")).toHaveLength(OFFICIAL_AGENT_PACKAGES.length);
+  });
+
+  it("invokes pi ONLY through the interactive shell — never a bare or absolute-path call", () => {
+    const clause = buildOfficialPackagesClause();
+    // Measured failure this pins: `"$P" install …` with P resolved to
+    // ~/.nvm/.../bin/pi still exits 127, because the shim is
+    // `#!/usr/bin/env node` and node is on the same interactive-only PATH.
+    const prefixes = clause.split("pi install").slice(0, -1);
+    expect(prefixes).toHaveLength(OFFICIAL_AGENT_PACKAGES.length * 2); // direct + npmmirror retry
+    for (const prefix of prefixes) {
+      expect(prefix.endsWith("bash -ic 'PI_CODING_AGENT_DIR=$HOME/.pi/agent ")).toBe(true);
+    }
+  });
+
+  it("keeps the inner command free of single quotes (it is single-quoted)", () => {
+    // interactiveShellCommand wraps the command in `'…'`, so a `'` inside would
+    // break the script. Two quotes per package = the pair of open/close pairs.
+    const clause = buildOfficialPackagesClause();
+    expect(clause.match(/'/g)).toHaveLength(OFFICIAL_AGENT_PACKAGES.length * 4);
+  });
+
+  it("interactiveShellCommand wraps one command in a sourcing shell", () => {
+    expect(interactiveShellCommand("pi install npm:x")).toBe("bash -ic 'pi install npm:x'");
+  });
+
+  it("runs the clause over `sh -s` stdin, never on argv", async () => {
+    // Regression class this pins: content on argv hits Windows' 32,767-char
+    // CreateProcess limit and spawn throws ENAMETOOLONG *synchronously*.
+    const calls: Array<{ command: string; stdin?: string; timeoutMs?: number }> = [];
+    const run = async (options: { command: string; stdin?: string; timeoutMs?: number }) => {
+      calls.push(options);
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    };
+    const result = await installOfficialPackagesViaExec(run, { agentHome: "/srv/pi", timeoutMs: 1000 });
+    expect(result.ok).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.command).toBe("sh -s");
+    expect(calls[0]!.command.length).toBeLessThan(64);
+    expect(calls[0]!.stdin).toContain("test -d /srv/pi/npm/node_modules/pi-subagents");
+    expect(calls[0]!.timeoutMs).toBe(1000);
+  });
+
+  it("reports a failed install instead of throwing (the caller is a connect flow)", async () => {
+    const run = async () => ({ ok: false, code: 1, stdout: "", stderr: "registry down", error: "exit 1" });
+    const result = await installOfficialPackagesViaExec(run);
+    expect(result).toEqual({ ok: false, error: "exit 1" });
+  });
+
+  it("ensures both collaboration packages by name (ADR 0013 + ADR 0018)", () => {
+    // The list is data so the local merge and the remote install halves cannot
+    // drift; pin the names, because a deletion here silently removes a capability
+    // the shipped text and the 保守档 instructions assume exists.
+    expect([...OFFICIAL_AGENT_PACKAGES]).toEqual(["npm:pi-subagents", "npm:pi-web-access"]);
   });
 
   it("follows an agentDir override", () => {
@@ -234,5 +306,58 @@ describe("ensureSubagentModel", () => {
     writeFileSync(join(home, "settings.json"), "{ not json", "utf8");
     expect(ensureSubagentModel({ provider: "sf", model: "m1" }, home)).toBe(false);
     expect(existsSync(join(home, "settings.json"))).toBe(false);
+  });
+});
+
+describe("mergeSubagentDisabledFeatures (子代理工具面开关，ADR 0019 决策 3)", () => {
+  it("writes our feature list when the key is absent, and is idempotent", () => {
+    const first = mergeSubagentDisabledFeatures({ theme: "dark" }, true);
+    expect(first.changed).toBe(true);
+    expect(first.settings).toEqual({ theme: "dark", subagents: { disabledFeatures: [...OWN_SUBAGENT_DISABLED_FEATURES] } });
+    expect(mergeSubagentDisabledFeatures(first.settings, true).changed).toBe(false);
+  });
+
+  it("never touches a disabledFeatures list the user wrote themselves", () => {
+    // Even a superset of ours is theirs: adding `watchdog` means they thought
+    // about it, and silently rewriting it would be us removing a safety feature.
+    const mine = { subagents: { disabledFeatures: ["panes", "watchdog"] } };
+    expect(mergeSubagentDisabledFeatures(mine, true)).toEqual({ settings: mine, changed: false });
+    expect(mergeSubagentDisabledFeatures(mine, false)).toEqual({ settings: mine, changed: false });
+  });
+
+  it("clearing removes only our own key and prunes the empty container", () => {
+    const on = mergeSubagentDisabledFeatures({}, true).settings;
+    const off = mergeSubagentDisabledFeatures(on, false);
+    expect(off.changed).toBe(true);
+    expect(off.settings).toEqual({});
+    // Clearing when there is nothing of ours to clear is a no-op.
+    expect(mergeSubagentDisabledFeatures({ subagents: { defaultModel: "x" } }, false).changed).toBe(false);
+  });
+
+  it("preserves every other subagents key — the model pin lives in the same object", () => {
+    const settings = {
+      subagents: {
+        defaultModel: "provider/model",
+        agentOverrides: { oracle: { model: "x" } },
+        disabledFeatures: ["panes"],
+      },
+    };
+    const next = mergeSubagentDisabledFeatures(settings, true).settings;
+    expect((next.subagents as Record<string, unknown>).defaultModel).toBe("provider/model");
+    expect((next.subagents as Record<string, unknown>).agentOverrides).toEqual({ oracle: { model: "x" } });
+  });
+
+  it("does not fight a non-object subagents value", () => {
+    const odd = { subagents: "nope" };
+    expect(mergeSubagentDisabledFeatures(odd, true)).toEqual({ settings: odd, changed: false });
+  });
+
+  it("is a file-level no-op when it is already in the desired state", () => {
+    const home = tempHome();
+    expect(ensureSubagentToolSurface(true, home)).toBe(true);
+    expect(readSettings(home)).toMatchObject({ subagents: { disabledFeatures: [...OWN_SUBAGENT_DISABLED_FEATURES] } });
+    expect(ensureSubagentToolSurface(true, home)).toBe(false);
+    expect(ensureSubagentToolSurface(false, home)).toBe(true);
+    expect(readSettings(home)).toEqual({});
   });
 });

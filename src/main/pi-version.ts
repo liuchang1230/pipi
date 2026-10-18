@@ -210,14 +210,18 @@ export function clearProbeCache(): void {
  * 失败抛 phase="verify" 的错误，并按今天的语义把安装日志带回去。
  */
 export async function align(port: PiPort, pin: string): Promise<PiAlignResult> {
+  // 一动手就丢掉探测缓存：这条命令已经在改目标机了，缓存里那份「安装前的事实」
+  // （尤其是一次失败的 `absent`）从这一刻起就不算数。放在 run **之前**而不是之后：
+  // **失败的安装也算动了手**——真实的下一步是用户拿着官方安装器那一行命令去服务器
+  // 上跑，再回到 app；如果失败的尝试不清缓存，那条 6 小时前的 `absent` 会一直挡住
+  // 刚装好的 pi（实测）。
+  invalidate(port.key);
   const install = await port.run({
     command: loginShell(targetPiCommand(port.target, buildRemoteAlignCommand(pin, true))),
     timeoutMs: ALIGN_TIMEOUT_MS,
   });
   const output = install.stdout;
   if (!install.ok) throw toError("install", install, output);
-  // 装完的这一刻缓存就已经过期了，验证成不成功都一样。
-  invalidate(port.key);
   const verified = await rawProbe(port);
   if (!verified.ok) throw toError("verify", verified, output);
   return { output, version: pickVersionFromOutput(verified.stdout) };

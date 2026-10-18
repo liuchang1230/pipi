@@ -3,6 +3,10 @@ import type { ModelEditorSpec, ProviderEditorConfig } from "../shared/model-conf
 import type { ApprovalSettings } from "../shared/approval";
 import type { PiDrift } from "../shared/pi-drift";
 import type { TreePageRequest, TreePageResult } from "../shared/session-page";
+import type { WebSearchStatus } from "../shared/search-presets";
+import type { ControlSignal } from "../shared/extension-ui";
+import type { SubagentToolsSettings } from "../shared/subagent-tools";
+import type { CapabilityReport } from "../shared/capabilities";
 
 export interface FileReadResult {
   content: string;
@@ -231,6 +235,14 @@ const api = {
   /** RPC chat: answer an extension UI dialog ({value} | {confirmed} | {cancelled}). */
   rpcUiResponse: (id: string, response: Record<string, unknown>): Promise<boolean> =>
     ipcRenderer.invoke("tab:rpc-ui-response", id, response),
+  /** 我们自己的扩展发来的控制信号（main/extension-ui.ts 消化 CONTROL_STATUS_KEY 后
+   *  发出的）。与 pi 的协议帧分频道，免得两份语义混在 tab:rpc-event 上。 */
+  onControl: (id: string, callback: (control: ControlSignal) => void): (() => void) => {
+    const channel = `tab:control:${id}`;
+    const handler = (_e: Electron.IpcRendererEvent, control: ControlSignal) => callback(control);
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
+  },
   /**
    * Extension UI surface (setStatus / setWidget / setTitle): the authoritative
    * state lives in main, so a tab's surface is PULLED once when the renderer
@@ -256,6 +268,9 @@ const api = {
     checkTarget: (tabId: string): Promise<{ target: { kind: "ssh" | "wsl"; label: string }; current: string | null; hasUpdate: boolean; drift: PiDrift; error?: string }> =>
       ipcRenderer.invoke("update:check-target", tabId),
     runTarget: (tabId: string): Promise<{ ok: boolean; output: string; error?: string }> => ipcRenderer.invoke("update:run-target", tabId),
+    /** 目标机扩展包同步到本机已装版本（ADR 0019）。 */
+    syncPackagesTarget: (tabId: string): Promise<{ ok: boolean; output: string; error?: string }> =>
+      ipcRenderer.invoke("packages:sync-target", tabId),
     getExtensionSynced: (): Promise<{ files: string[] }> => ipcRenderer.invoke("update:extensions-synced"),
   },
   /** pi agent: main streams begin/progress/result; renderer shows the
@@ -321,6 +336,12 @@ const api = {
   theme: {
     setMode: (mode: "dark" | "light"): Promise<boolean> =>
       ipcRenderer.invoke("theme:set-mode", mode),
+  },
+  /** Write text to the system clipboard on a program's behalf (OSC 52 from a
+   *  terminal program). Main owns it because the renderer's async clipboard
+   *  API needs document focus. */
+  clipboard: {
+    writeText: (text: string): Promise<boolean> => ipcRenderer.invoke("clipboard:write", text),
   },
   onWorkbenchCommand: (callback: (command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => void): (() => void) => {
     const handler = (_e: Electron.IpcRendererEvent, command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => callback(command);
@@ -400,8 +421,26 @@ const api = {
   settings: {
     get: (): Promise<{ autoFollow: { enabled: boolean; followReads: boolean }; subagents?: { provider?: string; model: string } | null; onboarding?: { seenAt?: number; completedAt?: number }; approval: ApprovalSettings }> =>
       ipcRenderer.invoke("settings:get"),
-    set: (patch: { autoFollow?: { enabled?: boolean; followReads?: boolean }; subagents?: { provider?: string; model: string } | null; onboarding?: { seenAt?: number; completedAt?: number }; approval?: Partial<ApprovalSettings> }): Promise<{ autoFollow: { enabled: boolean; followReads: boolean }; subagents?: { provider?: string; model: string } | null; onboarding?: { seenAt?: number; completedAt?: number }; approval: ApprovalSettings }> =>
+    set: (patch: { autoFollow?: { enabled?: boolean; followReads?: boolean }; subagents?: { provider?: string; model: string } | null; onboarding?: { seenAt?: number; completedAt?: number }; approval?: Partial<ApprovalSettings>; subagentTools?: Partial<SubagentToolsSettings>; packageMirror?: { enabled?: boolean } }): Promise<{ autoFollow: { enabled: boolean; followReads: boolean }; subagents?: { provider?: string; model: string } | null; onboarding?: { seenAt?: number; completedAt?: number }; approval: ApprovalSettings; subagentTools?: SubagentToolsSettings }> =>
       ipcRenderer.invoke("settings:set", patch),
+  },
+
+  /** 联网搜索（ADR 0018）：状态查询与预设应用。Key 值只进不出。 */
+  webSearch: {
+    get: (): Promise<WebSearchStatus> => ipcRenderer.invoke("websearch:get"),
+    applyPreset: (input: { key: string; apiKey?: string }): Promise<WebSearchStatus> =>
+      ipcRenderer.invoke("websearch:applyPreset", input),
+    /** 手动推送本机 web-search.json 到 WSL/远程（合并规则与连接时同源）。 */
+    pushToTarget: (
+      input: { kind: "wsl"; distro: string } | { kind: "remote"; remote: RemoteTarget },
+    ): Promise<{ ok: boolean; error?: string; file?: string; changed?: boolean }> => ipcRenderer.invoke("websearch:push-target", input),
+  },
+
+  /** 能力体检：读该 target 的 agent 目录（清单 / 模型 / 搜索）并折成报表。
+   *  传 tabId 时按那个标签的目标读，不传则跟活动标签。 */
+  capabilities: {
+    inspect: (ref?: string | { tabId?: string; remote?: unknown; wsl?: unknown }): Promise<CapabilityReport> =>
+      ipcRenderer.invoke("capabilities:inspect", ref),
   },
 
   project: {
@@ -462,8 +501,8 @@ const api = {
     },
     delete: (path: string, target?: IpcTargetRef): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke("session:delete", { path, ...targetPayload(target) }),
-    rename: (path: string, name: string): Promise<{ ok: boolean; error?: string }> =>
-      ipcRenderer.invoke("session:rename", path, name),
+    rename: (path: string, name: string, target?: IpcTargetRef): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke("session:rename", path, name, targetPayload(target)),
     onRemoteUpdated: (callback: (payload: { tabId?: string; remoteKey?: string; remoteCwd: string; sessions: SessionListItem[]; hydratedCount?: number; totalCount?: number }) => void): (() => void) => {
       const handler = (_e: Electron.IpcRendererEvent, payload: { tabId?: string; remoteKey?: string; remoteCwd: string; sessions: SessionListItem[]; hydratedCount?: number; totalCount?: number }) => callback(payload);
       ipcRenderer.on("session:remote-updated", handler);
