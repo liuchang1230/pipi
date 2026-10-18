@@ -53,3 +53,11 @@ Status: **accepted**（2026-10-05）
 - **只动远程的 pi 包目录**（`pi install/remove`）：settings/auth/skills 永不过境；供应链责任转移给用户本人（他装的包、他选的版本、他开的开关）。
 
 实现：`src/main/package-mirror.ts`（probe → planMirror 纯函数 → apply 脚本 + PIPI_MIRROR_DONE 哨兵），CommandRunner 缝绑三种传输（key-auth ssh / ssh2 密码 exec / 本机验证）；幂等空跑；失败不重试，下次连接重算。
+
+## 修订（2026-10-15）：搜索 Key 过境 —— 凭证不过境的唯一例外
+
+用户拍板「远端也要开箱即搜」（ADR 0018 决策 3），于是本 ADR 修订里那条「settings/auth/skills 永不过境」多一个例外：`web-search.json` 里**由 app 预设写入的那几个键**（provider 两个键 + 预设的 Key 字段）会随连接同步到远程/WSL。
+
+- **这不是普遍许可**：`auth.json` 仍永不过境；例外只覆盖这一份「用户自己在 pipi 的「联网搜索」区段里配的」搜索 Key，且只在用户显式连那台机器时写下去（`src/main/search-config-sync.ts`，每目标一份摘要门；本地没有的键不删目标机的）。
+- **语义**：本地是这份配置的镜像源（用户在哪台机器上配就在哪台），但**只镜像受管键**——`workflow`、`fetch`、别的渠道的 Key 一律留在目标机。
+- **不追新姿态不变**：这条通路不查 registry、不升级 pi-web-access 的版本，只搬键值。

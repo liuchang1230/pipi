@@ -53,3 +53,14 @@ Superseded in part by `docs/adr/0009-no-chase-latest.md`（同日）：本 ADR �
 - **诚实缺口 1**：本机 bundled 那条链（`checkPiUpdate` 真正填 `drift` / `terminalDrift` 的那几行）只有类型检查与纯分类器测试覆盖，**没有端到端测试** —— `checkPiUpdate` 一直没有测试（它要 mock 网络 + spawn + 扩展解析），本次没有为了测试去造一个只为测试而存在的 seam。远程侧的探测失败分类有测试（`remoteProbeOutcome` 导出，同 `remoteProbeFailureText` 的先例）。
 - **诚实缺口 2**：WSL 的 PATH 泄漏（`bash -ic` 里 `/mnt/c/...npm/pi` 可能先于 distro 自己的 pi 被找到）**不在本切片**，它同时影响探测与执行，得在 exec/run 那一层一次性解决（已在 `docs/diagnosis/2026-10-05.md` 记录）。
 - **与决策 36 的关系**：本切片**一个字都没改**「追最新」的行为 —— 本机仍建议升级到 npm latest，远程仍然只在对齐时换成契约版本。漂移状态是后续那两个改动（D：删掉三条追最新的路径；C：本机也跑捆绑 pi）**能够被讨论**的前提。
+
+## 补记（2026-10-13）
+
+- **决策 8 的执行方式被 ADR 0015 改了**：`absent` / `unrunnable` 不再走
+  `showToast(..., { failure: true })`，也**不再进 FailureCenter**，而是**只**给
+  「横幅 / 聊天页通知条 + 一键安装或重装」（`isPiDriftActionable` 是那个入口的判据）。
+  原因：那条 toast 路径把中文文案交给 `classifyError`，兜底成 `internal`，于是用户读
+  到「这是客户端内部错误」；而 `hasUpdate` 为 false 又让横幅不出现 —— 两种状态成了
+  死路。而修好入口之后，同一件事同时占「顶部通知条 + 底部退出条 + 右下失败面板」
+  又反过来变成噪音（实测反馈），所以最终收敛为一个面。语义本身（六态、`unknown`
+  不猜、漂移不是失败）不变；FailureCenter 只留给没探明的真实失败。

@@ -85,3 +85,27 @@ Status: **accepted**（2026-10-05）
 | Electron 36.9.5 | Node 22.19.0（**边界相等**，但已过 Electron 真环境端到端验证） |
 
 验证记录：变更日志逐版审阅（0.86.0→1.0.4，破坏面全部在 SDK 内部/自定义 provider 层，扩展表面与 RPC 均未破坏）；全量测试 1342 passed；`scripts/chat-sdk-smoke.mjs` PASS（真 Electron + SDK worker + 真 prompt 往返）。1.0.1 起 npm 包移除 `npm-shrinkwrap.json`，0.85.0「外层空壳/嵌套真身」的安装残缺形态不再出现（`docs/diagnosis/` 2026-10-06 的手工补 `pi-server` 记录随之作废）。后续每次升 pin 仍按决策 37 的清单：engines 对 Electron Node、Electron 真环境冒烟、RPC/SDK 面核对。
+
+## 修订（2026-10-17）：pin 1.0.4 → 1.3.0
+
+用户明确指示（「pi 自身能力不错，那就按你的做」）。上表事实随之更新：
+
+| 事实 | 值 |
+|---|---|
+| app 自带 pi | **1.3.0** |
+| 它的 `engines` | `node >= 22.19.0`（与 1.0.4 相同，Electron 36.9.5 的 Node 22.19.0 仍落在边界上） |
+| 内部依赖 | 1.3.0 起 `@earendil-works/pi-*` 改为**精确锁版**（远端安装不再可能混版本）；`@earendil-works/chord` 依赖被移除 |
+
+验证记录（逐面，不是"跑通了"）：
+
+- **RPC**：`dist/modes/rpc/*.js` 在 1.0.4 → 1.2.0 → 1.3.0 三个版本间**逐字节相同**；`rpc.md`/`rpc-commands.md`/`rpc-extension-ui.md` 零差异。真机探针（bundled CLI + 用户 agent 目录副本）`get_state`/`get_session_stats`/`get_messages` 响应同形。
+- **扩展面**：`core/extensions/types.d.ts` 只有加法（`durationMs`、`outputPad`、`reachesTools`、namespace `aliases`、`agent_settled.aborted`、`nestedCalls`、assistant `thinkingLevel`），唯一破坏面是 `before_agent_start` 变 union（`messageType: "user" | "custom"`）——**我们六个扩展没有一个挂 `before_agent_start`**，不受影响。六个扩展在 1.2.0 与 1.3.0 下都正常加载（`get_commands` 列出 `pipi-context-guard`/`pipi-model-sync`/`pipi-tree-nav`，stderr 零错误）。
+- **守卫的运行时导出**：`DEFAULT_COMPACTION_SETTINGS`/`estimateTokens`/`convertToLlm`/`serializeConversation`/`getAgentDir` 仍在；`compaction/compaction.js`（`estimateTokens`）与 `compaction/index.js` 逐字节相同。唯一行为变化是 `serializeConversation` **不再输出 thinking 块**（摘要输入变小，方向正确）。
+- **主题**：1.2.0 起启动加载的主题也过严格 schema（多一个顶层键或 `colors` 键即 invalid）。我们写盘的三个主题（含用户自建 `light-user-blue.json`）用 pi 自己的 `validateThemeJson` 全部通过；主题 `$schema` 已换成 `https://pi.dev/schemas/theme.schema.json`，并由 `src/shared/__tests__/terminal-theme-schema.test.ts` 直接调上游校验器钉住。
+- **会话格式**：`core/session-manager.js` 与 `compaction/index.js` 逐字节相同，`CURRENT_SESSION_VERSION` 未变；1.0.4 写的会话 1.3.0 照读。
+- **配置/模型**：我们只写 `theme`、`packages`、`subagents.agentOverrides.*`、`models.json`、`auth.json`。`settings.json` 未被严格校验（`settings-schema.js` 只用于发布）；`models.json` 校验 1.0.4 就有，schema 搬到 `pi-ai` 后行为一致；`--list-models` 在同一 agent 目录下与本机 1.0.4 输出**逐字节相同**。
+- **类型/测试**：`npm run typecheck` 干净；`npm test` **1811 passed | 19 skipped**（新增主题 schema 测试 5 例）。
+
+不在本次范围（记录在案，避免下次重新发现）：1.2.0 的 `PI_CLIPBOARD_OSC52`、OSC 7501 程序状态、1.1.0 的 `--tools +name/-name` 都是**可选新增能力**，我们没有采用；`agent_settled.aborted` 与 `tool_execution_end.durationMs` 是更权威的新事实源，仍未接（停止标签仍用自推的 `abortResolved`/`turnCancelled`）。
+
+顺带记录：同月评估过用 oh-my-pi（OMP）替换引擎，A/B 结论是**不换**（pass 率饱和、无能力证据），见 `docs/diagnosis/2026-10-17-omp-vs-pi-capability.md`。

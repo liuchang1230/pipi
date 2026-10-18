@@ -18,6 +18,7 @@
 
 **新增代码违反下列任一规则，在评审里按 bug 处理。** 每条都对应一次真实故障，证据在 `docs/diagnosis/`。
 
+- **改会话名 = 追加 `session_info`，不得重写会话文件；开着的会话必须交给 pi**：会话 JSONL 是 append-only 日志，pi 会一边跑一边追加 —— 任何「读全文件 → 改一行 → 写回」都会把读与写之间 pi 写的条目清零（旧实现正是这样）。名字只能像 `SessionManager.appendSessionInfo` 那样追加一条 `{type:"session_info", id, parentId, timestamp, name}`，且 `parentId` 必须是**真实最后一条树条目的 id**（pi 用 parentId 回走重建对话，悬挂的 parent 会让恢复后的会话几乎是空的；文件头里的 session id 不是树位置，拿它当 parent 就是这个 bug）。会话正开在标签上时**连追加也不许做**：走 pi 的 `set_session_name`（`/name` 的路），由文件的所有者自己写。守住：`src/main/__tests__/session-rename.test.ts`（真 pi oracle：改名后名字变、消息数不变；悬挂 parent 的对照组变 0）。来由：`docs/architecture-decisions.md`（2026-10-17）。
 - 点击会话 → 中间页显示的路径上，主进程不允许出现同步全量 JSONL 解析（会阻塞全部 IPC，包括终端流）。一切会话列表读取必须走 SessionIndex（异步 + 缓存 + 增量）。
 - 点击路径上主进程不允许出现同步子进程 spawn（`where.exe` / `node --version` / `pi --version` 各阻塞 0.03-1.2s）：检测结果（pi 路径 / node 是否安装 / pi 是否可用）必须在启动时预热并缓存（`localPi.warm()` / 检测缓存），会话文件标题只做首尾 64KB 范围读取。
 - 渲染层任何跨面板数据必须放在 store，不得重新放回 App 的本地 useState；App 保持为组合壳 + 事件编排。

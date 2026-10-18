@@ -28,7 +28,7 @@ Status: **accepted**（2026-10-11）。补充 `docs/adr/0009-no-chase-latest.md`
 - **保住了什么**：越窗从"必然后果"变成"只在两种边界下可能"（见下）；溢出恢复从"永久损坏会话"变成"一定有摘要 + 一定有兜底"。用户可自救：`/pipi-context-guard`（状态）、`off|on`、`PIPI_CONTEXT_GUARD_DEBUG=<path>`（远端排障的数字）。
 - **残留越窗带**：下限带内（1M = 2%、393k = 4.2%、128k = 12.8% 窗口）仍可能 400；再往上抬下限就能消掉，代价是回答更短。这是**明知的取舍**，不是遗漏。
 - **估算的边界**：base64/十六进制这类"字符看着像 4/token、实际更密"的载荷（视觉模型内联图片是典型）会被低估。15% 余量覆盖实测方差，不覆盖这种极端。
-- **值导出带来一个版本依赖**：扩展运行时 `import` pi 的 `DEFAULT_COMPACTION_SETTINGS`/`estimateTokens`/`convertToLlm`/`serializeConversation`/`getAgentDir`（另几个 shipped 扩展只做 type-only import，运行时零依赖）。本仓库 pin 1.0.4；远端版本未对齐时扩展会**加载失败 = 静默失去守卫**（有告警，但没人会看）。对齐流程在 `pi-version.ts`。若将来要消掉这条依赖，做法是 namespace import + 逐项兜底，代价是多一份退化实现。
+- **值导出带来一个版本依赖**：扩展运行时 `import` pi 的 `DEFAULT_COMPACTION_SETTINGS`/`estimateTokens`/`convertToLlm`/`serializeConversation`/`getAgentDir`（另几个 shipped 扩展只做 type-only import，运行时零依赖）。本仓库 pin 1.3.0（2026-10-17 起；此前 1.0.4，五个导出在两个版本里都在）；远端版本未对齐时扩展会**加载失败 = 静默失去守卫**（有告警，但没人会看）。对齐流程在 `pi-version.ts`。若将来要消掉这条依赖，做法是 namespace import + 逐项兜底，代价是多一份退化实现。
 - **没有 UI**：用户看不到"守卫挡了多少"。数字只在 debug 日志与 `/pipi-context-guard` 里。要暴露到聊天页（例如"输出预算被压到 X"）得走既有的事件通道，本次没做。
 - **坏数字的源头还在**：远端那台 `~/.pi/agent/models.json` 的 `maxTokens: 163840`（本机 grep 为 0）没定位；夹取会兜住它，但它是这类事故的输入。相关的还有 `src/main/specs-lookup.ts`——它用 OpenRouter 公共目录按 id 后缀匹配写 `contextWindow/maxTokens`，属于"猜出来的数字"，写入校验（拒绝 `maxTokens > contextWindow`、标注出处）是另一拍。
 - **验证**：A/B 真机（`PIPI_CONTEXT_GUARD=off`，窗口临时 80,000，5 轮推到 ~60k）全程 0 个 400，夹取按预期生效（`18632→16384`）、pi 自己的阈值线触发、我们的摘要 `chunks=1 parts=1 failures=0`、压缩后 `stop=stop`；本轮改完复跑冒烟仍加载并生效（`est=11648 pessimistic=13395 room=1003723 requested=131072 next=131072 → 放行`）；`context-guard-extension.test.ts` 21 例（不变式扫描、事故算术、触发线/下限金标、分块上限、分发契约：与磁盘源码逐字一致 + 命令名 + 四个挂钩点 + `notify` 必须 await + 每个 `catch` 必须留痕）；全量 1498 passed | 4 skipped，node/web `typecheck` 干净。
@@ -44,3 +44,39 @@ Status: **accepted**（2026-10-11）。补充 `docs/adr/0009-no-chase-latest.md`
 - **配套（不在本 ADR 范围内但同因）**：`extension_error` 不再被渲染层当成"模型失败"（写 `lastError` + `turn.phase="failed"` 会让一轮正常回答画成失败），改走 `failureStore`；重试横幅不再叫「模型错误」（`src/shared/retry-message.ts`）。
 
 **验证（2026-10-12）**：`context-guard-runtime.test.ts` 4 例（void notify 不许 reject、夹取必须生效、notify 抛异常不许 reject、无需夹取时原样放行）+ `context-guard-extension.test.ts` 的源码顺序契约与 `windowFromOverflowError`/`findOutputBudget` 金标（含用事故数字重放的算术：配置 1,310,720 时放行 393,216，换成 1,048,576 后夹到 171,850 且 `728,613 + 171,850 ≤ 1,048,576`）；全量 1522 passed | 4 skipped，node/web `typecheck` 干净。会话树的真机回归（打包版 + CDP）见 `docs/diagnosis/2026-10-12.md` §四。
+
+## 更新（2026-10-16）：图片不能按文本计价，触发要双信号，压缩只在空闲时
+
+事故形状与上一版都不同（诊断与三方可对账的现场数字：`docs/diagnosis/2026-10-16-context-guard-image-payload.md`）。
+
+- **新增契约一：请求体估算「文本按文本、图片按图片」。** 用户在会话里用 `read` 读了两张 4K 截图，工具结果是
+  2,829,984 + 4,251,384 字符的 base64（`type:"image"`）。旧的 `estimateTextTokens(JSON.stringify(payload))`
+  把它们按 0.25 token/字符 算成 **1,977,824**（×1.15 = 2,274,498），而**真实上下文只有 255,456（窗口的 24%）**。
+  现在走 `estimatePayload()`：`JSON.stringify` 的 replacer（`this` = 持有该值的对象，看得见 `mimeType`/`media_type`
+  兄弟字段）把图片数据换成占位符，按 `IMAGE_TOKENS = 1,200` 计价——**取 pi 自己的口径**（`ESTIMATED_IMAGE_CHARS
+  4800 / 4`），理由就是两套数（请求体估算 / 会话投影）本来就要能对账。四种 wire 形状（pi 内容块、Anthropic
+  `source.media_type`、OpenAI `data:image/` URL、Gemini `inlineData`）都认；**没有 mime 兄弟字段的长 base64 不享受
+  图片价**（宁保守，不把可能的文本算漏）。取舍写在常量注释里：若某网关真把 base64 当文本，这里会低估，兜底是
+  `clampPromptEstimate` 的校准与 `CLAMP_SAFETY`。
+- **新增契约二：压缩触发必须两个口径都越线。** `byEstimate`（估算口径，含校准）**且** `byHonest =
+  max(usage.tokens, piTokens) >= trigger`（诚实口径 = pi 的 usage／会话投影）。理由是这次事故的判定行里就同时
+  印着 `calibrated=1443726`（虚高）与 `piTokens=255456`（诚实）：**估算可以因为请求体的形状虚高，诚实口径不会**
+  ——「估算虚高」这一类假阳性（2026-10-13 的 2.11×、这次的图片）从此不可能单凭估算触发。代价（写在诊断里）：
+  若某上游低报 usage，守卫会压得更晚；这是刻意偏向「晚压」而不是「早压」。校准系数仍是每模型一个标量，
+  所以它仍会晃，只是不再能单独决定压缩。
+- **新增契约三：只在 `ctx.isIdle()` 时压缩。** pi 的 `session.compact()` 开头是 `await this.abort()`
+  （源码注释：Aborts the current agent operation first），而守卫的 `turn_end` 路径原来没有空闲检查
+  （`agent_end` 有）→ 它能压在一次活回合中间，把正在跑的回答 abort 掉：用户看到的就是 red 的
+  「模型错误：This operation was aborted」（会话文件里两条 `stopReason:"error"` 的时间戳正是压缩前 1.3s / 0.1s）。
+  现在 `maybeCompact()` 自己要求空闲，`turn_end` 早到就让给 `agent_end`。**宁可晚一点压，也不杀用户的回答。**
+- **渲染层配套（不在本 ADR 的扩展范围内但同因）**：pi 对「用户 /compact」与「扩展调 ctx.compact()」用**同一个
+  入口**（`reason: "manual"`），界面照抄就成了「手动触发，上下文约 247k」——用户根本没按过任何东西。现在只有
+  app 自己发过 `/compact`（`manualCompactPendingAt`，15s 自过期）才叫「手动」，否则「自动（上下文守卫）」；
+  并且 `Nothing to compact (session too small)` / `Already compacted` 降级成普通通知条（可「知道了」消掉，
+  带当时的上下文大小），不再当红字「模型错误」弹——它其实什么都没坏，是假触发把它推到了那里。
+
+**验证（2026-10-16）**：`context-guard-extension.test.ts` +5 例纯函数（四种形状的图片都不按字符计、普通长文本
+照旧 CJK 口径、无 mime 的长 base64 不享受图片价）+3 例源码级契约；`context-guard-runtime.test.ts` +4 例
+**真 handler** 回归（24% 不压 / 诚实越线才压 / 非空闲绝不压 / 图片不计 base64）；`chatStore.test.ts` +5 例
+（不误标手动、过期标记不算、两条空压缩降级、真失败照旧红字）。全量 `1782 passed | 19 skipped`，node/web
+`typecheck` 干净。**尚未真机复验**：期望的现场证据与一条命令写在诊断文档 §四。

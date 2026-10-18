@@ -34,3 +34,19 @@ ADR 0005 把「能力层」收编进 app：5 个 `.ts`（44,792 B）作为 `exte
 - **顺带发现，未改**：`extension-sync.ts` 的 `AGENT_HOME` 只认 `homedir()/.pi/agent`，**不认** `PI_CODING_AGENT_DIR`，而 `pi-settings.ts` / `theme-sync.ts` 认。也就是说 app 的扩展/agents 投递永远写用户真实的 `~/.pi/agent`（本次真机验证正是这样暴露出来的：临时 home 里只出现了 settings.json）。这是既有行为，不是本次引入，值得单独一次决策。
 - **验证**：全量 1478 passed | 4 skipped；`typecheck`（node + web）与 `build` 干净；key-auth/WSL 真 Linux e2e（`PIPI_WSL_E2E=1`）4 passed——包含退役（本次新增的两个简报与那个扩展也在真盘上被删）、空目录清理、以及 trailer 子句在真 shell 上执行；空 agent home 真机启动一次（`PI_CODING_AGENT_DIR` 指向空目录）：启动日志 `[packages] ensured: npm:pi-subagents`，该目录出现 `{"packages":["npm:pi-subagents"],"theme":"pipi-light/pipi-dark"}`（两个 app 维护键共处一个文件、互不覆盖），无崩溃；用户的真实 agent home 被正在跑的 dev 实例同步成新状态（`agents/` 只剩 `analyst.md`，`extensions/` 不再有 `pipi-subagent-model.ts`）。
 - **测试改动**：`extension-sync.test.ts`（shipped 清单、退役整棵树 + 空目录、ssh/sftp 断言；顺带修掉两处位置耦合——两段分别按 `RETIRED_FILES[1]` / `RETIRED_FILES[0]` 取条目，清单一长就默默测到另一个文件，现均改为按名字查，其中一处是 WSL 真机 e2e 抓出来的）、`approval-gate.test.ts`（注入完整性：`subagentEnv`/`subagentShellPrefix` 零调用、无任何 `PI_MODEL:` 赋值或 `export PI_MODEL`、`ensureSubagentModel` 只从 index.ts / pi-settings.ts 调）、`ssh-install-script-wsl.test.ts`（tuned 对象改成 `analyst.md`）、`shipped-text-capabilities.test.ts`（契约改写）、`subagent-model.test.ts`（只留设置本身的存取/归一化；env 那组测试随机制一起删）、新增 `pi-settings.test.ts`（18 条：合并语义、幂等、损坏文件不覆盖、非列表值不动、pin 的写/清/剪容器/保留他人键、远程子句形状）。
+
+## 修订（2026-10-15）：官方包清单不止 `pi-subagents`
+
+决策 4 的「只针对 app 自己要用的这一个」被 ADR 0018 收窄取消：`OFFICIAL_AGENT_PACKAGES` 现在是 `["npm:pi-subagents", "npm:pi-web-access"]`。机制一个字没改（本机写记录 → pi 解析 settings 时装；远端/WSL 的 install trailer 由同一份清单 `map` 出来），只是清单变长——`pi-web-access` 带来的 web 搜索是「装上即自动」的能力（不需要授权门槛），正是用户要的「开箱可用」。
+
+`buildOfficialPackagesClause` 的 `test -d` 与「不追新」姿态对两个包一致；SFTP-only 通道装不了包这个缺口也一致（ADR 0018 的诚实缺口 1 记录了它）。
+
+## 修订（2026-10-15，二）：远端那半条通路补齐 + 安装改走交互式 shell
+
+本 ADR 决策 4 的远程/WSL 半条有两处名不副实，2026-10-15 在同一台真机（`crscu@192.168.10.49`）上暴露并修掉，细节见 ADR 0018 的补记：
+
+1. **SFTP/密码通道**：子句只挂在 key-auth install trailer 上，密码服务器（app 走 SFTP）**从不执行**它。事实是 SFTP lease 没有 exec、但 app 有 `runSsh2Command` 这条密码绑定（update-check 早在用），所以 ensure 改为 `installOfficialPackagesViaExec` + 该绑定，每台服务器每进程一次。
+2. **WSL 侧从未有过调用点**：UNC 文件同步装不了包，ADR 里「远端/WSL 都走 trailer」是记录错误。现走 `runWslCommand`（`wslArgv` 已带 ADR 0010 的 PATH 清洗）。
+3. **`command -v pi` 探针看不见 nvm/asdf 安装**：那台机器 `pi` 与它背后的 `node` 都只在 `.bashrc` 的 PATH 上。只解析出 pi 的绝对路径也不够（`#!/usr/bin/env node` → 退出 127），所以安装命令整体改在**交互式 shell** 里跑（`interactiveShellCommand`），与 app 起远端 pi 的方式一致；用户包镜像的脚本同因同修。
+
+真机复验：`pi-subagents` 从 absent 装上 0.78.0（走生产密码绑定），WSL e2e 用「只经 .bashrc 可见的假 pi」证明交互式路径确实被执行。残留：目标机 sshd 若允许 sftp 但拒绝 exec，则仍装不了。
