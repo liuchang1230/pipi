@@ -270,6 +270,8 @@ describe("chatStore streaming assembly", () => {
     expect(failures[0]!.title).toContain("本轮没有完成");
     expect(failures[0]!.cause).toContain("finish_reason");
     expect(failures[0]!.target?.tabId).toBe(T);
+    // 只留档、不弹浮动条：同一条已经画在对话里了（2026-10-21）。
+    expect(failures[0]!.quiet).toBe(true);
   });
 
   it("does not record a user stop as a failure", () => {
@@ -286,6 +288,55 @@ describe("chatStore streaming assembly", () => {
     ]);
     // 「我按了停止」不是失败：系统动作不得伪装成用户动作（也不该污染失败中心）。
     expect(useFailureStore.getState().failures).toHaveLength(0);
+  });
+
+  it("takes the failure record back when pi's own retry succeeds", () => {
+    // 真机 2026-10-19：provider 第一次请求等不到响应头（`Request timed out.`），pi 的
+    // 自动重试第二次成功 —— 回合其实答完了，失败中心却永久留着「本轮没有完成」，
+    // 于是用户看到一条解释不了的失败（“明明没啥问题”）。
+    useFailureStore.getState().clearAll();
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "user", content: [{ type: "text", text: "q" }] } },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_end", message: { role: "assistant", content: [], errorMessage: "Request timed out.", stopReason: "error" } },
+      { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "Request timed out." },
+      // pi 每次重试都重新起一次 agent run：这条 agent_start 不能把待撤回的 id 抹掉
+      // （它是重试，不是「用户提了新问题」）。
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "好了" }], stopReason: "stop" } },
+      { type: "auto_retry_end", success: true, attempt: 1 },
+    ]);
+    expect(useFailureStore.getState().failures).toHaveLength(0);
+  });
+
+  it("keeps the record when the retries are exhausted", () => {
+    // 耗尽重试（success:false）才是真的没完成：那条必须留下。
+    useFailureStore.getState().clearAll();
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_end", message: { role: "assistant", content: [], errorMessage: "Request timed out.", stopReason: "error" } },
+      { type: "auto_retry_start", attempt: 1, maxAttempts: 1, delayMs: 2000, errorMessage: "Request timed out." },
+      { type: "auto_retry_end", success: false, attempt: 1, finalError: "Request timed out." },
+    ]);
+    const failures = useFailureStore.getState().failures;
+    expect(failures).toHaveLength(1);
+    expect(failures[0]!.title).toContain("本轮没有完成");
+    expect(failures[0]!.cause).toBe("Request timed out.");
+  });
+
+  it("records this turn's start/end time for the turn chip (2026-10-20)", () => {
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" } },
+    ]);
+    const assistant = useChatStore.getState().states[T]!.messages.find((m) => m.role === "assistant")!;
+    expect(typeof assistant.startedAt).toBe("number");
+    expect(typeof assistant.endedAt).toBe("number");
+    expect(assistant.endedAt!).toBeGreaterThanOrEqual(assistant.startedAt!);
   });
 
   it("carries errors from historical messages through initMessages", () => {

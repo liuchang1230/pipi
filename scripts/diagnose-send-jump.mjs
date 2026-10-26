@@ -145,6 +145,16 @@ window.__sjStart = () => {
       (document.querySelector(".chat-turn-status")?.textContent ?? "").trim().slice(0, 16),
       document.querySelectorAll(".chat-msg.user").length,
       document.querySelector(".chat-error-banner")?.textContent?.slice(0, 60) ?? "",
+      // [10..13] 几何归因：锚点在**内容坐标**里的绝对位置（scrollTop + 视口内偏移）、
+      // 回合尾部 chip 数、助手消息数、挂载窗口首行（滑动会换人）。B 段的
+      // 「上跳」到底是「读者被滚了」还是「他上方内容变高/变矮」，只看 dist 分不清。
+      (() => {
+        const el = document.querySelector("[data-sj-anchor]");
+        return el ? Math.round(sc.scrollTop + (el.getBoundingClientRect().top - box.top)) : -1;
+      })(),
+      document.querySelectorAll(".chat-turn-chip").length,
+      document.querySelectorAll(".chat-msg.assistant").length,
+      (rows[0]?.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 14),
     ]);
   }, 40);
 };
@@ -160,6 +170,10 @@ const READER = `
     rows: s.map((x) => x[5]),
     top: s.map((x) => x[6]),
     status: s.map((x) => x[7]),
+    abs: s.map((x) => x[10]),
+    chips: s.map((x) => x[11]),
+    assistants: s.map((x) => x[12]),
+    windowTop: s.map((x) => x[13]),
     userRows: s.map((x) => x[8]),
     lastUserRows: s[s.length - 1]?.[8] ?? 0,
     errorBanner: s.find((x) => x[9])?.[9] ?? "",
@@ -309,6 +323,9 @@ try {
     const readB = await evaluate(ws, READER);
     console.log("  发送后锚点:", JSON.stringify(after));
     console.log("  B 离底(px):", readB.dist.filter((_, i) => i % 5 === 0).join(" → "));
+    console.log("  B 锚点绝对位置:", readB.abs.filter((_, i) => i % 5 === 0).join(" → "));
+    console.log(`  B chip 数: ${[...new Set(readB.chips)].join("/")} · 助手消息数: ${[...new Set(readB.assistants)].join("/")}`);
+    console.log(`  B 窗口首行: ${[...new Set(readB.windowTop)].map((t) => `«${t}»`).join(" → ")}`);
     if (readB.errorBanner) console.log("  错误横幅:", readB.errorBanner);
     const drift = after?.found && before?.offset !== null && after?.offset !== null ? after.offset - before.offset : null;
     console.log(`  B: 锚点位移 ${drift === null ? "（锚行消失了）" : `${drift}px`} · 窗口首行 ${before?.windowTop === after?.windowTop ? "未换人" : `«${before?.windowTop}» → «${after?.windowTop}»`}`);

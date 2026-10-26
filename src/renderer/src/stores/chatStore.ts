@@ -11,6 +11,7 @@ import { cancellationSource, type CancellationSource } from "../../../shared/abo
 import { compactionSummaryOf } from "../../../shared/transcript";
 import { useFailureStore } from "./failureStore";
 import { projectSubagentLanes, type SubagentLane } from "../../../shared/subagent-lane";
+import { decodePiEvent, streamKeyOf } from "../../../shared/pi-events";
 /**
  * 回合级失败留痕：模型/上游把这一轮打断时，红色横幅只活在当前 tab 的 store 里
  * （换 tab、重连、重渲染就没了），用户回头问「刚才那次为什么失败」无从回答。
@@ -18,15 +19,22 @@ import { projectSubagentLanes, type SubagentLane } from "../../../shared/subagen
  *
  * 只记**不是用户按的**那种：`cancellationSource === "user"` 是正常停止，
  * 记成失败就违反了「系统动作不得伪装成用户动作」的同一条精神。
+ *
+ * 返回记录 id：pi 自己会重试可重试的模型错误（`auto_retry_start`），而失败的
+ * `message_end` **先于**重试决定到达，所以这条记录是一句**可能要收回的话**。
+ * 重试成功（`auto_retry_end success:true`）时用它撤回 —— 见 ChatTabState.turnFailureId。
  */
-function reportTurnFailure(tabId: string, errorText: string | undefined): void {
-  if (!errorText) return;
-  if (cancellationSource({ errorMessage: errorText }) === "user") return;
-  useFailureStore.getState().report({
+function reportTurnFailure(tabId: string, errorText: string | undefined): string | undefined {
+  if (!errorText) return undefined;
+  if (cancellationSource({ errorMessage: errorText }) === "user") return undefined;
+  return useFailureStore.getState().report({
     title: "本轮没有完成（模型/上游错误）",
     cause: errorText,
     target: { tabId },
-  });
+    // 只留档、不弹浮动条：这条失败**已经**画在对话里（气泡上的错误 + 状态浮层），
+    // 再在右下角浮一层会盖住输入区，而且两处说的是同一句话（2026-10-21）。
+    quiet: true,
+  }).id;
 }
 
 
@@ -148,6 +156,11 @@ export interface ChatMessage {
    * put "⚠ 模型错误" underneath a prompt the user had just sent.
    */
   turnSeq?: number;
+  /** 这条助手消息开始/结束的墙钟时间（只用于「这一轮花了多久」）。
+   *  历史消息没有这两个值 —— pi 的会话条目里有 timestamp，但我们没有把它带过来，
+   *  缺失时 chip 只是不显示时长，不编一个数。 */
+  startedAt?: number;
+  endedAt?: number;
 }
 
 export type TurnPhase =
@@ -217,6 +230,18 @@ export interface ChatTabState {
   restoreInput?: string;
   /** Model stream error → pi exponential-backoff retry progress. */
   retryInfo?: { attempt: number; maxAttempts: number; errorMessage: string } | null;
+  /**
+   * Id of the failure-center record written for THIS turn's model error.
+   *
+   * pi retries retryable model errors by itself, and the failed `message_end`
+   * arrives BEFORE that decision: recording it eagerly meant a turn that pi
+   * rescued on attempt 2 still left a permanent 「本轮没有完成」 in the failure
+   * center — 2026-10-19 真机就是这么「明明没啥问题」的（`Request timed out.`）。
+   * Only `auto_retry_end success:true` takes it back; a retry that ran out of
+   * attempts (or no retry at all) keeps the record, because then the turn really
+   * did not finish.
+   */
+  turnFailureId?: string;
   /** Context compaction running (auto/manual). */
   compacting?: boolean;
   /**
@@ -598,15 +623,11 @@ const scheduleStreamFrame =
     ? (callback: FrameRequestCallback) => requestAnimationFrame(callback)
     : (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()), 16);
 
-function streamEventKey(event: Record<string, unknown>): string | null {
-  if (event.type === "message_update") {
-    const update = event.assistantMessageEvent as { type?: string; contentIndex?: number } | undefined;
-    if (update?.type === "text_delta" || update?.type === "thinking_delta" || update?.type === "toolcall_delta") {
-      return `message:${update.type}:${update.contentIndex ?? 0}`;
-    }
-  }
-  if (event.type === "tool_execution_update" && typeof event.toolCallId === "string") return `tool:${event.toolCallId}`;
-  return null;
+function streamEventKey(raw: Record<string, unknown>): string | null {
+  // 排队发生在解码**之前**（WeakSet 认原始帧对象身份），所以这里用解码函数
+  // 拿到的键，避免字段名在两处各写一遍。
+  const event = decodePiEvent(raw);
+  return event ? streamKeyOf(event) : null;
 }
 
 function flushQueuedStreamEvents(tabId: string): void {
@@ -994,13 +1015,18 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     }));
   },
 
-  applyEvent: (tabId, event) => {
-    const streamKey = streamEventKey(event);
-    if (streamKey && !releasedStreamEvents.has(event)) {
-      queueStreamEvent(tabId, streamKey, event);
+  applyEvent: (tabId, rawEvent) => {
+    const streamKey = streamEventKey(rawEvent);
+    if (streamKey && !releasedStreamEvents.has(rawEvent)) {
+      queueStreamEvent(tabId, streamKey, rawEvent);
       return;
     }
-    if (releasedStreamEvents.has(event)) releasedStreamEvents.delete(event);
+    if (releasedStreamEvents.has(rawEvent)) releasedStreamEvents.delete(rawEvent);
+    // 线协议解码只在这里发生一次（shared/pi-events.ts）：未知帧返回 null，
+    // 与「switch 落空」等价；已知帧的字段类型从此由判别联合给出，下面每个
+    // `if (type === "…")` 都会把它窄化成对应变体。
+    const event = decodePiEvent(rawEvent);
+    if (!event) return;
     // Authoritative/lifecycle events are ordering barriers. Commit every
     // preceding visual delta before they replace a final snapshot, finish a
     // tool, advance to another assistant message, or settle the agent.
@@ -1029,9 +1055,10 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // so whatever turn was running is over — say that instead of leaving
       // "正在回复…" spinning on a pane nothing will ever answer.
       logStopBtn(`rpc_reconnecting tab=${tabId} wasStreaming=${st.isStreaming}`);
-      const attempt = typeof event.attempt === "number" ? event.attempt : 1;
-      const maxAttempts = typeof event.maxAttempts === "number" ? event.maxAttempts : 5;
-      const seconds = Math.max(1, Math.round((typeof event.delayMs === "number" ? event.delayMs : 0) / 1000));
+      // decodePiEvent 已经把「类型不对」的字段丢掉，这里只剩「缺省值」。
+      const attempt = event.attempt ?? 1;
+      const maxAttempts = event.maxAttempts ?? 5;
+      const seconds = Math.max(1, Math.round((event.delayMs ?? 0) / 1000));
       const cause = typeof event.detail === "string" && event.detail.trim() ? `（${event.detail.trim().slice(0, 80)}）` : "";
       patch({
         isStreaming: false,
@@ -1083,6 +1110,11 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       patch({
         isStreaming: true,
         lastError: undefined,
+        // NOTE: `turnFailureId` is intentionally NOT cleared here. pi restarts the
+        // agent for every retry attempt, so `agent_start` also fires between the
+        // failed attempt and the successful one — clearing here would throw away
+        // the withdrawal the retry is about to earn (see sendPrompt, which is the
+        // honest "new turn" boundary).
         // A fresh turn is running: whatever the previous abort was, it is over.
         abortResolved: true,
         turnCancelled: false,
@@ -1159,12 +1191,19 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     if (type === "auto_retry_end") {
       // success=false after exhausting retries: surface the final error.
       // "Retry cancelled" is the user aborting — keep the banner silent.
-      const finalError = event.finalError as string | undefined;
+      const finalError = event.finalError;
       const cancelled = finalError === "Retry cancelled";
       if (!cancelled && event.success === false) reportTurnFailure(tabId, finalError);
+      // 重试成功 = 这一轮其实答完了：把重试前那条「本轮没有完成」撤掉。留下它等于
+      // 用一次**已被 pi 自己救回来**的失败去回答「刚才为什么失败」，而用户看到的
+      // 是一次正常完成的回合（2026-10-19 的 `Request timed out.`）。
+      // 只撤成功的那种：耗尽重试的（success:false）必须留着。
+      const recovered = !cancelled && event.success === true ? st.turnFailureId : undefined;
+      if (recovered) useFailureStore.getState().dismiss(recovered);
       patch({
         retryInfo: null,
         lastError: !cancelled && event.success === false && finalError ? finalError : undefined,
+        turnFailureId: undefined,
       });
       return;
     }
@@ -1198,9 +1237,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       return;
     }
     if (type === "summarization_retry_scheduled") {
-      const attempt = event.attempt as number | undefined;
-      const maxAttempts = event.maxAttempts as number | undefined;
-      const delayMs = event.delayMs as number | undefined;
+      const { attempt, maxAttempts, delayMs } = event;
       patch({
         compactionNote: `摘要生成失败，正在重试（第 ${attempt ?? "?"}/${maxAttempts ?? "?"} 次${delayMs ? `，${Math.round(delayMs / 1000)}s 后` : ""}）：${String(event.errorMessage ?? "").slice(0, 120)}`,
         turn: st.turn.phase === "compacting" ? { phase: "compacting", lastActivityAt: Date.now(), detail: "压缩重试中" } : st.turn,
@@ -1386,7 +1423,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
             // message is that one, and message_end will finalize it in place.
             return msgs;
           }
-          const entry: ChatMessage = { id, role: "assistant", status: "streaming", blocks, turnSeq: owner };
+          const entry: ChatMessage = { id, role: "assistant", status: "streaming", blocks, turnSeq: owner, startedAt: Date.now() };
           if (aborting) {
             const firstNew = msgs.findIndex((x) => x.turnSeq === st.turnSeq);
             if (firstNew >= 0) return [...msgs.slice(0, firstNew), entry, ...msgs.slice(firstNew)];
@@ -1423,7 +1460,8 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       const cancelled = interruptedSource !== null;
       const error = cancelled ? undefined : errMsg || stopReason === "error" ? (errMsg ?? "模型返回错误") : undefined;
       // 失败中心留痕（用户按停止的那种不算：`reportTurnFailure` 自己判定）。
-      if (error) reportTurnFailure(tabId, error);
+      // 记下 id：pi 若紧接着重试并成功，`auto_retry_end` 要能撤回这一条。
+      const failureId = error ? reportTurnFailure(tabId, error) : undefined;
       const blocks = blocksFromContent(m.content);
       // Attribute the event to the turn that produced it, never to "whatever is
       // last": the aborted turn's message arrives AFTER the next prompt, so a
@@ -1445,6 +1483,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
             ...msgs[target]!,
             status: "done" as const,
             blocks: blocks.length ? blocks : msgs[target]!.blocks,
+            endedAt: Date.now(),
             error,
             interrupted: cancelled ? true : msgs[target]!.interrupted,
             interruptedBy: interruptedSource ?? msgs[target]!.interruptedBy,
@@ -1486,6 +1525,8 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       patch({
         lastError: error,
         liveAssistantId: undefined,
+        // A retry-success may withdraw this exact record (see turnFailureId).
+        ...(failureId ? { turnFailureId: failureId } : {}),
         ...(retryText && retryText.trim() ? { restoreInput: retryText } : {}),
         ...(cancelled ? { abortResolved: true } : {}),
         ...(cancelled && !stale
@@ -1761,6 +1802,10 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
           turnSeq: nextTurnSeq,
           turnCancelled: false,
           liveAssistantId: undefined,
+          // A real new turn ends the previous turn's retry lifetime: a failure
+          // recorded then can no longer be withdrawn by anything pi does now.
+          // (A steer joins the running turn, so it must not clear it either.)
+          ...(steer ? {} : { turnFailureId: undefined }),
           // A steer joins a turn that is already running: "已发送，等待 Pi 开始
           // 处理…" would be a lie (pi is mid-stream), and the queue banner
           // (queue_update) is the honest feedback for it.

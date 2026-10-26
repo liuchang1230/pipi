@@ -218,25 +218,21 @@ try {
       const b = r.getBoundingClientRect();
       // overflow = the row needs more vertical space than its slot gives it,
       // which is what paints a row over its neighbour.
-      const content = r.querySelector('.tree-fold') ?? r;
+      const content = r.querySelector('.tree-entrytext') ?? r;
       const overflow = Math.round(r.scrollHeight - b.height);
-      // Rail geometry: every rail element's x position, per level. Levels must
-      // line up vertically across ALL rows — that is the user's "感觉同一级别没有
-      // 完全对齐" turned into a number.
-      const railEls = [...r.querySelectorAll('.tree-rail')];
-      const rails = railEls.map((el, i) => {
-        const rb = el.getBoundingClientRect();
-        return { level: i, x: Math.round(rb.left * 10) / 10, w: Math.round(rb.width * 10) / 10 };
-      });
-      // The connector gutter: the lanes the DOM draws must be exactly the ones
-      // data-gutter names (TreeGutterLane in tree-layout.ts), and its WIDTH
-      // must be one shared value for the whole dialog — that is what keeps the
-      // text column from shifting as branch nesting deepens (「同一层一定要对齐」).
-      const gutterEl = r.querySelector('.tree-gutter');
-      const gutter = gutterEl?.getAttribute('data-gutter') ?? '';
-      const lanes = [...r.querySelectorAll('.tree-lane')].map((el) => (el.textContent ?? '').replace(/\u00a0/g, ' '));
-      const gutterWidth = Math.round((gutterEl?.getBoundingClientRect().width ?? 0) * 10) / 10;
-      return { id: r.getAttribute('data-row-id'), top: Math.round(b.top), bottom: Math.round(b.bottom), h: Math.round(b.height), overflow, indent: Number(r.getAttribute('data-indent') ?? -1), contentLeft: content.getBoundingClientRect().left, gutter, laneText: lanes.join(''), gutterWidth, rails, selected: r.getAttribute('data-selected') === '1' };
+      // 2026-10-18：会话树改成泳道图谱（shared/tree-graph.ts）。缩进列与 ASCII
+      // 连接线已经不存在；这里量的是泳道：
+      //  - 所有行的泳道列共用同一个宽度（文字列因此不会左右跳）；
+      //  - 同一个 lane 的节点圆点在所有行上落在同一个绝对 x（竖线才对得齐）。
+      const graphEl = r.querySelector('.tree-graph');
+      const marker = graphEl?.querySelector('circle');
+      const lane = Number(r.getAttribute('data-lane') ?? -1);
+      const gutterWidth = Math.round((graphEl?.getBoundingClientRect().width ?? 0) * 10) / 10;
+      const markerX = marker && graphEl
+        ? Math.round((graphEl.getBoundingClientRect().left + Number(marker.getAttribute('cx'))) * 10) / 10
+        : null;
+      const pathCount = graphEl?.querySelectorAll('path').length ?? 0;
+      return { id: r.getAttribute('data-row-id'), top: Math.round(b.top), bottom: Math.round(b.bottom), h: Math.round(b.height), overflow, indent: Number(r.getAttribute('data-indent') ?? -1), contentLeft: content.getBoundingClientRect().left, lane, markerX, pathCount, hasGraph: !!graphEl?.querySelector('svg'), gutterWidth, rails: [], gutter: '', laneText: '', selected: r.getAttribute('data-selected') === '1' };
     });
     let overlaps = 0;
     let worst = 0;
@@ -279,6 +275,16 @@ try {
     const railDrift = Object.entries(railPositions)
       .filter(([, set]) => set.size > 1)
       .map(([level, set]) => ({ level, xs: [...set] }));
+    // 泳道对齐：同一个 lane 的圆点在所有行上必须同一个 x。
+    const xByLane = {};
+    for (const r of rows) {
+      if (r.markerX === null) continue;
+      if (!xByLane[r.lane]) xByLane[r.lane] = new Set();
+      xByLane[r.lane].add(r.markerX);
+    }
+    const laneDrift = Object.entries(xByLane)
+      .filter(([, set]) => set.size > 1)
+      .map(([lane, set]) => ({ lane, xs: [...set] }));
     const box = el.getBoundingClientRect();
     const visible = rows.filter((r) => r.bottom > box.top && r.top < box.bottom).length;
     return {
@@ -290,24 +296,9 @@ try {
       maxRowOverflow: rows.reduce((m, r) => Math.max(m, r.overflow || 0), 0),
       misaligned,
       railDrift,
-      railCount,
-      // Every row must carry exactly one rail element per level: that is the
-      // width contract that makes "indent × step" the content column.
-      railCountMismatch: rows.filter((r) => r.rails.length !== r.indent).length,
-      // …and the step between two levels must equal ONE .tree-rail width
-      // (styles.css). Measured rather than assumed: the constant that used to sit
-      // in TreeDialog.tsx (RAIL_W) was deleted so the stylesheet is the only
-      // source of truth, which means nothing but this number protects the contract.
-      railWidths: [...new Set(rows.flatMap((r) => r.rails.map((x) => x.w)))],
-      railSteps: (() => {
-        const left = {};
-        for (const r of rows) if (!(String(r.indent) in left)) left[String(r.indent)] = Math.round(r.contentLeft * 10) / 10;
-        const lv = Object.keys(left).map(Number).sort((a, b) => a - b);
-        const steps = [];
-        for (let i = 1; i < lv.length; i += 1) steps.push(Math.round((left[String(lv[i])] - left[String(lv[i - 1])]) * 10) / 10);
-        return steps;
-      })(),
-      laneMismatch: rows.filter((r) => r.laneText !== r.gutter).length,
+      laneDrift,
+      missingGraph: rows.filter((r) => !r.hasGraph).length,
+      forkRows: rows.filter((r) => (r.pathCount ?? 0) > 0).length,
       // One shared gutter width for the whole dialog is the contract that keeps
       // the text column from shifting as branch nesting deepens.
       gutterWidths: [...new Set(rows.map((r) => r.gutterWidth))],
@@ -315,7 +306,7 @@ try {
 
       // A few rows as the eye sees them: catches "the rows are not the ones I
       // think they are" (wrong session, a filter hiding the branch, …).
-      sample: rows.slice(0, 6).map((r) => [r.indent, r.gutter || '-', (() => { const t = document.querySelector('.tree-dialog .tree-scroll [data-row-id=\"' + r.id + '\"] .tree-entrytext'); return t ? t.textContent.trim().slice(0, 14) : '?'; })()]),
+      sample: rows.slice(0, 6).map((r) => [r.lane, r.gutter || '-', (() => { const t = document.querySelector('.tree-dialog .tree-scroll [data-row-id=\"' + r.id + '\"] .tree-entrytext'); return t ? t.textContent.trim().slice(0, 14) : '?'; })()]),
       indentCounts: rows.reduce((m, r) => { m[r.indent] = (m[r.indent] || 0) + 1; return m; }, {}),
       scrollTop: Math.round(el.scrollTop),
       scrollHeight: Math.round(el.scrollHeight),
@@ -365,18 +356,11 @@ try {
   })()`, true);
   const head = await evaluateNamed(ws, "measure-head", measure, true);
   console.log("at head:", JSON.stringify(head));
-  console.log("connector lanes:", JSON.stringify(head.lanes ?? "n/a"));
-  // A seeded session with two forks must show connectors AND continuing lanes —
-  // this is the check that would have caught both the elbow the old gutter
-  // scheme silently dropped and the single-glyph marker that replaced it.
-  {
-    const lanes = head.lanes ?? {};
-    const branches = (lanes["├"] ?? 0) + (lanes["└"] ?? 0);
-    if (!head.error && (branches === 0 || (lanes["│"] ?? 0) === 0)) {
-      console.log(`FAIL: the seeded session forks twice but the rows draw no connector lanes: ${JSON.stringify(lanes)}`);
-      console.log("      (if the rows are a plain chain, pi migrated the seed file as v1 — the header needs `version: 3`)");
-      structuralFailure = true;
-    }
+  console.log("graph rows:", head.count, "fork rows:", head.forkRows ?? "n/a");
+  // 种子会话有两个分叉：必须出现「分叉行」（图里的曲线），否则图谱没有表达分支。
+  if (!head.error && (head.forkRows ?? 0) === 0) {
+    console.log("FAIL: the seeded session forks twice but no row draws a fork curve — the graph is not showing branches");
+    structuralFailure = true;
   }
   report.push(head);
 
@@ -395,13 +379,6 @@ try {
     console.log(`at ${frac}:`, JSON.stringify(m));
     report.push(m);
   }
-  // Every mounted row of every snapshot must carry exactly one level column per
-  // indent — a row that lost one would put its content in the wrong column.
-  const laneMismatch = report.reduce((n, r) => n + (r.laneMismatch ?? 0), 0);
-  if (laneMismatch > 0) {
-    console.log(`FAIL: ${laneMismatch} rows draw different lanes than data-gutter names (the gutter is the hierarchy — it must not lie)`);
-    structuralFailure = true;
-  }
   {
     // One gutter width for the whole dialog. If rows disagreed, the text column
     // would shift with branch nesting and same-level alignment would be broken.
@@ -411,12 +388,19 @@ try {
       structuralFailure = true;
     }
   }
-  const railMismatch = report.reduce((n, r) => n + (r.railCountMismatch ?? 0), 0);
-  if (railMismatch > 0) {
-    console.log(`FAIL: ${railMismatch} rows carry a different number of level columns than their indent`);
-    structuralFailure = true;
+  {
+    const laneDrifts = report.reduce((n, r) => n + (r.laneDrift?.length ?? 0), 0);
+    const missing = report.reduce((n, r) => n + (r.missingGraph ?? 0), 0);
+    if (missing > 0) {
+      console.log(`FAIL: ${missing} rows have no lane graph (the hierarchy is unreadable without it)`);
+      structuralFailure = true;
+    } else if (laneDrifts > 0) {
+      console.log(`FAIL: the same lane sits at different x: ${JSON.stringify(report.flatMap((r) => r.laneDrift ?? []).slice(0, 4))}`);
+      structuralFailure = true;
+    } else {
+      console.log("lane alignment: the same lane shares one x across rows (graph ✔)");
+    }
   }
-
   // --- selection highlight: click a row, then A/B the SAME row with its selection
   // stripped. Identical computed styles = the click is invisible (「点击节点没有可见
   // 区别」). The clicked row must NOT be the current leaf: `.current` paints its own
@@ -587,33 +571,11 @@ try {
   // The window math assumes one height; a mismatch is the bug class that made the
   // rows overlap AND drifted the spacers.
   const maxOverflow = report.reduce((m, r) => Math.max(m, r.maxRowOverflow ?? 0), 0);
-  const railTotal = report.reduce((n, r) => n + (r.railCount ?? 0), 0);
-  const railDrifts = report.reduce((n, r) => n + (r.railDrift?.length ?? 0), 0);
-  console.log(`rails measured: ${railTotal}   levels with drift: ${railDrifts}`);
-  if (railTotal === 0) {
-    console.log("FAIL: no rail elements found — alignment unmeasurable (stale bundle?)");
-    structuralFailure = true;
-  } else if (railDrifts > 0) {
-    console.log(`FAIL: rails at the same level sit at different x: ${JSON.stringify(report.flatMap((r) => r.railDrift ?? []).slice(0, 4))}`);
-  }
-  // The width contract: one level step === one `.tree-rail` width. Both are read
-  // from the DOM, so a stylesheet change that breaks the alignment shows up here
-  // even though every per-level check above still passes (they are relative).
-  const railWidths = [...new Set(report.flatMap((r) => r.railWidths ?? []))].sort((a, b) => a - b);
-  const railSteps = [...new Set(report.flatMap((r) => r.railSteps ?? []))].sort((a, b) => a - b);
-  console.log(`rail width: ${JSON.stringify(railWidths)}px   measured step per level: ${JSON.stringify(railSteps)}px`);
-  const contractBad = railWidths.length !== 1 || (railWidths.length === 1 && railSteps.some((s) => Math.abs(s - railWidths[0]) > 1.5));
-  if (contractBad) {
-    console.log(`FAIL: the level step ${JSON.stringify(railSteps)} does not match the .tree-rail width ${JSON.stringify(railWidths)} → indent × step is not the content column`);
-  }
-  const glyphBad = report.reduce((n, r) => n + (r.laneMismatch ?? 0), 0);
-  if (glyphBad > 0) {
-    console.log(`FAIL: ${glyphBad} rows draw lanes that differ from data-gutter (the gutter IS the hierarchy — it must not lie)`);
-    structuralFailure = true;
-  }
-  const gutterWidths = [...new Set(report.flatMap((r) => r.gutterWidths ?? []))];
-  if (gutterWidths.length > 1) {
-    console.log(`FAIL: the connector gutter is not one shared width across rows: ${JSON.stringify(gutterWidths)}`);
+  const graphWidths = [...new Set(report.flatMap((r) => r.gutterWidths ?? []))];
+  const laneDrifts = report.reduce((n, r) => n + (r.laneDrift?.length ?? 0), 0);
+  const missingGraph = report.reduce((n, r) => n + (r.missingGraph ?? 0), 0);
+  console.log(`graph widths (shared column): ${JSON.stringify(graphWidths)}   lanes with drift: ${laneDrifts}   rows without a graph: ${missingGraph}`);
+  if (missingGraph > 0 || laneDrifts > 0 || graphWidths.length > 1) {
     structuralFailure = true;
   }
   console.log(`max content overflow past its row: ${maxOverflow}px (≤2 = nothing can paint over a neighbour)`);
@@ -637,21 +599,20 @@ try {
   const wrongHeights = heights.filter((h) => h !== 24);
   if (wrongHeights.length) console.log(`FAIL: rows measured ${JSON.stringify(heights)} but TreeDialog's ROW_H is 24`);
 
-  const detected = overlaps > 0 || maxOverflow > 2 || wrongHeights.length > 0 || misalignments.length > 0 || railDrifts > 0;
+  const detected = overlaps > 0 || maxOverflow > 2 || wrongHeights.length > 0 || misalignments.length > 0;
   if (selfCheck) {
     console.log(detected ? "SELF-CHECK PASS: the probe detects the pre-fix geometry" : "SELF-CHECK FAIL: the probe did NOT detect the broken geometry");
     // A structural failure (connector lanes / gutter width / rail count wrong) still
     // fails the run: --self-check injects geometry, it must not license a broken
     // gutter.
-    // `contractBad` is deliberately NOT part of this: the injection shifts some rows'
     // padding, so the measured level step is expected to be off in self-check mode.
     process.exitCode = detected && !structuralFailure ? 0 : 1;
     if (structuralFailure) console.log("SELF-CHECK: but the connector gutter itself failed — not a pass");
-  } else if (detected || structuralFailure || contractBad || blanks > 0 || rowsWithError.length > 0) {
+  } else if (detected || structuralFailure || blanks > 0 || rowsWithError.length > 0) {
     console.log("FAIL: the tree list has overlapping rows / blank viewports / a broken connector gutter");
     process.exitCode = 1;
   } else {
-    console.log("PASS: no overlapping rows, no blank viewport, connector gutter intact");
+    console.log("PASS: no overlapping rows, no blank viewport, lane graph aligned");
   }
 } catch (e) {
   console.log("FAIL:", e instanceof Error ? e.message : String(e));

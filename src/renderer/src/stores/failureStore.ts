@@ -26,6 +26,14 @@ export interface FailureRecord {
   count: number;
   /** Re-run the action that failed, when the call site knows how. */
   retry?: () => void;
+  /**
+   * 只留档，不弹浮动条。用于**对话页已经就地显示过**的失败（模型/上游错误：
+   * 那一轮的气泡与横幅就在读者眼前）。失败中心仍然保留它 —— 「换 tab 之前那次
+   * 为什么失败」还答得出来 —— 但不会在右下角再盖一层（2026-10-21 用户报告：
+   * 同一条 403 既在对话里显示、又弹一个遮住输入区的红条，且提示词还说是
+   * 「客户端内部错误」）。
+   */
+  quiet?: boolean;
 }
 
 /** Oldest records are dropped beyond this; a failure list is a working set. */
@@ -39,6 +47,8 @@ export interface FailureInput {
   cause?: string;
   target?: AppErrorTarget;
   retry?: () => void;
+  /** 见 FailureRecord.quiet：只留档，不弹浮动条。 */
+  quiet?: boolean;
 }
 
 /** Identity for dedupe: same kind of failure, same words. */
@@ -54,6 +64,11 @@ interface FailureStore {
   report: (input: FailureInput) => FailureRecord;
   dismiss: (id: string) => void;
   clearAll: () => void;
+}
+
+/** 浮动条显示哪一条：**最新的一条非安静记录**（安静记录只在清单里）。 */
+export function barFailure(failures: readonly FailureRecord[]): FailureRecord | undefined {
+  return failures.find((f) => !f.quiet);
 }
 
 export const useFailureStore = create<FailureStore>()((set, get) => ({
@@ -75,6 +90,7 @@ export const useFailureStore = create<FailureStore>()((set, get) => ({
       target: input.target ?? appError.target,
       count: 1,
       retry: input.retry,
+      quiet: input.quiet,
     };
 
     const existing = get().failures.find((f) => failureKey(f) === failureKey(candidate));

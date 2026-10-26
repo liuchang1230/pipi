@@ -7,6 +7,8 @@ import { createHash } from "node:crypto";
 import SftpClient from "ssh2-sftp-client";
 import { Client as SshClient } from "ssh2";
 import { resolveWithin, type FileNode } from "./file-tree";
+import { workbenchActionFor, type WorkbenchCommand } from "./workbench-accelerators";
+import { describePlan, provisionPlan, type ProvisionContent, type ProvisionStep } from "./provision";
 import { specForModel } from "../shared/model-specs";
 import { lookupModelSpecs } from "./specs-lookup";
 import {
@@ -15,7 +17,7 @@ import {
   getRemoteBrowsePath, setRemoteBrowsePath, buildRemoteKey, setThemeMode,
   startGlobalPiInstall, classifyInstallStage, installGlobalPiFromBundled,
   onTabsChanged, setTabTitle, linkTabSession, listWslDistros, sanitizeRemoteAgentDir, remoteAgentDir,
-  restartTab, isPtyTabAlive,
+  setSessionLabelProvider, restartTab, isPtyTabAlive,
   type TabInfo, type RemoteOpts, type WslOpts,
 } from "./pty";
 // 模块成员名故意取得短（present/warm/invalidate），在这个万行文件里用命名空间导入
@@ -33,10 +35,12 @@ import { PAGE_BUDGET, type TreePageRequest } from "../shared/session-page";
 import { requestedMinMessages, resolveTranscriptAttempt, transcriptFromContent, transcriptTailFromSource, type RawTranscriptEntry, type TranscriptTip } from "./transcript-from-file";
 import { parseRawEntry, rawCodec } from "../shared/session-page";
 import { sameSessionPaths } from "../shared/session-paths";
+import { sessionLabelOf } from "../shared/session-label";
+import { decideSessionLabel } from "./session-label-source";
 import { pickWslEventTab } from "./wsl-event-tab";
 import { wslToWinPath, parseWslDistroList } from "./wsl";
-import { SessionIndex, localTarget, wslTarget, type SessionTarget } from "./session-index";
-import { appendSessionNameOnDisk, resolveRenameAnchor, sanitizeSessionName } from "./session-rename";
+import { SessionIndex, localTarget, wslTarget, type SessionTarget } from "./session-index";import { appendSessionNameOnDisk, resolveRenameAnchor, sanitizeSessionName } from "./session-rename";
+import { connectionOf, execOnConnection, parseSessionNameLookup, sessionNameLookupCommand, type SessionNameInfo } from "./session-name-lookup";
 import { ensureShippedAgentHome, syncAgentHomeViaSsh, syncExtensionsViaSftp, SHIPPED_EXTENSION_FILES, SHIPPED_AGENT_FILES, SHIPPED_GLOBAL_FILES, SHADOWED_CONTEXT_FILES, buildSshCatCommand } from "./extension-sync";
 import { ensureOfficialPackages, ensureSubagentModel, installOfficialPackagesViaExec } from "./pi-settings";
 import { runSsh2Command } from "./ssh2-exec";
@@ -142,26 +146,44 @@ function trackIpcHandlers(): void {
   trackIpcHandlersOn(ipcMain as unknown as Parameters<typeof trackIpcHandlersOn>[0]);
 }
 
-type WorkbenchCommand =
-  | "project:open"
-  | "remote:connect"
-  | "session:new"
-  | "session:close"
-  | "view:toggle-viewer"
-  | "view:toggle-theme"
-  | "models:configure"
-  | "help:shortcuts";
-
 /**
- * Native menu adapter. The menu is deliberately small: it exposes only
- * workbench actions that have a clear effect in this product, while native
- * edit roles retain platform-standard text selection/copy/paste behavior.
+ * 原生菜单适配器（2026-10-20 改）：**Windows/Linux 不装菜单栏**——用户反馈
+ * 「项目/编辑/视图/窗口/帮助 这些按钮感觉不需要」，而它们占的是窗口顶部一整行。
+ * 菜单里的动作在界面里都有入口（侧边栏、顶部按钮、模型配置对话框），所以缺的不是
+ * 功能而是**快捷键载体**；那部分由 `workbench-accelerators.ts` + 本窗口的
+ * `before-input-event` 兑现（不做系统级全局快捷键）。
+ *
+ * macOS 例外：菜单栏在系统顶栏、不占窗口高度，且是 Cmd+C/V/Q 与「退出/关于」的
+ * 平台载体，删掉会破坏苹果平台惯例——所以那边照旧装菜单。
  */
 function sendWorkbenchCommand(command: WorkbenchCommand): void {
   mainWindow?.webContents.send("workbench:command", command);
 }
 
+/** 非 macOS：把菜单里原本的快捷键接到本窗口上（只在这个窗口聚焦时生效）。 */
+function installWindowAccelerators(win: BrowserWindow): void {
+  win.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || input.isAutoRepeat) return;
+    const action = workbenchActionFor({
+      key: input.key,
+      control: input.control,
+      meta: input.meta,
+      shift: input.shift,
+      alt: input.alt,
+    });
+    if (!action) return;
+    event.preventDefault();
+    if (action === "fullscreen") win.setFullScreen(!win.isFullScreen());
+    else sendWorkbenchCommand(action);
+  });
+}
+
 function installWorkbenchMenu(): void {
+  if (process.platform !== "darwin") {
+    // Windows/Linux：没有菜单栏。快捷键由 installWindowAccelerators 接。
+    Menu.setApplicationMenu(null);
+    return;
+  }
   const template: MenuItemConstructorOptions[] = [
     {
       label: "项目",
@@ -277,7 +299,11 @@ const REMOTE_SESSION_HYDRATE_BATCH_SIZE = 8;
 const REMOTE_SESSION_MAX_CONCURRENT_HYDRATIONS = 2;
 const REMOTE_SESSION_READ_BYTE_LIMIT = 128 * 1024;
 /** Tail window for oversize session files: pi appends session_info (rename)
- *  entries to the END of the JSONL — mirror pty.ts's local head+tail read. */
+ *  entries to the END of the JSONL — mirror pty.ts's local head+tail read.
+ *  FALLBACK ONLY (2026-10-20): a rename entry can be megabytes away from EOF
+ *  once the conversation continues (measured: 3.7 MB past the last entry in a
+ *  25 MB session), so the name is read on the server instead — see
+ *  `session-name-lookup.ts`. This window only runs when that exec is refused. */
 const REMOTE_SESSION_TAIL_READ_BYTES = 64 * 1024;
 const remoteSessionCache = new Map<string, RemoteSessionCacheEntry>();
 const sftpLeases = new Map<string, SftpLease>();
@@ -308,6 +334,65 @@ const sessionIndex = new SessionIndex();
 // docs/invariants.md.
 sessionIndex.setWslHomeResolver(getWslHomeAsync);
 const fileTreeIndex = new FileTreeIndex();
+
+/**
+ * Tab titles for local/WSL sessions read their label from SessionIndex — the
+ * one module that parses session files. `pty.ts` used to keep its own
+ * head+tail 64 KiB reader, and THAT duplicate is how a rename entry sitting
+ * 3.7 MB before EOF showed up as “no name” and fell back to the first user
+ * message (docs/diagnosis/2026-10-20.md).
+ *
+ * When to publish a cached row and when to re-read is the pure decision in
+ * `session-label-source.ts` (a stale row must never overwrite a newer title;
+ * a live session must not be re-parsed per append); this provider only supplies
+ * the inputs and performs the refresh it asks for.
+ */
+const sessionLabelRefreshAt = new Map<string, number>();
+
+function scopeKey(target: SessionTarget, cwd: string): string {
+  return `${target.kind === "wsl" ? `wsl:${target.distro}` : "local"}\u0000${cwd}`;
+}
+
+function fileMtimeMs(path: string): number | null {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return null; // transiently locked / already gone: the cached row stands
+  }
+}
+
+setSessionLabelProvider((sessionPath, scope) => {
+  // A remote session file lives on the server: its label comes from the SFTP
+  // session list (hydration), never from a local read.
+  if (scope.remote) return null;
+  const target = scope.wsl ? wslTarget(scope.wsl.distro) : localTarget();
+  const now = Date.now();
+  const decision = decideSessionLabel({
+    row: sessionIndex.cached(target, scope.cwd)?.find((item) => item.path === sessionPath),
+    fileMtime: fileMtimeMs(sessionPath),
+    lastRefreshAt: sessionLabelRefreshAt.get(scopeKey(target, scope.cwd)) ?? 0,
+    now,
+  });
+  if (decision.refresh) {
+    // Its change event lands on `syncLocalTabTitles` below — that is how the
+    // title actually reaches the tab bar.
+    sessionLabelRefreshAt.set(scopeKey(target, scope.cwd), now);
+    void sessionIndex.refresh(target, scope.cwd).catch((error: unknown) => {
+      debugLog("sessions", `label refresh failed (${scope.cwd}): ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+  return decision.publish;
+});
+
+/** Push labels from a fresh local list onto the tabs that show those files. */
+function syncLocalTabTitles(cwd: string, sessions: SessionEntry[]): void {
+  for (const t of listTabs()) {
+    if (t.remote || t.wsl || !t.sessionPath || t.cwd !== cwd) continue;
+    const entry = sessions.find((s) => s.path === t.sessionPath);
+    const label = entry ? sessionLabelOf(entry) : null;
+    if (label) setTabTitle(t.id, label);
+  }
+}
 
 function startSessionsPoll(target: SessionTarget, cwd: string): void {
   sessionIndex.startPolling(target, cwd);
@@ -388,10 +473,7 @@ function syncRemoteTabTitles(tabId: string, remoteCwd: string, sessions: Session
   // from both title sync and blank-tab linking. WSL tabs always run pi.
   const tabs = listTabs().filter((t) => sameProject(t) && t.remote?.startPi !== false);
   const linked = new Set(tabs.map((t) => t.sessionPath).filter((p): p is string => !!p));
-  const labelFor = (s: SessionEntry): string | null => {
-    const label = (s.name || s.firstMessage || "").trim();
-    return label ? label.slice(0, 40) : null;
-  };
+  const labelFor = (s: SessionEntry): string | null => sessionLabelOf(s);
   for (const t of tabs) {
     if (!t.sessionPath) continue;
     const s = sessions.find((x) => x.path === t.sessionPath);
@@ -842,13 +924,26 @@ function sshCatRemoteFile(remote: RemoteOpts, remotePath: string, timeoutMs = 30
   }).then((result) => (result.ok ? result.stdout : ""));
 }
 
+/** 计划里这一步要不要真的跑（`run` 才跑；`skip` 的 reason 已经进了调试日志）。 */
+function planned(plan: readonly ProvisionStep[], content: ProvisionContent): boolean {
+  return plan.find((step) => step.content === content)?.action === "run";
+}
+
 function syncKeyAuthExtensions(remote: RemoteOpts): void {
+  // 「这台机器铺什么、为什么跳过」由矩阵（provision.ts）回答，并留一行给调试日志：
+  // 历史上正是「哪条通道漏了哪一种」只能靠真机发现。
+  const key = stableRemoteKey(remote);
+  const plan = provisionPlan({
+    transport: "ssh-key",
+    agentDirOverride: !!remote.agentDir,
+    packageMirror: !!getSettings().packageMirror?.enabled,
+  });
+  debugLog("provision", `ssh-key ${key}: ${describePlan(plan)}`);
   if (remote.agentDir) {
-    console.log(`[extensions] key-auth remote with agentDir override — manual install required (${stableRemoteKey(remote)})`);
+    console.log(`[extensions] key-auth remote with agentDir override — manual install required (${key})`);
     return;
   }
   const digest = shippedProvisionDigest();
-  const key = stableRemoteKey(remote);
   if (remoteKeyExtSyncHash.get(key) === digest) return;
   // The command is content-free and the base64 payload rides on stdin: a command
   // line that grows with the shipped sources crosses Windows' 32,767-char limit,
@@ -893,7 +988,7 @@ function syncKeyAuthExtensions(remote: RemoteOpts): void {
     // are retried by the next connect — but the provision digest above is
     // already set, so mirror failures alone do not re-trigger the content
     // half; they surface here every connect until they succeed.
-    if (getSettings().packageMirror?.enabled) {
+    if (planned(plan, "userPackages")) {
       const run: CommandRunner = (options) => runSshCommand({ remote, sshBin, ...options });
       void reconcilePackages(run, readLocalPackages())
         .then((r) => {
@@ -950,6 +1045,7 @@ function createWindow() {
     },
   });
   mainWindow.once("ready-to-show", () => mainWindow?.show());
+  if (process.platform !== "darwin") installWindowAccelerators(mainWindow);
   // If the renderer never paints (dev server down / broken build), show the
   // window anyway so the failure is visible instead of an invisible app.
   mainWindow.webContents.once("did-fail-load", () => mainWindow?.show());
@@ -1308,6 +1404,10 @@ if (gotSingleInstanceLock) {
       return;
     }
     mainWindow?.webContents.send("session:local-updated", { cwd, sessions });
+    // Same tab-title rule the remote path follows: the list is the authority,
+    // so a rename that only the file knows about reaches the tab bar here
+    // (local titles used to be read by pty.ts's own file window instead).
+    syncLocalTabTitles(cwd, sessions);
   });
 
   // --- pi agent install (manual only, from the renderer's notice bar) ----
@@ -1464,6 +1564,14 @@ if (gotSingleInstanceLock) {
     // password connect, exactly when the user first expands sessions.
     if (opts.remote?.password) {
       const syncKey = stableRemoteKey(opts.remote);
+      debugLog(
+        "provision",
+        `sftp-password ${syncKey}: ${describePlan(provisionPlan({
+          transport: "sftp-password",
+          agentDirOverride: !!opts.remote.agentDir,
+          packageMirror: !!getSettings().packageMirror?.enabled,
+        }))}`,
+      );
       const lastSync = remoteThemeSyncAt.get(syncKey) ?? 0;
       const themeDue = Date.now() - lastSync > REMOTE_THEME_SYNC_TTL_MS;
       const provisionDigest = shippedProvisionDigest();
@@ -1596,6 +1704,30 @@ if (gotSingleInstanceLock) {
     // extensions are needed for the tree-nav bridge, so ship them regardless.)
     if (opts.wsl) {
       const distro = opts.wsl.distro;
+      const wslKey = `wsl:${distro}`;
+      const plan = provisionPlan({
+        transport: "wsl",
+        agentDirOverride: false,
+        packageMirror: !!getSettings().packageMirror?.enabled,
+      });
+      debugLog("provision", `wsl:${distro}: ${describePlan(plan)}`);
+      if (planned(plan, "userPackages")) {
+        // 2026-10-20：WSL 一直没有接用户包镜像（密码/免密都有），是矩阵里唯一
+        // 一格真的缺失 —— 与那两条通道同一套 reconcilePackages + CommandRunner。
+        void (async () => {
+          try {
+            const run: CommandRunner = (options) => runWslCommand({ distro, wslBin: findWslBin(), ...options });
+            const result = await reconcilePackages(run, readLocalPackages());
+            if (!result.ok) console.error(`[packages] WSL ${distro} mirror failed:`, result.error ?? "unknown");
+            else if (result.installed.length || result.removed.length)
+              console.log(
+                `[packages] WSL ${distro} mirror: installed ${result.installed.join(", ")}, removed ${result.removed.join(", ")}`,
+              );
+          } catch (e) {
+            console.error(`[packages] WSL ${distro} mirror error:`, e instanceof Error ? e.message : e);
+          }
+        })();
+      }
       void syncWslExtensions(distro);
       void syncWslSkills(distro);
       // The official packages in the distro (ADR 0018 补记): the UNC file sync
@@ -3973,6 +4105,38 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     }
   }
 
+  /**
+   * The CURRENT name of every listed session, read ON THE SERVER over the SFTP
+   * connection we already hold (one exec channel, one command per batch).
+   *
+   * Why not the file window: a rename is an appended `session_info`, and pi
+   * keeps appending messages after it — in the reported case the entry sat
+   * 3.7 MB before EOF, so no bounded window of the file can see it. Reading
+   * backwards that far over SFTP costs megabytes per file (~1.1 MB/s on the
+   * reference link), while the server's own grep reads local disk
+   * (45 sessions / 357 MB ≈ 0.8 s warm) and sends back a few hundred bytes.
+   *
+   * `null` means the server refused exec (an sftp-only sshd is a real setup):
+   * the caller then keeps its previous head+tail window. It must NEVER be read
+   * as "no session has a name" — see `session-name-lookup.ts`.
+   */
+  async function lookupSessionNamesOnServer(
+    client: SftpClient,
+    sessionDir: string,
+    entries: SessionEntry[],
+  ): Promise<Map<string, SessionNameInfo> | null> {
+    const connection = connectionOf(client);
+    if (!connection) return null;
+    const fileNames = [...new Set(entries.map((entry) => posixPath.basename(entry.path)).filter(Boolean))];
+    if (fileNames.length === 0) return new Map();
+    const result = await execOnConnection(connection, sessionNameLookupCommand(sessionDir, fileNames));
+    if (!result.ok) {
+      debugLog("sessions", `remote name lookup unavailable (${sessionDir}): ${result.error}`);
+      return null;
+    }
+    return parseSessionNameLookup(result.stdout);
+  }
+
   async function hydrateRemoteSessionsRange(
     remote: RemoteOpts,
     remoteCwd: string,
@@ -3983,13 +4147,15 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     if (endIndex <= startIndex) return currentSessions;
     return withSftp(remote, async (client, homeDir) => {
       const sessionDir = posixPath.join(remoteAgentDir(remote, homeDir), "sessions", encodeCwd(resolveRemotePath(remoteCwd, homeDir)));
-      const hydratedRange = await Promise.all(currentSessions.slice(startIndex, endIndex).map(async (entry) => {
+      const batch = currentSessions.slice(startIndex, endIndex);
+      // Names first, from the authority (one command for the whole batch).
+      const names = await lookupSessionNamesOnServer(client, sessionDir, batch);
+      const hydratedRange = await Promise.all(batch.map(async (entry) => {
         try {
-          // Range reads: head (first 128 KiB) always; tail (last 64 KiB)
-          // only for oversize files. The sidebar's fields live in the head;
-          // but pi appends session_info RENAME entries to the END of the
-          // JSONL (mirrors pty.ts's local head+tail 64 KiB title read), so
-          // without the tail a renamed large session loses its title. Full
+          // Range reads: head (first 128 KiB) always — first message and count
+          // live there. The name comes from the server-side lookup above when
+          // it is available; only the FALLBACK path still pays for the tail
+          // (last 64 KiB) where pi appends `session_info` entries. Full
           // multi-MB downloads were the dominant cost of remote sidebar
           // loading on high-latency links; never go back to client.get(full).
           // messageCount saturates at what fits in the window ("N 条" is
@@ -3999,7 +4165,12 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
           const headRaw = await client.get(path, undefined, headOpts);
           const head = Buffer.isBuffer(headRaw) ? headRaw : Buffer.from(String(headRaw));
           let text = head.toString("utf8");
-          if ((entry.size || 0) > REMOTE_SESSION_READ_BYTE_LIMIT) {
+          const served = names?.get(posixPath.basename(path));
+          // "读不到 ≠ 不存在": an unreadable file (and a lookup that did not
+          // happen at all) must fall back to the tail window; only a file the
+          // server could read and found no `session_info` in skips it.
+          const needFallback = names === null || (served !== undefined && "unreadable" in served);
+          if (needFallback && (entry.size || 0) > REMOTE_SESSION_READ_BYTE_LIMIT) {
             try {
               const tailOpts = { readStreamOptions: { start: Math.max(0, entry.size - REMOTE_SESSION_TAIL_READ_BYTES), end: entry.size - 1 } } as unknown as Parameters<typeof client.get>[2];
               const tailRaw = await client.get(path, undefined, tailOpts);
@@ -4012,10 +4183,18 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
           // Cooperative parse (yields every 400 lines) — 4 files × 128 KiB of
           // JSON parsing must not land on the main-process event loop in one
           // synchronous burst (terminal streaming shares that loop).
-          return await parseSessionTextAsync(text, entry.path, {
+          const parsed = await parseSessionTextAsync(text, entry.path, {
             mtime: entry.mtime,
             size: entry.size || Buffer.byteLength(text, "utf8"),
-          }) ?? entry;
+          });
+          if (!parsed) return entry;
+          // Three states, kept apart on purpose: no usable server answer → keep
+          // what the bounded parse saw; the file has NO `session_info` → also
+          // keep the parsed (header) name; the file HAS one → that is the
+          // current name, where `null` is pi's explicit clear.
+          const named = served && !("unreadable" in served) ? served : null;
+          const name = named ? named.name : parsed.name;
+          return { ...parsed, name };
         } catch {
           return entry;
         }

@@ -55,6 +55,27 @@ describe("makeError", () => {
   });
 });
 
+describe("classifyError · 上游额度不足", () => {
+  it("真机样本（403 + insufficient_user_quota + 预扣费）判成 quota，不是 internal", () => {
+    const text =
+      '403: {"message":"预扣费额度失败, 用户剩余额度: ¥0.373110, 需要预扣费额度: ¥0.378780","type":"new_api_error","code":"insufficient_user_quota"}';
+    expect(classifyError(new Error(text))).toBe("quota");
+  });
+
+  it("OpenAI 口径的 insufficient_quota / exceeded your current quota 同样是 quota", () => {
+    expect(classifyError(new Error("insufficient_quota: You exceeded your current quota"))).toBe("quota");
+    expect(classifyError(new Error("429 You exceeded your current quota, please check your plan"))).toBe("quota");
+    expect(classifyError(new Error("余额不足，请充值"))).toBe("quota");
+  });
+
+  it("它不再被说成「客户端内部错误」", () => {
+    const appError = toAppError(new Error("预扣费额度失败, 用户剩余额度: ¥0.37"), { title: "本轮没有完成" });
+    expect(appError.code).toBe("quota");
+    expect(appError.hint).toContain("额度");
+    expect(appError.retryable).toBe(false);
+  });
+});
+
 describe("toAppError", () => {
   it("uses the caller's context as the title and keeps the technical cause", () => {
     const e = toAppError(Object.assign(new Error("ENOENT: no such file, open '/data/x'"), { code: "ENOENT" }), {

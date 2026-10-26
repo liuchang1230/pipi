@@ -8,7 +8,7 @@
  * user can hand a maintainer something better than "it broke".
  */
 import { useState } from "react";
-import { useFailureStore, type FailureRecord } from "../stores/failureStore";
+import { barFailure, useFailureStore, type FailureRecord } from "../stores/failureStore";
 import { useOverlayDismiss } from "./overlay-dismiss";
 
 function copyableLine(f: FailureRecord): string {
@@ -24,7 +24,8 @@ export function FailureCenter() {
   // Backdrop dismissal needs a press AND a release on the backdrop itself, else a
   // text selection dragged past the dialog edge closes it (overlay-dismiss.ts).
   const overlayDismiss = useOverlayDismiss(() => setOpen(false));
-  const newest = failures[0];
+  // 浮动条只挑「没有在别处显示过」的失败（`quiet` 记录只进清单）。
+  const newest = barFailure(failures);
   if (!newest) return null;
 
   const dismiss = () => useFailureStore.getState().dismiss(newest.id);

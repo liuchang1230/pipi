@@ -5,124 +5,30 @@ import type { PiDrift } from "../shared/pi-drift";
 import type { TreePageRequest, TreePageResult } from "../shared/session-page";
 import type { WebSearchStatus } from "../shared/search-presets";
 import type { ControlSignal } from "../shared/extension-ui";
+import type { ExtensionUiSurface } from "../shared/extension-ui";
 import type { SubagentToolsSettings } from "../shared/subagent-tools";
 import type { CapabilityReport } from "../shared/capabilities";
-
-export interface FileReadResult {
-  content: string;
-  bytes: number;
-  isBinary: boolean;
-  truncated?: boolean;
-  image?: { mimeType: string; base64: string };
-  error?: string;
-}
-
-export interface FileMentionResult {
-  files: Array<{ path: string; type: "file" | "directory" }>;
-  error?: string;
-}
-
-export type FileOpResult = { ok: true } | { ok: false; error: string };
-
-export interface TabSummary {
-  id: string;
-  kind: "agent" | "connection";
-  cwd: string;
-  sessionPath?: string;
-  title: string;
-  isRemote?: boolean;
-  remoteKey?: string;
-  remoteHost?: string;
-  remoteUser?: string;
-  remotePort?: number;
-  /** Remote profile's agentDir override (model-sync scoping / history keys). */
-  remoteAgentDir?: string;
-  /** Whether this tab runs the pi TUI (local tabs always; remote unless startPi:false). */
-  pi: boolean;
-  isWsl?: boolean;
-  wslDistro?: string;
-  /** Project directory for remote/WSL tabs ("where this session runs").
-   *  `cwd` is the LOCAL path for those tabs, so this is the only field that
-   *  can label a session with its project. */
-  remoteDir?: string;
-  /** rpc = headless ChatPane (remote/WSL); sdk = in-process ChatPane (local);
-   *  pty = terminal view (the default for new tabs). */
-  mode?: "rpc" | "sdk" | "pty";
-  /** Connection shell tabs only: "ready" after the remote shell confirmed,
-   *  "failed" when ssh exited before that. */
-  sshState?: "ready" | "failed";
-  /** RPC remote tabs only: true once pi actually booted and answered get_state
-   *  — the sidebar must not call a server "connected" just because a tab
-   *  exists (a session stuck at auth has a tab but no working pi). */
-  remoteReady?: boolean;
-}
-
-export interface SessionListItem {
-  path: string;
-  sessionId: string;
-  mtime: number;
-  size: number;
-  messageCount: number;
-  firstMessage: string;
-  name: string | null;
-}
-
-export interface RemoteSessionListResult {
-  sessions: SessionListItem[];
-  error?: string;
-  diagnostics?: {
-    resolvedCwd: string;
-    sessionDir: string;
-    fileCount: number;
-  };
-}
-
-export interface ModelConfigItem {
-  id: string;
-  name: string;
-  baseUrl: string;
-  apiKey?: string;
-  model: string;
-  provider?: string;
-  availableModels?: string[];
-  contextWindow?: number;
-  maxTokens?: number;
-  providerConfig?: ProviderEditorConfig;
-  modelSpecs?: Record<string, ModelEditorSpec>;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface RemoteTarget {
-  host: string;
-  user: string;
-  port?: number;
-  path?: string;
-  password?: string;
-  agentDir?: string;
-}
-
-export interface WslTarget {
-  distro: string;
-  path?: string;
-}
-
-/** Connection target for a remote/WSL operation: a live tab id (string, the
- *  historical form) or an explicit connection profile. The profile form lets
- *  file + session reads work without a connection tab existing at all. */
-export type IpcTargetRef = string | { tabId?: string; remote?: RemoteTarget; wsl?: WslTarget };
-
-export interface TargetPayload {
-  tabId?: string;
-  remote?: RemoteTarget;
-  wsl?: WslTarget;
-}
+import type {
+  AppApi,
+  FileMentionResult,
+  FileOpResult,
+  FileNode,
+  FileReadResult,
+  TargetRef,
+  ModelConfigItem,
+  RemoteSessionListResult,
+  RemoteTarget,
+  SessionListItem,
+  TabSummary,
+  TargetPayload,
+  WslTarget,
+} from "../shared/api";
 
 /** Normalize a target ref into the object shape main's handlers read. */
-const targetPayload = (target?: IpcTargetRef): TargetPayload =>
+const targetPayload = (target?: TargetRef): TargetPayload =>
   typeof target === "string" ? { tabId: target } : target ?? {};
 
-const api = {
+const api: AppApi = {
   // --- Tabs / terminal ---
   tab: {
     create: (opts: { cwd: string; sessionPath?: string; continueRecent?: boolean; title?: string; remote?: { host: string; user: string; port?: number; path?: string; password?: string; startPi?: boolean; agentDir?: string }; wsl?: { distro: string; path?: string } }): Promise<string> =>
@@ -251,11 +157,11 @@ const api = {
    * snapshot is not an optimisation, it is the only way the renderer can learn
    * what the extensions declared before it was mounted.
    */
-  rpcUiSnapshot: (id: string): Promise<{ seq: number; surface: Record<string, unknown> }> =>
-    ipcRenderer.invoke("tab:rpc-ui-snapshot", id),
-  onRpcUiState: (id: string, callback: (state: { seq: number; surface: Record<string, unknown> }) => void): (() => void) => {
+  rpcUiSnapshot: (id: string): Promise<{ seq: number; surface: ExtensionUiSurface }> =>
+    ipcRenderer.invoke("tab:rpc-ui-snapshot", id) as Promise<{ seq: number; surface: ExtensionUiSurface }>,
+  onRpcUiState: (id: string, callback: (state: { seq: number; surface: ExtensionUiSurface }) => void): (() => void) => {
     const channel = `tab:rpc-ui-state:${id}`;
-    const handler = (_e: Electron.IpcRendererEvent, state: { seq: number; surface: Record<string, unknown> }) => callback(state);
+    const handler = (_e: Electron.IpcRendererEvent, state: { seq: number; surface: ExtensionUiSurface }) => callback(state);
     ipcRenderer.on(channel, handler);
     return () => ipcRenderer.removeListener(channel, handler);
   },
@@ -369,25 +275,25 @@ const api = {
 
   // --- File tree + viewer ---
   file: {
-    list: (target?: IpcTargetRef, dirPath?: string, rootPath?: string, noCache?: boolean): Promise<unknown> =>
-      ipcRenderer.invoke("file:list", { ...targetPayload(target), dirPath, rootPath, noCache }),
+    list: (target?: TargetRef, dirPath?: string, rootPath?: string, noCache?: boolean): Promise<FileNode[]> =>
+      ipcRenderer.invoke("file:list", { ...targetPayload(target), dirPath, rootPath, noCache }) as Promise<FileNode[]>,
     /** Lazy tree: list one directory's children on expand (local, SSH, WSL). */
-    listDirChildren: (rootPath: string | undefined, target: IpcTargetRef | undefined, relDir: string, noCache?: boolean): Promise<unknown> =>
-      ipcRenderer.invoke("file:list-dir", { ...targetPayload(target), rootPath, relDir, noCache }),
+    listDirChildren: (rootPath: string | undefined, target: TargetRef | undefined, relDir: string, noCache?: boolean): Promise<FileNode[]> =>
+      ipcRenderer.invoke("file:list-dir", { ...targetPayload(target), rootPath, relDir, noCache }) as Promise<FileNode[]>,
     resolveLink: (input: { tabId?: string; rootPath?: string; currentPath?: string; href: string }): Promise<{ ok: true; relPath: string; tabId?: string; rootPath?: string } | { ok: false }> =>
       ipcRenderer.invoke("file:resolve-link", input),
-    read: (target: IpcTargetRef | undefined, relPath: string, rootPath?: string, mention?: boolean): Promise<FileReadResult> =>
+    read: (target: TargetRef | undefined, relPath: string, rootPath?: string, mention?: boolean): Promise<FileReadResult> =>
       ipcRenderer.invoke("file:read", { ...targetPayload(target), relPath, rootPath, mention }),
     /** Bounded recursive file index for @-mention completion in the chat. */
     searchMentions: (tabId: string, query: string): Promise<FileMentionResult> =>
       ipcRenderer.invoke("file:search-mentions", { tabId, query }),
-    write: (target: IpcTargetRef | undefined, relPath: string, content: string, rootPath?: string): Promise<FileOpResult> =>
+    write: (target: TargetRef | undefined, relPath: string, content: string, rootPath?: string): Promise<FileOpResult> =>
       ipcRenderer.invoke("file:write", { ...targetPayload(target), relPath, content, rootPath }),
-    mkdir: (target: IpcTargetRef | undefined, relPath: string, rootPath?: string): Promise<FileOpResult> =>
+    mkdir: (target: TargetRef | undefined, relPath: string, rootPath?: string): Promise<FileOpResult> =>
       ipcRenderer.invoke("file:mkdir", { ...targetPayload(target), relPath, rootPath }),
-    delete: (target: IpcTargetRef | undefined, relPath: string, rootPath?: string): Promise<FileOpResult> =>
+    delete: (target: TargetRef | undefined, relPath: string, rootPath?: string): Promise<FileOpResult> =>
       ipcRenderer.invoke("file:delete", { ...targetPayload(target), relPath, rootPath }),
-    rename: (target: IpcTargetRef | undefined, relPath: string, newName: string, rootPath?: string): Promise<FileOpResult> =>
+    rename: (target: TargetRef | undefined, relPath: string, newName: string, rootPath?: string): Promise<FileOpResult> =>
       ipcRenderer.invoke("file:rename", { ...targetPayload(target), relPath, newName, rootPath }),
     /** Reveal a LOCAL file/folder in the OS file explorer (tree right-click). */
     reveal: (input: { tabId?: string; remote?: RemoteTarget; wsl?: WslTarget; rootPath?: string; relPath: string }): Promise<FileOpResult> =>
@@ -492,25 +398,25 @@ const api = {
       ipcRenderer.invoke("session:transcript-from-file", tabId, opts),
     listProjects: (): Promise<string[]> =>
       ipcRenderer.invoke("session:list-projects"),
-    listRemote: (target: IpcTargetRef, remoteCwd?: string): Promise<RemoteSessionListResult> =>
+    listRemote: (target: TargetRef, remoteCwd?: string): Promise<RemoteSessionListResult> =>
       ipcRenderer.invoke("session:list-remote", targetPayload(target), remoteCwd),
     onLocalUpdated: (callback: (payload: { cwd: string; sessions: SessionListItem[] }) => void): (() => void) => {
       const handler = (_e: Electron.IpcRendererEvent, payload: { cwd: string; sessions: SessionListItem[] }) => callback(payload);
       ipcRenderer.on("session:local-updated", handler);
       return () => ipcRenderer.removeListener("session:local-updated", handler);
     },
-    delete: (path: string, target?: IpcTargetRef): Promise<{ ok: boolean; error?: string }> =>
+    delete: (path: string, target?: TargetRef): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke("session:delete", { path, ...targetPayload(target) }),
-    rename: (path: string, name: string, target?: IpcTargetRef): Promise<{ ok: boolean; error?: string }> =>
+    rename: (path: string, name: string, target?: TargetRef): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke("session:rename", path, name, targetPayload(target)),
     onRemoteUpdated: (callback: (payload: { tabId?: string; remoteKey?: string; remoteCwd: string; sessions: SessionListItem[]; hydratedCount?: number; totalCount?: number }) => void): (() => void) => {
       const handler = (_e: Electron.IpcRendererEvent, payload: { tabId?: string; remoteKey?: string; remoteCwd: string; sessions: SessionListItem[]; hydratedCount?: number; totalCount?: number }) => callback(payload);
       ipcRenderer.on("session:remote-updated", handler);
       return () => ipcRenderer.removeListener("session:remote-updated", handler);
     },
-    setRemoteHydrationPaused: (target: IpcTargetRef, remoteCwd: string, paused: boolean): Promise<boolean> =>
+    setRemoteHydrationPaused: (target: TargetRef, remoteCwd: string, paused: boolean): Promise<boolean> =>
       ipcRenderer.invoke("session:set-remote-hydration-paused", targetPayload(target), remoteCwd, paused),
-    prioritizeRemote: (target: IpcTargetRef, remoteCwd: string, priority?: number): Promise<boolean> =>
+    prioritizeRemote: (target: TargetRef, remoteCwd: string, priority?: number): Promise<boolean> =>
       ipcRenderer.invoke("session:prioritize-remote", targetPayload(target), remoteCwd, priority),
   },
 
@@ -527,11 +433,11 @@ const api = {
       ipcRenderer.on("remote:status", handler);
       return () => ipcRenderer.removeListener("remote:status", handler);
     },
-    setBrowsePath: (target: IpcTargetRef, path: string): Promise<boolean> =>
+    setBrowsePath: (target: TargetRef, path: string): Promise<boolean> =>
       ipcRenderer.invoke("remote:set-browse-path", targetPayload(target), path),
-    getBrowsePath: (target: IpcTargetRef): Promise<string | null> =>
+    getBrowsePath: (target: TargetRef): Promise<string | null> =>
       ipcRenderer.invoke("remote:get-browse-path", targetPayload(target)),
-    getInfo: (target: IpcTargetRef): Promise<{ host: string; user: string; port?: number; path?: string; password?: string; startPi?: boolean; agentDir?: string; isWsl?: boolean } | null> =>
+    getInfo: (target: TargetRef): Promise<{ host: string; user: string; port?: number; path?: string; password?: string; startPi?: boolean; agentDir?: string; isWsl?: boolean } | null> =>
       ipcRenderer.invoke("remote:get-info", targetPayload(target)),
     listHistory: (): Promise<any[]> => ipcRenderer.invoke("remote:list-history"),
     deleteHistory: (target: { host: string; user: string; port: number; agentDir?: string }): Promise<boolean> =>
@@ -549,4 +455,6 @@ const api = {
 
 contextBridge.exposeInMainWorld("api", api);
 
-export type AppApi = typeof api;
+// 面的定义只有一份：src/shared/api.ts。这里再导出一次是为了让 preload 的
+// 使用者（测试 / 未来的 smoke 脚本）能直接引用到同一个名字。
+export type { AppApi };

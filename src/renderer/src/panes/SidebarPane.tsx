@@ -11,6 +11,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { FileContextMenu, PromptDialog, ConfirmDialog } from "../FileDialogs";
 import { sortFileNodes, useTreeStore } from "../stores/treeStore";
+import { canRevealInExplorer } from "./reveal-in-explorer";
+import { isLocalProjectActive as isLocalProjectActiveOf, isRemoteProjectActive as isRemoteProjectActiveOf } from "./sidebar-active";
+import type { TabInfo } from "../stores/types";
 import {
   useSessionsStore,
   needsHydration,
@@ -306,11 +309,8 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   const handleRevealInExplorer = useCallback(async (node: FileNode) => {
     const origin = useTreeStore.getState().treeOrigin;
     if (!origin) return;
-    if (origin.isRemote) {
-      // WSL only: main maps the linux path to \\wsl$\distro\... and reveals.
-      const tab = origin.tabId ? useTabsStore.getState().tabs.find((t) => t.id === origin.tabId) : undefined;
-      if (!tab?.wsl) return;
-    }
+    // 判据是树列表自己的来源（见 reveal-in-explorer.ts）：SSH 来源没有 Windows 位置。
+    if (!canRevealInExplorer(origin)) return;
     try {
       const res = await window.api.file.reveal({ tabId: origin.tabId, remote: origin.remote, wsl: origin.wsl, rootPath: origin.rootPath, relPath: node.path });
       if (!res.ok) useUiStore.getState().showToast(res.error || "无法在资源管理器中定位", "err");
@@ -691,6 +691,7 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   return (
     <>
       <Sidebar
+        tabs={tabs}
         leftWidth={leftWidth}
         sidebarRef={sidebarRef}
         sideTopRef={sideTopRef}
@@ -790,7 +791,7 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
                   { label: "重命名", icon: "pencil" as const, onSelect: () => setFilePrompt({ kind: "rename", title: "重命名", node: treeCtx.node }) },
                   // Local browse or WSL (\\wsl$ UNC) only: SSH files have no
                   // Windows location to reveal.
-                  ...(!treeOrigin?.isRemote || (treeOrigin.tabId && tabs.find((t) => t.id === treeOrigin.tabId)?.wsl)
+                  ...(canRevealInExplorer(treeOrigin)
                     ? [{ label: "打开文件所在位置", icon: "external-link" as const, onSelect: () => void handleRevealInExplorer(treeCtx.node!) }]
                     : []),
                   { label: "删除", icon: "trash" as const, danger: true, onSelect: () => setFileConfirm({ node: treeCtx.node! }) },
@@ -864,6 +865,9 @@ interface SidebarProps {
   projectSessionStatus: Record<string, "idle" | "loading" | "ready" | "empty" | "error">;
   activeTab: string | null;
   activeSessionPath: string | null;
+  /** 全量标签：远程项目的「当前」判定要读标签自己的落点（remoteKey/remoteDir），
+   *  不能再用服务器共享的 tabId（2026-10-21 真机回归，见 sidebar-active.ts）。 */
+  tabs: TabInfo[];
   tree: FileNode[];
   remoteHydration: RemoteHydrationState;
   fileTreeStatus: "idle" | "loading" | "refreshing" | "error";
@@ -910,6 +914,7 @@ const Sidebar = memo(function Sidebar({
   projectSessionStatus,
   activeTab,
   activeSessionPath,
+  tabs,
   tree,
   remoteHydration,
   fileTreeStatus,
@@ -937,13 +942,20 @@ const Sidebar = memo(function Sidebar({
 }: SidebarProps) {
   // Stable per-section active predicates (memoized) so the memoized section
   // components don't re-render on every Sidebar render.
+  // 谁是「当前项目」由纯判定拥有（sidebar-active.ts，2026-10-21 真机回归：
+  // 旧写法拿 `project.tabId === activeTab` 比较，而 remote-servers 给同一服务器的
+  // **每个**项目都写同一个 tabId —— 打开一条会话会把整台服务器的项目都点亮）。
+  const activeCtx = useMemo(
+    () => ({ tabs, activeTab, activeSessionPath }),
+    [tabs, activeTab, activeSessionPath],
+  );
   const isLocalProjectActive = useCallback(
-    (project: ProjectGroup) => !isRemote && (cwd === project.cwd || project.sessions.some((s) => s.path === activeSessionPath)),
-    [isRemote, cwd, activeSessionPath],
+    (project: ProjectGroup) => isLocalProjectActiveOf(project, { ...activeCtx, cwd, isRemote }),
+    [activeCtx, cwd, isRemote],
   );
   const isRemoteProjectActive = useCallback(
-    (project: ProjectGroup) => project.tabId === activeTab || project.sessions.some((s) => s.path === activeSessionPath),
-    [activeTab, activeSessionPath],
+    (project: ProjectGroup) => isRemoteProjectActiveOf(project, activeCtx),
+    [activeCtx],
   );
   return (
     <aside className={`sidebar${treeCollapsed ? " tree-collapsed" : ""}`} ref={sidebarRef} style={{ width: leftWidth, flex: "0 0 auto" }}>

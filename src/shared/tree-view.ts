@@ -119,7 +119,9 @@ export function applyVisibility<T extends TreeFlatLike>(
     else if (filterMode === "no-tools") passes = !isSettingsEntry(e) && !(e.type === "message" && e.message?.role === "toolResult");
     else if (filterMode === "labeled-only") passes = f.node.label !== undefined;
     else if (filterMode === "all") passes = true;
-    else passes = !isSettingsEntry(e);
+    // 默认视图 = 「会话结构」：工具调用折进所属回合（行上留一个「工具 N」入口），
+    // 簿记条目也不出现。2026-10-18 之前工具结果默认成行，树里一半是工具噪声。
+    else passes = !isSettingsEntry(e) && !(e.type === "message" && e.message?.role === "toolResult");
     if (!passes) continue;
     if (tokens.length > 0 && !tokens.every((t) => searchableText(f.node).toLowerCase().includes(t))) continue;
     out.push(f);

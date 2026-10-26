@@ -37,6 +37,8 @@ import { UiDialog, handleFireAndForget, type UiRequest } from "../dialogs/UiDial
 } from "../dialogs/QuestionnaireDialog";
 import { TreeDialog } from "../dialogs/TreeDialog";
 import { CHAT_MARKDOWN_MAX_CHARS, MessageView, fmtTokens } from "./transcript/messages";
+import { ChatHero } from "../components/ChatHero";
+import { useEdgeFade } from "./edge-fade";
 import { CapabilitiesDialog } from "../dialogs/CapabilitiesDialog";
 import { docksPrompt } from "../dialogs/tree-dock";
 import { treeNavPending } from "../stores/treeNavStore";
@@ -62,6 +64,23 @@ import {
 } from "./chat-transcript-wait";
 import { TRANSCRIPT_WINDOW_MESSAGES, isInternalProbeId } from "../../../shared/transcript";
 import { retryBannerText } from "../../../shared/retry-message";
+
+/**
+ * 视口诊断（[viewport]）：谁动了 `scrollTop`。
+ *
+ * 「发送后页面上跳、而且停住」这类报告，只看界面分不清是**我们写了 scrollTop**、
+ * 还是**内容高度变了**。这个分支里唯一会写滚动位置的地方就是 `setScrollTop` ——
+ * 把它与 `followPaused` 的翻转记进 pipi-debug.log，用户复现一次就能定性。
+ * 量级：每次真实滚动/翻转一行，短。
+ */
+function logViewport(line: string): void {
+  try {
+    window.api.debug.log(`[viewport] ${line}`, "info");
+  } catch {
+    /* 单测/无 window：诊断不影响会话 */
+  }
+}
+
 
 /** "65" → "1m 5s" (running-time display). */
 function fmtElapsed(s: number): string {
@@ -327,6 +346,13 @@ const ChatTimeline = memo(function ChatTimeline({
   // 这类状态变化触发重渲染；无变化的转移身份稳定，所以「派发 → 重渲染 → 再派发」
   // 不会自激（这正是 module 契约第 8 条要保证的事）。
   const scrollRef = useRef<HTMLDivElement>(null);
+  /*
+   * 滚动边界淡出：只淡**上沿**。下沿贴着输入框（`.chat-input-wrap` 紧跟本容器），
+   * 在那里淡出会把读者正在读的最后一行压暗；顶部的硬裁切才是真正让人以为
+   * 「上面被挡住了」的那一条（借鉴 percho 的同款取舍）。
+   * 只写 data-*，不 setState、不改 scrollTop —— 不动 transcript-viewport 的所有权。
+   */
+  useEdgeFade(scrollRef, "top", wait.kind);
   const [layoutEpoch, bumpLayoutEpoch] = useReducer((n: number) => n + 1, 0);
   const onLayoutChange = useCallback(() => bumpLayoutEpoch(), []);
   const rebuildPinRef = useRef(false);
@@ -340,7 +366,7 @@ const ChatTimeline = memo(function ChatTimeline({
    */
   const transcriptKey = useTabsStore((s) => {
     const tab = s.tabs.find((t) => t.id === tabId);
-    return `${tabId} ${tab?.sessionPath ?? ""}`;
+    return `${tabId}\u0000${tab?.sessionPath ?? ""}`;
   });
   const [, bumpViewport] = useReducer((n: number) => n + 1, 0);
   const pendingFramesRef = useRef<Set<number>>(new Set());
@@ -353,7 +379,12 @@ const ChatTimeline = memo(function ChatTimeline({
       },
       setScrollTop: (px) => {
         const el = scrollRef.current;
-        if (el) el.scrollTop = px;
+        if (!el) return;
+        const from = el.scrollTop;
+        el.scrollTop = px;
+        if (Math.round(px) !== Math.round(from)) {
+          logViewport(`setScrollTop ${Math.round(from)} -> ${Math.round(px)} sh=${el.scrollHeight} ch=${el.clientHeight}`);
+        }
       },
     }),
     [],
@@ -364,9 +395,16 @@ const ChatTimeline = memo(function ChatTimeline({
    */
   const dispatchViewport = useCallback(
     (event: ViewportEvent): void => {
+      const pausedBefore = viewportRef.current.followPaused;
       const out = step(viewportRef.current, event, viewportAdapter);
       const changed = out.state !== viewportRef.current;
       viewportRef.current = out.state;
+      if (out.state.followPaused !== pausedBefore) {
+        const m = viewportAdapter.measure();
+        logViewport(
+          `${event.type} paused ${pausedBefore}->${out.state.followPaused} st=${Math.round(m.scrollTop)} sh=${m.scrollHeight} ch=${m.clientHeight} total=${"total" in event ? event.total : "-"}`,
+        );
+      }
       for (const effect of out.effects) {
         const next: ViewportEvent = effect.type === "请求补钉" ? { type: "补钉到点" } : { type: "解锁已到" };
         const frame = requestAnimationFrame(() => {
@@ -515,7 +553,7 @@ const ChatTimeline = memo(function ChatTimeline({
     <div className="chat-pane-transcript">
       {/* 上滚手势先暂停跟随；滚动完成由视口判断是否回到底部。 */}
       <div
-        className="chat-scroll"
+        className="chat-scroll edge-fade"
         ref={scrollRef}
         onScroll={() => dispatchViewport({ type: "滚动已到" })}
         onWheel={(e) => {
@@ -525,7 +563,7 @@ const ChatTimeline = memo(function ChatTimeline({
           }
         }}
       >
-      {wait.kind === "boot-connecting" || wait.kind === "boot-starting" || wait.kind === "empty" ? (
+      {wait.kind === "boot-connecting" || wait.kind === "boot-starting" ? (
         <div className="chat-placeholder">{wait.text}</div>
       ) : null}
       {wait.kind === "history" && (
@@ -557,6 +595,13 @@ const ChatTimeline = memo(function ChatTimeline({
       </div>
       <div className="chat-scroll-end" />
       </div>
+      {/**
+        * 空会话（pi 已就绪、历史已到、确实没有消息）：中置一张构造稿字标。
+        * 它绝对定位在 `.chat-pane-transcript` 上、`pointer-events: none`，
+        * 输入框与滚动区都不动 —— 空态变好看，不换任何布局前提。
+        * 有横幅（失败/退出/不响应）时不显示：那些情境下「开始对话」的邀请是错的话。
+        */}
+      {wait.kind === "empty" && !timeline.lastError && !timeline.exited && <ChatHero hint={wait.text} />}
       {/**
         * 状态浮层（ChatStatusOverlays）：压缩中 / 压缩完成 / 重试 / 排队 / 错误。
         * 它们渲染在滚动容器的**兄弟定位层**里，不参与消息流的布局 —— 出现/消失
@@ -1982,6 +2027,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     }
     // Keep the authored @path in the visible chat history; only Pi receives
     // the expanded <file> context, matching the native TUI's UX.
+    logViewport(`SEND chars=${text.length}`);
     useChatStore.getState().sendPrompt(tabId, `${text}${attachments.join("")}`, images.length ? images : undefined, text);
     setInput((current) => current === input ? "" : current);
     // The extension's awaited text was about the draft that just went out;
@@ -2540,8 +2586,10 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
             文字上下跳（探针 diagnose-tool-jitter：ch 505→479→505，每回合两跳）。
             预留槽位后出现/消失只换内容不改几何。 */}
         <div className={`chat-turn-status ${phaseActive || completionVisible ? "" : "empty"} ${phase === "completed" ? "completed" : ""}`} aria-hidden={!phaseActive && !completionVisible}>
-          {phaseActive && <span className="chat-turn-spinner" />}
-          <span>{phaseActive || completionVisible ? phaseLabel[phase] : ""}</span>
+          {/* 状态用一枚着色 glyph + 扫光文字表达，不再转圈：转圈只说「在忙」，
+              扫光的方向感把「还在往前走」画出来（借鉴 percho 的 shimmer-sweep）。 */}
+          {phaseActive && <span className="chat-turn-dot" aria-hidden="true" />}
+          <span className={phaseActive ? "sweep-text" : undefined}>{phaseActive || completionVisible ? phaseLabel[phase] : ""}</span>
           {phaseActive && <span className="chat-turn-elapsed">已运行 {fmtElapsed(elapsed)}</span>}
         </div>
         {mentionOpen && (

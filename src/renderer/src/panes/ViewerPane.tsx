@@ -44,14 +44,12 @@ export function ViewerPane() {
   const [followSettingsState, setFollowSettingsState] = useState<"loading" | "ready" | "error">("loading");
   const [followMenuOpen, setFollowMenuOpen] = useState(false);
 
-  // A width transition gives xterm's ResizeObserver a stable sequence of
-  // dimensions instead of a single abrupt reflow when the preview collapses.
-  // That eliminates the visible one-to-two-frame terminal distortion.
+  // 收起/展开的几何变化现在是**一次**的（没有宽度动画），中间面板的
+  // ResizeObserver 会在那一帧之后自己 fit 一次 —— 这里不再手动补发 `resize`
+  // （那会在 180ms 后再触发一轮与本次无关的重排）。保留 ref 只是为了记住
+  // 上一次状态，将来若真要加过渡不必重新引入。
   useEffect(() => {
-    if (wasCollapsedRef.current === viewerCollapsed) return;
     wasCollapsedRef.current = viewerCollapsed;
-    const timer = setTimeout(() => window.dispatchEvent(new Event("resize")), 180);
-    return () => clearTimeout(timer);
   }, [viewerCollapsed]);
 
   // Refs so the stable auto-follow listener never reads stale closures.
@@ -200,7 +198,12 @@ export function ViewerPane() {
   return (
     <aside
       className={`viewer${viewerCollapsed ? " collapsed" : ""}`}
-      style={{ width: viewerCollapsed ? 0 : rightWidth, transition: "width 160ms ease" }}
+      /* 收起/展开是**瞬时**的：曾经这里有一条 `transition: width 160ms ease`，
+         那 160ms 里中间面板每一帧都在重排（动的是 flex 宽度）—— 长转录的 60 条
+         markdown 重新折行 + xterm 每帧 fit + 预览内容重新折行，用户感知就是
+         「打开/关闭卡顿严重」（2026-10-21）。折中方案（只滑不重排）需要把预览改成
+         覆盖层，代价是中间内容在动画期间被盖住，不值得。 */
+      style={{ width: viewerCollapsed ? 0 : rightWidth }}
     >
       <div className="viewer-header">
         <button className="viewer-toggle" onClick={toggleViewer} title={viewerCollapsed ? "展开预览" : "收起预览"} aria-label={viewerCollapsed ? "展开预览" : "收起预览"}>

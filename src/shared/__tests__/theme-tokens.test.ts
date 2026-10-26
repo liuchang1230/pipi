@@ -11,12 +11,13 @@ describe("themeCssVars (generated CSS custom properties)", () => {
     const css = themeCssVars();
     expect(css.indexOf(":root")).toBeLessThan(css.indexOf('[data-theme="light"]'));
     // Dark values present in :root, light values in the override.
-    expect(css).toContain("--bg: #1c1c1e");
-    expect(css).toContain("--accent: #0a84ff");
-    expect(css).toContain("--hover: rgba(255, 255, 255, 0.05)");
-    expect(css).toContain('--bg: #f2f2f7');
-    expect(css).toContain("--accent: #0071e3");
-    expect(css).toContain("--hover: rgba(0, 0, 0, 0.045)");
+    // （2026-10-20 起为 percho 调色板，见 ADR 0025）
+    expect(css).toContain("--bg: #17171a");
+    expect(css).toContain("--accent: #8b5cf6");
+    expect(css).toContain("--hover: #2b2b31");
+    expect(css).toContain('--bg: #ffffff');
+    expect(css).toContain("--accent: #7c3aed");
+    expect(css).toContain("--hover: #f4f4f5");
     expect(css).toContain(`--mono: ${MONO_STACK}`);
   });
 
@@ -27,6 +28,10 @@ describe("themeCssVars (generated CSS custom properties)", () => {
       "--accent", "--accent-strong", "--success", "--danger", "--user-bg", "--assistant-bg",
       "--terminal-bg", "--hover", "--hover-medium", "--hover-strong",
       "--hover-soft", "--hover-faint", "--mono",
+      // percho token（ADR 0025）
+      "--ink-2", "--ink-faint", "--ink-working", "--border-strong", "--bubble", "--rule",
+      "--info", "--shadow-dialog", "--shimmer-highlight", "--markdown-code-bg",
+      "--markdown-quote-border", "--markdown-link-decoration", "--scrollbar-thumb", "--lg-ol",
     ]) {
       expect(css).toContain(`${name}:`);
     }

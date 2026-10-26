@@ -44,7 +44,7 @@
  * "（无匹配）". Identical snapshots (same entries + leaf) are dropped
  * instead of re-rendering — the poll costs nothing while nothing changes.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useUiStore } from "../stores/uiStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { useChatStore } from "../stores/chatStore";
@@ -53,7 +53,8 @@ import { indexToolCalls } from "../../../shared/tree-index";
 import { projectEntry, type SessionPageCursor, type SessionPageDegradation } from "../../../shared/session-page";
 import { restoreScrollTop, type ScrollAnchor } from "../../../shared/scroll-anchor";
 import { isInternalProbeId } from "../../../shared/transcript";
-import { flattenTree, isAlreadyAtTarget, isNavigationSettled, nearestVisibleAncestor, treeGutters, type TreeFlatRow, type TreeGutterLane } from "../../../shared/tree-layout";
+import { flattenTree, isAlreadyAtTarget, isNavigationSettled, nearestVisibleAncestor, type TreeFlatRow } from "../../../shared/tree-layout";
+import { computeTreeGraph, emptyGraphRow, GRAPH_LANE_W, type TreeGraphRow } from "../../../shared/tree-graph";
 import { activeFolds, applyVisibility, foldedAwayIds, formatEntryTime, type TreeFilterMode } from "../../../shared/tree-view";
 import { CONTROL_TREE_NAV_CANCELLED } from "../../../shared/extension-ui";
 import { TreeDock, type DockSelection, type SummaryChoice } from "./TreeDock";
@@ -213,21 +214,21 @@ function entryDisplay(node: TreeNode, toolCalls: Map<string, { name: string; arg
 
 // SummaryChoice（不摘要 / 自动摘要 / 自定义）是操作栏的语义，定在 tree-dock.ts 里，
 // 跟着规则一起走（以前这里另立一份同名类型）。
-const FILTER_LABELS: Record<TreeFilterMode, string> = {
-  default: "标准",
-  "user-only": "用户",
-  "no-tools": "无工具",
-  "labeled-only": "标签",
-  all: "全部",
-};
+/**
+ * 可见的筛选器。`标准`（工具折进回合）是默认形态：树只回答「谁说了什么、
+ * 分叉在哪」，工具条目在被点开的「全部」里。`no-tools` 从界面撤掉——它现在与
+ * 默认同义（类型保留，防止旧的测试/调用方断掉）。
+ */
+const FILTERS: Array<{ mode: TreeFilterMode; label: string; title: string }> = [
+  { mode: "default", label: "结构", title: "会话结构：工具调用折进回合，隐藏簿记条目" },
+  { mode: "user-only", label: "我", title: "只看用户消息（快速定位分支点）" },
+  { mode: "labeled-only", label: "标签", title: "只看有标签的节点" },
+  { mode: "all", label: "全部", title: "显示全部条目（含工具调用与簿记）" },
+];
+const filterLabel = (mode: TreeFilterMode): string => FILTERS.find((f) => f.mode === mode)?.label ?? mode;
 
 /** Row window around the viewport — long sessions mount ~2×40 rows, not all. */
 const WINDOW_MARGIN = 20;
-/** The connector gutter per row: one lane per branching ancestor plus this
- *  row's own connector. Computed from the rows that are actually RENDERED
- *  (see treeGutters in src/shared/tree-layout.ts) — the old single-glyph mark
- *  came from the full tree, so filtering could leave it pointing at nothing. */
-const NO_LANES: TreeGutterLane[] = [];
 /** `.tree-row` height from styles.css. One definition, because the window math
  *  and the spacer heights must agree or the scrollbar jitters. */
 const ROW_H = 24;
@@ -251,9 +252,64 @@ const TREE_NAV_PROBE_RETRY_MS = 1500;
  * HERE, from props that are stable between renders, so the parent does not have
  * to hand down freshly-allocated objects (which would defeat the memo).
  */
+const laneX = (lane: number) => lane * GRAPH_LANE_W + GRAPH_LANE_W / 2;
+
+/**
+ * 一行的泳道（SVG）。几何全部来自 shared/tree-graph.ts 的纯函数：
+ *  - `through`：穿过本行的其它分支，画满高；
+ *  - `started`：本行分叉出去的分支，从本行中心的节点拐下去；
+ *  - 本行自己的线段：上方（有祖先）+ 下方（这条分支还没到末端）；
+ *  - 圆点 = 本行节点，活动路径上实心强调色，其余空心。
+ */
+const TreeGraph = memo(function TreeGraph({ graph, width, rowHeight }: { graph: TreeGraphRow; width: number; rowHeight: number }) {
+  const mid = rowHeight / 2;
+  const x = laneX(graph.lane);
+  return (
+    <span className="tree-graph" style={{ width }}>
+      <svg width={width} height={rowHeight} aria-hidden="true">
+        {graph.through.map((lane) => (
+          <line key={`t${lane}`} className="tree-edge" x1={laneX(lane)} y1={0} x2={laneX(lane)} y2={rowHeight} />
+        ))}
+        {graph.started.map((lane) => {
+          const tx = laneX(lane);
+          const r = Math.min(5, Math.abs(tx - x) / 2);
+          const dir = tx > x ? 1 : -1;
+          return (
+            <path
+              key={`s${lane}`}
+              className={`tree-edge${graph.active ? " active" : ""}`}
+              d={`M ${x} ${mid} H ${tx - dir * r} Q ${tx} ${mid} ${tx} ${mid + r} V ${rowHeight}`}
+            />
+          );
+        })}
+        {graph.incoming && (
+          <line className={`tree-edge${graph.active ? " active" : ""}`} x1={x} y1={0} x2={x} y2={mid} />
+        )}
+        {graph.outgoing && (
+          <line className={`tree-edge${graph.active ? " active" : ""}`} x1={x} y1={mid} x2={x} y2={rowHeight} />
+        )}
+        <circle className={`tree-node${graph.active ? " active" : ""}`} cx={x} cy={mid} r={graph.active ? 4 : 3.5} />
+      </svg>
+    </span>
+  );
+});
+
+/**
+ * One tree row.
+ *
+ * 2026-10-18 重做：层级不再靠缩进与 ASCII 连接线（「根本看不清具体的分支」），
+ * 而是靠左侧真实的泳道图（`shared/tree-graph.ts`）。行内容保持原样：说话人、
+ * 预览、时间、分支数、标签、回退点、当前标记；工具条目默认折进回合，只在行上
+ * 留一个「N 工具」的入口（点它切到「全部」）。
+ *
+ * All per-row derived values (display label/text) are computed HERE, from props
+ * that are stable between renders, so the parent does not hand down freshly
+ * allocated objects (which would defeat the memo).
+ */
 const TreeRow = memo(function TreeRow({
   row,
-  lanes,
+  graph,
+  graphWidth,
   toolCalls,
   selectedId,
   folded,
@@ -261,11 +317,12 @@ const TreeRow = memo(function TreeRow({
   editPoint,
   onSelect,
   onToggleFold,
+  onShowTools,
 }: {
   row: TreeFlatRow;
-  /** Connector lanes (see treeGutters). Stable reference between renders, so
-   *  the memo below keeps working. */
-  lanes: TreeGutterLane[];
+  graph: TreeGraphRow;
+  /** 整个对话框共用一个泳道列宽：所有行的文字因此从同一个 x 开始。 */
+  graphWidth: number;
   toolCalls: Map<string, { name: string; args: unknown }>;
   selectedId: string | null;
   folded: Set<string>;
@@ -273,70 +330,65 @@ const TreeRow = memo(function TreeRow({
   editPoint: { path?: string } | undefined;
   onSelect: (id: string) => void;
   onToggleFold: (id: string) => void;
+  onShowTools: () => void;
 }) {
   const e = row.node.entry;
   const d = useMemo(() => entryDisplay(row.node, toolCalls), [row.node, toolCalls]);
   const isSelected = e.id === selectedId;
-  const hasChildren = row.node.children.length > 0;
   const branchCount = row.node.children.length;
   const isFolded = folded.has(e.id);
   const ts = formatEntryTime(e.timestamp);
+  const toolCount = useMemo(
+    () => row.node.children.filter((c) => c.entry.type === "message" && c.entry.message?.role === "toolResult").length,
+    [row.node],
+  );
+  // 折叠后可见子节点数会变成 0；按钮必须仍然在，否则没有展开的入口。
+  const canFold = graph.childCount > 0 || (isFolded && row.node.children.length > 0);
 
   return (
     <div
       data-row-id={e.id}
       data-role={e.message?.role ?? "other"}
-      // Measured by scripts/diagnose-tree-rows.mjs: same-level rows must share one
-      // left offset, and a click must be visibly distinguishable.
+      data-lane={graph.lane}
       data-indent={row.indent}
       data-selected={isSelected ? "1" : undefined}
       className={`tree-row${isSelected ? " selected" : ""}${row.onActivePath ? " on-active-path" : ""}${row.isCurrent ? " current" : ""}${leafId && !row.onActivePath ? " off-path" : ""}`}
       onClick={() => onSelect(e.id)}
-      onDoubleClick={() => hasChildren && onToggleFold(e.id)}
+      onDoubleClick={() => canFold && onToggleFold(e.id)}
       title={d.text || e.id}
     >
-      {/* Connector gutter: real lanes, so a fork and its siblings are tied
-          together by vertical lines instead of by one glyph that could point at
-          a filtered-out row. Fixed width per lane → the text column never
-          shifts (「同一层一定要对齐」). */}
-      <span className="tree-gutter" aria-hidden="true" data-gutter={lanes.join("")}>
-        {lanes.map((lane, i) => (
-          <i key={i} className="tree-lane">
-            {lane === " " ? "\u00a0" : lane}
-          </i>
-        ))}
-      </span>
-      {/* Indentation: one element per conversation level, each exactly one
-          `.tree-rail` wide (14 px in styles.css), so a row's content starts at
-          `level × 14px` by construction —
-          no glyph metric can drift it (the old ASCII `│  `/`├─ ` prefix did not
-          line up in a proportional font). */}
-      <span className="tree-rails" aria-hidden="true">
-        {Array.from({ length: row.indent }, (_, i) => (
-          <i key={i} className="tree-rail" />
-        ))}
-      </span>
-      <span
-        className="tree-fold"
-        onClick={(ev) => { ev.stopPropagation(); hasChildren && onToggleFold(e.id); }}
-      >
-        {hasChildren ? (isFolded ? "⊞" : "⊟") : ""}
-      </span>
-      <span className="tree-pathmark">{row.onActivePath ? "•" : ""}</span>
+      <TreeGraph graph={graph} width={Math.max(GRAPH_LANE_W, graphWidth * GRAPH_LANE_W)} rowHeight={ROW_H} />
+      {d.label && <span className={`tree-entrylabel ${d.cls}`}>{d.label}</span>}
+      <span className={`tree-entrytext ${d.cls}`}>{d.text || "（空内容）"}</span>
+      {toolCount > 0 && (
+        <button
+          className="tree-toolchip"
+          title={`这一回合有 ${toolCount} 次工具调用（点按切到「全部」查看）`}
+          onClick={(ev) => { ev.stopPropagation(); onShowTools(); }}
+        >
+          工具 {toolCount}
+        </button>
+      )}
       {branchCount > 1 && (
-        <span className="tree-branchcount" title={`此处有 ${branchCount} 条分支`}>
-          ⑂{branchCount}
-        </span>
+        <span className="tree-branchcount" title={`此处有 ${branchCount} 条分支`}>⑂{branchCount}</span>
       )}
       {row.node.label && <span className="tree-branch-tag">[{row.node.label}]</span>}
-      <span className={`tree-entrylabel ${d.cls}`}>{d.label}</span>
-      <span className={`tree-entrytext ${d.cls}`}>{d.text}</span>
-      {editPoint && <span className="tree-cp-tag" title={`回退点：此节点后文件已变更（${editPoint.path ?? "未知路径"}），可回退到此状态`}>⤺ 回退点</span>}
+      {editPoint && <span className="tree-cp-tag" title={`回退点：此节点后文件已变更（${editPoint.path ?? "未知路径"}），可回退到此状态`}>⤺</span>}
       {ts && <span className="tree-time" title={e.timestamp}>{ts}</span>}
       {row.isCurrent && <span className="tree-leaf-tag">当前</span>}
+      <button
+        className="tree-fold"
+        onClick={(ev) => { ev.stopPropagation(); if (canFold) onToggleFold(e.id); }}
+        tabIndex={canFold ? 0 : -1}
+        aria-label={isFolded ? "展开分支" : "折叠分支"}
+        title={canFold ? (isFolded ? `展开（${graph.childCount} 个直接子节点）` : "折叠这个分支") : ""}
+      >
+        {canFold ? (isFolded ? "⊞" : "⊟") : ""}
+      </button>
     </div>
   );
 });
+
 
 export function TreeDialog({
   tabId,
@@ -801,22 +853,6 @@ export function TreeDialog({
     [flat, filterMode, query, leafId],
   );
 
-  // Connector lanes are derived from the VISIBLE rows (not the full tree), so a
-  // marker can never point at a row the filter removed. Keyed by entry id: the
-  // arrays are stable between renders, which is what keeps TreeRow's memo alive
-  // while scrolling.
-  const lanesById = useMemo(
-    () => treeGutters(flat, new Set(visible.map((r) => r.node.entry.id))),
-    [flat, visible],
-  );
-  // One gutter width for the whole dialog (in lanes): all rows share it, so the
-  // text column stays aligned no matter how deep a row's branch nesting is.
-  const gutterLanes = useMemo(() => {
-    let max = 0;
-    for (const lanes of lanesById.values()) max = Math.max(max, lanes.length);
-    return max;
-  }, [lanesById]);
-
   // A fold only hides rows while its own row is rendered — see activeFolds.
   const folds = useMemo(() => activeFolds(visible, folded), [visible, folded]);
 
@@ -830,6 +866,19 @@ export function TreeDialog({
     const hidden = foldedAwayIds(flat, folds);
     return hidden.size === 0 ? visible : visible.filter((f) => !hidden.has(f.node.entry.id));
   }, [flat, visible, folds]);
+
+  // 泳道几何：基于**实际渲染**的行（过滤 + 折叠之后）。Keyed by id；折叠掉的分支
+  // 不再占道，展开后重新计算。纯函数，见 shared/tree-graph.ts。
+  const graphById = useMemo(
+    () => computeTreeGraph(flat, new Set(filtered.map((f) => f.node.entry.id))),
+    [flat, filtered],
+  );
+  // 泳道列宽 = 这一屏最宽的一行。所有行共用它，文字列才不会随分支深度左右跳
+  // （旧设计为「缩进列共享一个宽度」正是同一个理由）。
+  const graphWidth = useMemo(
+    () => filtered.reduce((max, f) => Math.max(max, graphById.get(f.node.entry.id)?.width ?? 1), 1),
+    [filtered, graphById],
+  );
 
   const selected = useMemo(() => {
     for (const f of flat) if (f.node.entry.id === selectedId) return f.node;
@@ -887,6 +936,8 @@ export function TreeDialog({
     // 「不再等待」。其它相（选摘要 / 写提示词）一选行就作废（那是上一个目标的问答）。
     setNavPhase((p) => (p === "navigating" ? "navigating" : "idle"));
   }, []);
+  /** 行上的「工具 N」入口：切到「全部」，工具条目重新成为树里的节点。 */
+  const showTools = useCallback(() => setFilterMode("all"), []);
   const toggleFold = useCallback((id: string) => {
     setFolded((s) => {
       const next = new Set(s);
@@ -1628,15 +1679,15 @@ export function TreeDialog({
             title="↑↓ 选择 · Enter 导航 · Shift+Enter 导航并摘要 · Ctrl+F 搜索 · Esc 关闭"
           />
           <div className="tree-filters" role="group" aria-label="显示筛选">
-            {(Object.keys(FILTER_LABELS) as TreeFilterMode[]).map((m) => (
+            {FILTERS.map(({ mode: m, label, title }) => (
               <button
                 key={m}
                 className={`tree-chip${filterMode === m ? " active" : ""}`}
                 aria-pressed={filterMode === m}
                 onClick={() => setFilterMode(m)}
-                title={m === "default" ? "隐藏 model/label 等簿记条目与纯工具调用行" : m === "user-only" ? "只看用户消息（快速定位分支点）" : m === "no-tools" ? "默认视图再去掉工具结果" : m === "labeled-only" ? "只看有标签的节点" : "显示全部条目"}
+                title={title}
               >
-                {FILTER_LABELS[m]}
+                {label}
               </button>
             ))}
             <button
@@ -1670,7 +1721,7 @@ export function TreeDialog({
               {earlierPage.degraded === "window-too-large" && <span className="tree-earlier-note">更早处无法继续分段读取（超大条目，或读取期间会话文件被改写）</span>}
             </div>
           )}
-          <div className="tree-scroll" ref={scrollRef} style={{ "--gutter-lanes": gutterLanes } as CSSProperties}>
+          <div className="tree-scroll" ref={scrollRef}>
             {exited && filtered.length === 0 && (
               <div className="tree-empty">
                 pi 进程已退出，无法读取会话树。常见原因：远程密码认证失败（应用内保存的密码可能已过期/变更）或连接断开。请在「远程服务器」设置里更新密码，或切到终端视图确认登录状态。
@@ -1737,7 +1788,8 @@ export function TreeDialog({
                       <TreeRow
                         key={e.id}
                         row={f}
-                        lanes={lanesById.get(e.id) ?? NO_LANES}
+                        graph={graphById.get(e.id) ?? emptyGraphRow()}
+                        graphWidth={graphWidth}
                         toolCalls={toolCalls}
                         selectedId={selectedId}
                         folded={folded}
@@ -1745,6 +1797,7 @@ export function TreeDialog({
                         editPoint={cp}
                         onSelect={selectRow}
                         onToggleFold={toggleFold}
+                        onShowTools={showTools}
                       />
                     );
                   })}
@@ -1756,7 +1809,7 @@ export function TreeDialog({
           <div className="tree-status">
             ({filtered.findIndex((f) => f.node.entry.id === selectedId) + 1 || 0}/{filtered.length})
             {query && " · 搜索中"}
-            {filterMode !== "default" && ` · ${FILTER_LABELS[filterMode]}`}
+            {filterMode !== "default" && ` · ${filterLabel(filterMode)}`}
             {folds.size > 0 && " · 有折叠"} · ↑↓ 选择 · Enter 导航 · Esc 关闭
           </div>
           {fileSnapshot && (

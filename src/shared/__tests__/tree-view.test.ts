@@ -32,13 +32,14 @@ const user = (id: string, text: string, extra: Record<string, unknown> = {}): Re
 });
 
 describe("applyVisibility", () => {
-  it("default mode hides bookkeeping entries but keeps messages", () => {
+  it("default mode hides bookkeeping entries and folds tool results into the turn", () => {
     const flat = flatFrom(
       entries(
         user("u1", "hello"),
         { id: "m1", type: "model_change", modelId: "gpt" },
         { id: "l1", type: "label", label: "x" },
         { id: "s1", type: "session_info", name: "t" },
+        { id: "t1", message: { role: "toolResult", toolName: "bash" } },
         user("u2", "world"),
       ),
     );
@@ -124,12 +125,19 @@ const turn = (n: number) => [
 
 describe("foldedAwayIds", () => {
   it("collapses descendants even when their direct parent is filtered away", () => {
-    // `k0` (tool-call-only assistant) is dropped by the default filter, so `c0`'s
-    // parent is NOT in the rendered list. A pass that only looks at the direct
-    // parent leaves `c0` and every later turn on screen — the bug.
-    const flat = flatFrom(entries(...turn(0), ...turn(1), ...turn(2)));
+    // `k0` (bookkeeping) is dropped by the default filter, so `u1`'s direct parent
+    // is NOT in the rendered list. A pass that only looks at the direct parent
+    // leaves `u1` and everything after it on screen — the bug.
+    const flat = flatFrom(
+      entries(
+        user("u0", "q"),
+        { id: "k0", type: "model_change", parentId: "u0", modelId: "gpt" },
+        user("u1", "next", { parentId: "k0" }),
+        { id: "a1", parentId: "u1", message: { role: "assistant", content: "ok" } },
+      ),
+    );
     const visible = applyVisibility(flat, "default", "", null);
-    expect(visible.map((f) => f.node.entry.id)).toEqual(["u0", "a0", "c0", "u1", "a1", "c1", "u2", "a2", "c2"]);
+    expect(visible.map((f) => f.node.entry.id)).toEqual(["u0", "u1", "a1"]);
     // The FULL list is what gets folded (see the contract in foldedAwayIds).
     const hidden = foldedAwayIds(flat, new Set(["u0"]));
     expect(visible.filter((f) => !hidden.has(f.node.entry.id)).map((f) => f.node.entry.id)).toEqual(["u0"]);

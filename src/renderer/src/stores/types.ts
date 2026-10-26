@@ -29,10 +29,10 @@ export interface TabInfo {
    *  For those tabs `cwd` is the LOCAL path a new tab would inherit, so the
    *  project name/path shown in the UI comes from here. */
   remoteDir?: string;
-  /** Present for WSL tabs: main's listTabs ships the pty TabInfo.wsl object
-   *  ({distro, path}) across IPC; used to distinguish WSL (locally revealable
-   *  via \\wsl$ UNC) from SSH remote origins. */
-  wsl?: { distro: string; path?: string };
+  /* 这里曾有一个 `wsl?: {distro, path}`，注释声称「main 的 listTabs 会带上它」。
+     事实：没有任何 IPC 载荷发过这个字段（payload 只有 isWsl / wslDistro），读它的
+     守卫因此恒假（WSL 的「打开文件所在位置」曾是死代码）。2026-10-21 删除；
+     判 WSL 用 `isWsl` + `wslDistro`。 */
   /** rpc = headless ChatPane (remote/WSL); sdk = in-process ChatPane (local);
    *  pty/undefined = terminal view. */
   mode?: "rpc" | "sdk" | "pty";

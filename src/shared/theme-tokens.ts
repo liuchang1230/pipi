@@ -9,12 +9,18 @@
  *    text, terminalBg) so the terminal and the app chrome can never drift
  *    apart again (they already agreed — by coincidence, not by contract).
  *
- * 2026-10-17 起配色改为 macOS 系统色板：系统灰阶（window / panel / input 三层）、
- * 一枚系统蓝强调色（dark #0a84ff / light #0071e3）、Apple 语义色，并用
- * `shadowSoft` / `shadowPop` 表达层级 —— Apple 的层次靠「两层阴影 + hairline」
- * 而不是粗边框。xterm 的 background / cursor / selection / foreground 仍从这里
- * 派生（terminal-theme.ts），所以终端表面与 chrome 不会漂移；pi TUI 自己的 51
- * 个主题色仍是 pipi-dark/light（那是 pi 的调色板，不随 chrome 改）。
+ * 2026-10-20 起取 percho 的设计 token（ADR 0025）：**中性锌灰**（canvas / surface /
+ * hover / border 三阶，不带蓝调）、一枚紫强调色（light #7c3aed / dark #8b5cf6）、
+ * 三层阴影（soft / pop / dialog）、以及一套内容层 token（bubble / rule /
+ * markdown-* / scrollbar-*）—— percho 的层次靠「阴影 + hairline」，不靠粗边框，
+ * 所以每一条都带对应的浅深两份值。
+ *
+ * 字号**故意不跟 percho**：它以 15px 为正文，而我们在 2026-10-17 已按用户反馈把
+ * 聊天正文收到 13.5px（14px 被当场判为偏大）。只换颜色与层级，不换已经定过的字号。
+ *
+ * xterm 的 background / cursor / selection / foreground 仍从这里派生
+ * （terminal-theme.ts），所以终端表面与 chrome 不会漂移；pi TUI 自己的 51 个主题色
+ * 仍是 pipi-dark/light（那是 pi 的调色板，不随 chrome 改）。
  */
 export type ThemeMode = "dark" | "light";
 
@@ -22,12 +28,22 @@ export interface AppThemeTokens {
   bg: string;
   bgPanel: string;
   bgInput: string;
-  /** Tool-call card surface: dark = deep dark green (subtler than page,
-   *  never bright); light = soft sage green (muted, not white). */
+  /** 工具卡底色：跟 surface 同层（percho 的卡片就是 `bg-surface shadow-soft`）。 */
   toolBg: string;
   text: string;
   textDim: string;
+  /** 二级/三级文字（percho 的 ink-2 / ink-faint）：标题与元信息各一档。 */
+  ink2: string;
+  inkFaint: string;
+  /** 工作中状态行的文字基色：日间用 ink-faint，给加深扫光留对比空间。 */
+  inkWorking: string;
   border: string;
+  /** 分隔线与控件边缘的强档（输入框 hover / 代码块按钮）。 */
+  borderStrong: string;
+  /** 用户气泡底色（中性，不带强调色调）。 */
+  bubble: string;
+  /** hairline / fade-rule 的中段色：比 border 稍实，因为两端要渐隐掉一档。 */
+  rule: string;
   accent: string;
   /** Accent tuned for TEXT on an accent-tinted surface (the active tab).
    *  The plain `accent` is a surface/rail color: on light mode it only
@@ -37,21 +53,43 @@ export interface AppThemeTokens {
   danger: string;
   /** Caution / pending state distinct from destructive errors. */
   warning: string;
+  /** 中性信息色（percho 的 info）：不是提示、不是警告，只是一条结构信息。 */
+  info: string;
   userBg: string;
   assistantBg: string;
   /** The terminal viewport background (xterm canvas + scrollbar area). */
   terminalBg: string;
   /** Layered surfaces: resting elevation (cards, selected tab) and floating
-   *  elevation (dialogs, menus). Apple's hierarchy is carried by these two
-   *  weights plus hairlines — not by thick borders. */
+   *  elevation (dialogs, menus). Hierarchy is carried by these weights plus
+   *  hairlines — not by thick borders. */
   shadowSoft: string;
   shadowPop: string;
+  /** 对话框那一层：比 pop 更深、扩散更大（percho 的 shadow-dialog）。 */
+  shadowDialog: string;
   // Semantic surface tokens (light mode must not be white-on-white).
   hover: string;
   hoverMedium: string;
   hoverStrong: string;
   hoverSoft: string;
   hoverFaint: string;
+  /** 文字扫光的高光色：日间往黑推（加深），夜间往白推（提亮）。 */
+  shimmerHighlight: string;
+  // 内容层（markdown）：代码 / 引用 / 表格 / 链接各走一个 token
+  markdownCodeBg: string;
+  markdownCodeText: string;
+  markdownQuoteBorder: string;
+  markdownQuoteText: string;
+  markdownTableBorder: string;
+  markdownTableHeadBg: string;
+  markdownLinkDecoration: string;
+  markdownLinkHover: string;
+  scrollbarThumb: string;
+  scrollbarThumbHover: string;
+  /** 空态构造稿字标：字描边 / 主构造线 / 次级虚线 / 标注文字。 */
+  lgOutline: string;
+  lgLine1: string;
+  lgLine2: string;
+  lgLabel: string;
 }
 
 /**
@@ -80,7 +118,7 @@ export const MONO_STACK =
  */
 export const DESIGN_SCALE = {
   space: { x1: "4px", x2: "6px", x3: "8px", x4: "12px", x5: "16px", x6: "24px" },
-  radius: { sm: "6px", md: "8px", lg: "12px", xl: "14px", pill: "999px" },
+  radius: { sm: "6px", md: "8px", lg: "12px", xl: "16px", pill: "999px" },
   /** 语义字号：meta（角标）/ label（工具名、标签）/ body（界面正文）/
    *  chat（聊天正文，比界面正文大半档）/ title（对话框标题）。
    *  chat 曾试 14px：实测偏大（用户 2026-10-17 反馈），收敛到 13.5px。 */
@@ -98,58 +136,100 @@ export function designScaleCssVars(): string {
 
 export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
   dark: {
-    // macOS dark system palette (systemGray6 / secondarySystemBackground /
-    // tertiarySystemFill), softened away from pure black. Accent is systemBlue
-    // dark (#0a84ff); semantic colours are Apple's dark variants.
-    bg: "#1c1c1e",
-    bgPanel: "#242426",
-    bgInput: "#2c2c2e",
-    toolBg: "#232325",
-    text: "#f2f2f7",
-    textDim: "#98989f",
-    border: "#3a3a3c",
-    accent: "#0a84ff",
-    accentStrong: "#64a8ff",
-    success: "#30d158",
-    danger: "#ff453a",
-    warning: "#ff9f0a",
-    userBg: "rgba(10, 132, 255, 0.16)",
-    assistantBg: "rgba(255, 255, 255, 0.03)",
-    terminalBg: "#1c1c1e",
-    shadowSoft: "0 1px 2px rgba(0, 0, 0, 0.40)",
-    shadowPop: "0 18px 50px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.08)",
-    hover: "rgba(255, 255, 255, 0.05)",
-    hoverMedium: "rgba(255, 255, 255, 0.08)",
-    hoverStrong: "rgba(255, 255, 255, 0.12)",
-    hoverSoft: "rgba(255, 255, 255, 0.06)",
-    hoverFaint: "rgba(255, 255, 255, 0.03)",
+    // percho dark（ADR 0025）：canvas / surface / hover 三阶中性灰，强调色是紫。
+    bg: "#17171a",
+    bgPanel: "#212126",
+    bgInput: "#2b2b31",
+    toolBg: "#212126",
+    text: "#e6e6ea",
+    textDim: "#9a9aa3",
+    ink2: "#c6c6cd",
+    inkFaint: "#6e6e77",
+    inkWorking: "#9a9aa3",
+    border: "#38383f",
+    borderStrong: "#4b4b53",
+    bubble: "#38383f",
+    rule: "#34343c",
+    accent: "#8b5cf6",
+    accentStrong: "#a78bfa",
+    success: "#34d399",
+    danger: "#f87171",
+    warning: "#f0b84a",
+    info: "#6e6e77",
+    userBg: "#38383f",
+    assistantBg: "transparent",
+    terminalBg: "#17171a",
+    shadowSoft: "0 0 14px -2px rgba(255, 255, 255, 0.10)",
+    shadowPop: "0 4px 16px rgba(255, 255, 255, 0.14)",
+    shadowDialog: "0 12px 40px rgba(255, 255, 255, 0.18)",
+    hover: "#2b2b31",
+    hoverMedium: "#33333a",
+    hoverStrong: "#3b3b43",
+    hoverSoft: "#26262c",
+    hoverFaint: "#202025",
+    shimmerHighlight: "rgba(255, 255, 255, 0.95)",
+    markdownCodeBg: "#2b2b31",
+    markdownCodeText: "#d4d4db",
+    markdownQuoteBorder: "#4b4b53",
+    markdownQuoteText: "#9a9aa3",
+    markdownTableBorder: "#38383f",
+    markdownTableHeadBg: "#212126",
+    markdownLinkDecoration: "#6d28d9",
+    markdownLinkHover: "#a78bfa",
+    scrollbarThumb: "#4b4b53",
+    scrollbarThumbHover: "#5d5d66",
+    lgOutline: "#5f5f66",
+    lgLine1: "#35353c",
+    lgLine2: "#2b2b32",
+    lgLabel: "#4a4a52",
   },
   light: {
-    // macOS light system palette (systemGroupedBackground + white panels).
-    // accent #0071e3 keeps 4.5:1 for accent *text* at 13px; accentStrong is the
-    // darker step for text on an accent-tinted surface.
-    bg: "#f2f2f7",
+    // percho light：纯白画布 + 白面板，层次靠阴影与 hairline，不靠灰底。
+    bg: "#ffffff",
     bgPanel: "#ffffff",
-    bgInput: "#e8e8ed",
-    toolBg: "#f7f7fa",
-    text: "#1c1c1e",
-    textDim: "#6e6e73",
-    border: "#d8d8dd",
-    accent: "#0071e3",
-    accentStrong: "#0056b3",
-    success: "#248a3d",
-    danger: "#d70015",
-    warning: "#b25000",
-    userBg: "rgba(0, 113, 227, 0.10)",
-    assistantBg: "rgba(36, 138, 61, 0.05)",
-    terminalBg: "#fbfbfd",
-    shadowSoft: "0 1px 2px rgba(16, 24, 40, 0.06)",
-    shadowPop: "0 18px 50px rgba(16, 24, 40, 0.18), 0 0 0 0.5px rgba(16, 24, 40, 0.08)",
-    hover: "rgba(0, 0, 0, 0.045)",
-    hoverMedium: "rgba(0, 0, 0, 0.07)",
-    hoverStrong: "rgba(0, 0, 0, 0.10)",
-    hoverSoft: "rgba(0, 0, 0, 0.055)",
-    hoverFaint: "rgba(0, 0, 0, 0.03)",
+    bgInput: "#f4f4f5",
+    toolBg: "#ffffff",
+    text: "#18181b",
+    textDim: "#71717a",
+    ink2: "#3f3f46",
+    inkFaint: "#a1a1aa",
+    inkWorking: "#a1a1aa",
+    border: "#e2e8f0",
+    borderStrong: "#cbd5e1",
+    bubble: "#f0f0f2",
+    rule: "#d8dce3",
+    accent: "#7c3aed",
+    accentStrong: "#6d28d9",
+    success: "#059669",
+    danger: "#d6352c",
+    warning: "#c2740a",
+    info: "#a1a1aa",
+    userBg: "#f0f0f2",
+    assistantBg: "transparent",
+    terminalBg: "#ffffff",
+    shadowSoft: "0 0 14px -2px rgba(24, 24, 27, 0.08)",
+    shadowPop: "0 4px 16px rgba(0, 0, 0, 0.12)",
+    shadowDialog: "0 12px 40px rgba(0, 0, 0, 0.18)",
+    hover: "#f4f4f5",
+    hoverMedium: "#ececee",
+    hoverStrong: "#e4e4e7",
+    hoverSoft: "#f7f7f8",
+    hoverFaint: "#fafafa",
+    shimmerHighlight: "rgba(24, 24, 27, 0.9)",
+    markdownCodeBg: "#f4f4f5",
+    markdownCodeText: "#3f3f46",
+    markdownQuoteBorder: "#e4e4e7",
+    markdownQuoteText: "#71717a",
+    markdownTableBorder: "#e4e4e7",
+    markdownTableHeadBg: "#f8fafc",
+    markdownLinkDecoration: "#c4b5fd",
+    markdownLinkHover: "#6d28d9",
+    scrollbarThumb: "#d4d4d4",
+    scrollbarThumbHover: "#bfbfbf",
+    lgOutline: "#a1a1aa",
+    lgLine1: "#c9c9d1",
+    lgLine2: "#e0e0e6",
+    lgLabel: "#b0b0b8",
   },
 };
 
@@ -160,22 +240,45 @@ const TOKEN_VAR_MAP: Array<[keyof AppThemeTokens, string]> = [
   ["toolBg", "--tool-bg"],
   ["text", "--text"],
   ["textDim", "--text-dim"],
+  ["ink2", "--ink-2"],
+  ["inkFaint", "--ink-faint"],
+  ["inkWorking", "--ink-working"],
   ["border", "--border"],
+  ["borderStrong", "--border-strong"],
+  ["bubble", "--bubble"],
+  ["rule", "--rule"],
   ["accent", "--accent"],
   ["accentStrong", "--accent-strong"],
   ["success", "--success"],
   ["danger", "--danger"],
   ["warning", "--warning"],
+  ["info", "--info"],
   ["userBg", "--user-bg"],
   ["assistantBg", "--assistant-bg"],
   ["terminalBg", "--terminal-bg"],
   ["shadowSoft", "--shadow-soft"],
   ["shadowPop", "--shadow-pop"],
+  ["shadowDialog", "--shadow-dialog"],
   ["hover", "--hover"],
   ["hoverMedium", "--hover-medium"],
   ["hoverStrong", "--hover-strong"],
   ["hoverSoft", "--hover-soft"],
   ["hoverFaint", "--hover-faint"],
+  ["shimmerHighlight", "--shimmer-highlight"],
+  ["markdownCodeBg", "--markdown-code-bg"],
+  ["markdownCodeText", "--markdown-code-text"],
+  ["markdownQuoteBorder", "--markdown-quote-border"],
+  ["markdownQuoteText", "--markdown-quote-text"],
+  ["markdownTableBorder", "--markdown-table-border"],
+  ["markdownTableHeadBg", "--markdown-table-head-bg"],
+  ["markdownLinkDecoration", "--markdown-link-decoration"],
+  ["markdownLinkHover", "--markdown-link-hover"],
+  ["scrollbarThumb", "--scrollbar-thumb"],
+  ["scrollbarThumbHover", "--scrollbar-thumb-hover"],
+  ["lgOutline", "--lg-ol"],
+  ["lgLine1", "--lg-c1"],
+  ["lgLine2", "--lg-c2"],
+  ["lgLabel", "--lg-lb"],
 ];
 
 /** Render the `:root` (dark) and `[data-theme="light"]` blocks from tokens.

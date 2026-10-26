@@ -25,6 +25,9 @@ export type ErrCode =
   | "conflict"
   | "protocol"
   | "crashed"
+  /** 上游额度/余额不足（prepaid quota、insufficient_quota、充值提醒…）。
+   *  与 auth 分开：换 Key 能解决的是「这个 Key 没钱」，不是「这个 Key 无效」。 */
+  | "quota"
   | "busy"
   | "cancelled"
   | "internal";
@@ -70,6 +73,7 @@ const HINTS: Record<ErrCode, string> = {
   protocol: "对方返回了无法解析的数据（常见于 pi 版本与客户端不一致），可尝试对齐版本。",
   crashed: "相关进程已退出，可重连或重新打开该会话。",
   busy: "上一轮操作还没结束，稍候会自动继续。",
+  quota: "模型账号的额度或余额不足：充值，或在「模型配置」里换一个 API Key。",
   cancelled: "",
   internal: "这是客户端内部错误，可复制诊断信息并反馈。",
 };
@@ -87,7 +91,7 @@ export function makeError(
     // `hint: ""` means "nothing useful to say" (cancelled) — keep it absent.
     hint: opts.hint ?? HINTS[code] ?? undefined,
     target: opts.target,
-    retryable: opts.retryable ?? (code !== "cancelled" && code !== "internal" && code !== "protocol"),
+    retryable: opts.retryable ?? (code !== "cancelled" && code !== "internal" && code !== "protocol" && code !== "quota"),
   };
 }
 
@@ -122,6 +126,23 @@ export function classifyError(error: unknown): ErrCode {
     text.includes("未响应")
   ) {
     return "timeout";
+  }
+  // 额度/余额不足：先于 permission/auth 判，因为上游这两种失败都会带 403 与
+  // 「permission」字样（真机样本：`"code":"insufficient_user_quota"` +
+  // 「预扣费额度失败, 用户剩余额度: ¥0.373110」）。以前它落到 internal，
+  // 失败中心于是给出「这是客户端内部错误」—— 指向完全错的对象。
+  if (
+    text.includes("insufficient_user_quota") ||
+    text.includes("insufficient_quota") ||
+    text.includes("quota exceeded") ||
+    text.includes("exceeded your current quota") ||
+    text.includes("预扣费") ||
+    text.includes("余额不足") ||
+    text.includes("额度不足") ||
+    text.includes("欠费") ||
+    (text.includes("quota") && (text.includes("insufficient") || text.includes("exceeded")))
+  ) {
+    return "quota";
   }
   if (errno === "eacces" || errno === "eperm" || text.includes("eacces") || text.includes("eperm")) return "permission";
   if (errno === "enoent" || text.includes("enoent") || text.includes("no such file") || text.includes("not found")) return "notfound";

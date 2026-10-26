@@ -22,27 +22,16 @@
  *     session and forced a "collapse single-child runs" heuristic, so whether a
  *     row moved right depended on whether its ancestors happened to branch —
  *     two rows at the same level ended up in different columns.
- *  4. **"层级关系可视化不好"（2026-10-12）** The branch used to be a SINGLE
- *     `├/└/│` glyph in a 12px column, computed over the FULL tree and rendered
- *     before the visibility filter — so it showed the innermost open branch
- *     only, drew no actual line, and could point at rows that are filtered out.
- *     `treeGutters` replaces it: one lane per BRANCHING ancestor plus the row's
- *     own connector, derived from the rows that are actually on screen, so a
- *     fork's siblings are tied to it by a vertical line instead of being
- *     separated by the whole active subtree.
+ *  4. **"层级关系可视化不好"（2026-10-12 → 2026-10-18）** The branch used to be a
+ *     SINGLE `├/└/│` glyph in a 12px column; a short-lived "connector gutter"
+ *     replaced it with one lane per branching ancestor, which still could not
+ *     show where a fork actually went (the user: 「根本看不清具体的分支」).
+ *     The dialog now draws a real **session graph** (shared/tree-graph.ts): one
+ *     lane per branch, fork curves, pass-through lines, and the active path in
+ *     the accent colour. This module keeps the row model and the flags; the
+ *     geometry lives there.
  */
 import type { TreeEntry, TreeNode } from "./tree-build";
-
-/**
- * The lane glyphs `treeGutters` emits:
- *  - `├` / `└` — this row is a sibling among several (rendered last or not);
- *  - `│` / `" "` — an ancestor's lane is still open / already closed;
- *  - `…` — too many nested branches to draw; the leading lanes were collapsed.
- */
-export type TreeGutterLane = "│" | "├" | "└" | " " | "…";
-
-/** How many connector lanes are drawn before the leading ones are collapsed. */
-export const MAX_GUTTER_LANES = 6;
 
 export interface TreeFlatRow {
   node: TreeNode;
@@ -231,103 +220,6 @@ export function conversationLevel(entry: TreeEntry): number {
   return 2; // compaction / branch_summary / model_change / label / session_info / custom
 }
 
-/**
- * How many nested lane columns to draw before collapsing the leading ones.
- * Only BRANCHING ancestors consume a lane (see `treeGutters`), so six is already
- * a deeply forked session; the cap exists so a pathological tree cannot push the
- * content off-screen.
- */
-function capLanes(lanes: TreeGutterLane[]): TreeGutterLane[] {
-	if (lanes.length <= MAX_GUTTER_LANES) return lanes;
-	return ["…", ...lanes.slice(-(MAX_GUTTER_LANES - 1))];
-}
-
-/**
- * The connector gutter: what a row draws LEFT of its level indentation.
- *
- * The shape is the classic `tree` one, with two decisions that follow from the
- * 2026-10-12 report（「层级关系可视化不是很好」）:
- *
- *  1. **One lane per BRANCHING ancestor, not one per depth.** A session is a
- *     chain: `user → assistant → tool → user → …`, thousands of levels deep, and
- *     a lane per level would march the content off the right edge and add no
- *     information (a single-child chain HAS no hierarchy to show). Only an
- *     ancestor whose children are a real sibling group earns a lane, so a linear
- *     session renders with an empty gutter — no noise — and every lane on screen
- *     is a fork the reader can see.
- *  2. **Computed from the VISIBLE rows.** The old single-glyph marker came from
- *     `flattenTree` (the whole tree, before filtering/folding), so hiding a row
- *     could leave a `├` pointing at nothing or a `│` that ended nowhere. Here the
- *     sibling groups are the rows that are actually rendered, so a connector
- *     never refers to a row that is not on screen.
- *
- * A row's own connector appears only when it really has rendered siblings: an
- * only child has nothing to disambiguate, and drawing `└` on every row of a
- * linear session is exactly the noise (1) avoids.
- *
- * Known cosmetic limits: a lane can start mid-air when the row that owns the fork
- * is filtered out (the invisible ancestor still holds the chain together, but the
- * `├` that would have introduced the lane is gone); and `MAX_GUTTER_LANES`
- * collapses the outermost lanes of a very deeply nested fork into `…`.
- *
- * `all` must be in render order (pre-order DFS, which is what `flattenTree`
- * returns) — the walk below relies on it to keep the ancestor chain on a stack.
- */
-export function treeGutters(all: readonly TreeFlatRow[], visibleIds: ReadonlySet<string>): Map<string, TreeGutterLane[]> {
-	const parentOf = new Map<string, string>();
-	/** children (render order) per parent key; "" collects the roots */
-	const groups = new Map<string, string[]>();
-	for (const row of all) {
-		const id = row.node.entry.id;
-		const parent = row.node.entry.parentId ?? "";
-		parentOf.set(id, parent);
-		const group = groups.get(parent);
-		if (group) group.push(id);
-		else groups.set(parent, [id]);
-	}
-
-	/** Visible children per parent key (a lane exists only where this is > 1). */
-	const visibleChildCount = new Map<string, number>();
-	/** Is there a visible sibling AFTER this row in its group? (lane stays open) */
-	const followsVisibleSibling = new Map<string, boolean>();
-	for (const [parent, ids] of groups) {
-		let count = 0;
-		let seen = false;
-		for (let i = ids.length - 1; i >= 0; i -= 1) {
-			const id = ids[i]!;
-			followsVisibleSibling.set(id, seen);
-			if (visibleIds.has(id)) {
-				count += 1;
-				seen = true;
-			}
-		}
-		visibleChildCount.set(parent, count);
-	}
-
-	const byId = new Map<string, TreeGutterLane[]>();
-	const ancestors: string[] = [];
-	for (const row of all) {
-		const id = row.node.entry.id;
-		const parent = row.node.entry.parentId ?? "";
-		while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== parent) ancestors.pop();
-		if (visibleIds.has(id)) {
-			const lanes: TreeGutterLane[] = [];
-			for (const ancestor of ancestors) {
-				// Only an ancestor with a rendered sibling group owns a lane.
-				if ((visibleChildCount.get(parentOf.get(ancestor) ?? "") ?? 0) > 1) {
-					lanes.push(followsVisibleSibling.get(ancestor) ? "│" : " ");
-				}
-			}
-			if ((visibleChildCount.get(parent) ?? 0) > 1) {
-				lanes.push(followsVisibleSibling.get(id) ? "├" : "└");
-			}
-			byId.set(id, capLanes(lanes));
-		}
-		ancestors.push(id);
-	}
-	return byId;
-}
-
 /** Pure geometry: rows to render, active branch first, with path flags set. */
 export function flattenTree(roots: TreeNode[], leafId: string | null): { flat: TreeFlatRow[] } {
   const containsActive = new Map<string, boolean>();
@@ -349,8 +241,8 @@ export function flattenTree(roots: TreeNode[], leafId: string | null): { flat: T
   }
   const flat: TreeFlatRow[] = [];
   const orderedRoots = [...roots].sort((a, b) => Number(containsActive.get(b.entry.id)) - Number(containsActive.get(a.entry.id)));
-  // Render order is pre-order DFS with the active branch first — `treeGutters`
-  // relies on exactly this order to keep its ancestor chain on a stack.
+  // Render order is pre-order DFS with the active branch first (the current
+  // position is found without scrolling far).
   const stack: TreeNode[] = [];
   for (let i = orderedRoots.length - 1; i >= 0; i -= 1) stack.push(orderedRoots[i]!);
   while (stack.length) {

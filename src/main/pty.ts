@@ -11,7 +11,7 @@
  */
 import { app, BrowserWindow } from "electron";
 import * as pty from "node-pty";
-import { existsSync, readFileSync, readdirSync, statSync, watch, openSync, closeSync, readSync, mkdirSync, writeFileSync, cpSync, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, watch, mkdirSync, writeFileSync, cpSync, type FSWatcher } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { dirname, join, posix } from "node:path";
 import { findExe, findExeOrNull, npmGlobalDir } from "./find-exe";
@@ -35,30 +35,6 @@ export function setThemeMode(mode: ThemeMode): void {
   if (mode === "dark" || mode === "light") currentThemeMode = mode;
 }
 
-function sessionDisplayName(sessionPath?: string): string | null {
-  if (!sessionPath) return null;
-  try {
-    const lines = readFileSync(sessionPath, "utf8").split("\n");
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const entry = JSON.parse(line);
-      if ((entry.type === "session" || entry.type === "session_info") && typeof entry.name === "string" && entry.name.trim()) {
-        return entry.name.trim();
-      }
-      if (entry.type === "message" && entry.message?.role === "user") {
-        const content = entry.message.content;
-        if (typeof content === "string" && content.trim()) return content.trim().slice(0, 40);
-        if (Array.isArray(content)) {
-          const text = content.find((b: { type?: string; text?: string }) => b.type === "text")?.text;
-          if (text?.trim()) return text.trim().slice(0, 40);
-        }
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  return null;
-}
 // --- Session-title watching -------------------------------------------------
 // Keep a tab's title in sync with its session file so the middle tab bar
 // shows the same label as the left session list (first user message, or the
@@ -66,10 +42,47 @@ function sessionDisplayName(sessionPath?: string): string | null {
 // "+"), pi lazily creates the session JSONL at boot; we watch the session
 // dir to discover and link that file, then watch the file for name updates.
 // Remote tabs are handled in index.ts via SFTP list sync.
+//
+// The LABEL ITSELF is not parsed here (2026-10-20): index.ts injects a provider
+// that reads it from SessionIndex — the one module that parses session files.
+// This file used to carry its own head+tail 64 KiB parser, and that duplicate,
+// weaker reader is exactly how a rename entry sitting 3.7 MB before EOF made a
+// title fall back to the first user message (docs/diagnosis/2026-10-20.md).
+// What stays here is the WATCHING (when to ask) plus the blank-tab linking.
 
 const titleWatchers = new Map<string, FSWatcher>();
 const titleTimers = new Map<string, NodeJS.Timeout>();
 let tabsChangedListener: (() => void) | null = null;
+let sessionLabelProvider: SessionLabelProvider | null = null;
+
+/**
+ * The scope a label is asked for. Mirrors the tab fields the lookup needs: a
+ * filesystem-backed session (local or inside a WSL distro) is resolved by
+ * (cwd + distro); a remote session's label comes from the SFTP list instead.
+ */
+export interface SessionLabelScope {
+  cwd: string;
+  remote?: RemoteOpts;
+  wsl?: WslOpts;
+}
+
+/**
+ * Cheap, SYNCHRONOUS label lookup: it runs on `fs.watch` events and on tab
+ * creation. Returning `null` means "no fresh answer yet" and is expected —
+ * the watcher asks again on the next event, and the provider is free to kick
+ * an asynchronous refresh that lands as a `setTabTitle` call.
+ */
+export type SessionLabelProvider = (sessionPath: string, scope: SessionLabelScope) => string | null;
+
+/** main registers this once at startup (index.ts → SessionIndex). */
+export function setSessionLabelProvider(provider: SessionLabelProvider | null): void {
+  sessionLabelProvider = provider;
+}
+
+function sessionLabelFor(scope: SessionLabelScope, sessionPath?: string | null): string | null {
+  if (!sessionPath || scope.remote || !sessionLabelProvider) return null;
+  return sessionLabelProvider(sessionPath, scope);
+}
 
 /** Main process registers this so pty.ts can push `tabs:update` events. */
 export function onTabsChanged(listener: () => void): void {
@@ -80,79 +93,16 @@ function emitTabsChanged(): void {
   tabsChangedListener?.();
 }
 
-interface TitleEntry {
-  type?: string;
-  name?: string;
-  message?: { role?: string; content?: unknown };
-}
-
-/** Parse the sidebar-style label (name → first user message) from JSONL text. */
-function parseSessionTitle(text: string): string | null {
-  let name: string | null = null;
-  let firstUser: string | null = null;
-  for (const line of text.split("\n")) {
-    const l = line.trim();
-    if (!l) continue;
-    let e: TitleEntry;
-    try {
-      e = JSON.parse(l);
-    } catch {
-      continue;
-    }
-    if ((e.type === "session" || e.type === "session_info") && typeof e.name === "string" && e.name.trim()) {
-      name = e.name.trim();
-    } else if (e.type === "message" && e.message?.role === "user" && !firstUser) {
-      const c = e.message.content;
-      if (typeof c === "string" && c.trim()) {
-        firstUser = c.trim().slice(0, 40);
-      } else if (Array.isArray(c)) {
-        const t = c.find((b: { type?: string; text?: string }) => b.type === "text")?.text;
-        if (typeof t === "string" && t.trim()) firstUser = t.trim().slice(0, 40);
-      }
-    }
-  }
-  return name ?? firstUser;
-}
-
-/** Read the current session label from a session file (bounded read). */
-function sessionTitleFromFile(filePath: string | null | undefined): string | null {
-  if (!filePath) return null;
-  try {
-    const st = statSync(filePath);
-    if (st.size === 0) return null;
-    // The header (rename writes `name` there) and the first user message live
-    // at the start; pi `/name` session_info entries append at the end.
-    // Read ONLY those ranges — a full readFileSync of a multi-MB tool-output
-    // session would block the main process on the tab-creation click path.
-    const cap = 64 * 1024;
-    const headBytes = Math.min(st.size, cap);
-    const tailBytes = st.size > headBytes ? Math.min(st.size, cap) : 0;
-    const fd = openSync(filePath, "r");
-    try {
-      const head = Buffer.alloc(headBytes);
-      const headLen = readSync(fd, head, 0, headBytes, 0);
-      let tail = "";
-      if (tailBytes > 0) {
-        const tailBuf = Buffer.alloc(tailBytes);
-        const tailLen = readSync(fd, tailBuf, 0, tailBytes, st.size - tailBytes);
-        tail = tailBuf.subarray(0, tailLen).toString("utf8");
-      }
-      return parseSessionTitle(head.subarray(0, headLen).toString("utf8") + "\n" + tail);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return null; // file may be transiently locked while pi appends
-  }
-}
-
-/** Re-read a linked session file and bump the tab title when it changed. */
+/** Re-read the tab's label from the authority and bump its title if changed. */
 function updateTabTitleFromSession(id: string): void {
   const t = tabs.get(id);
   if (!t || !t.sessionPath) return;
-  const label = sessionTitleFromFile(t.sessionPath);
+  const label = sessionLabelFor(t, t.sessionPath);
+  // `null` = the index has no fresh answer yet (it asks again on the next
+  // event, and its change push re-runs this). Never fall back to a second
+  // reader here — that duplicate is what this refactor removed.
   if (!label || label === t.title) return;
-  debugLog("title", `tab ${id} session-file label ${JSON.stringify(label)}`);
+  debugLog("title", `tab ${id} session-label ${JSON.stringify(label)} (SessionIndex)`);
   t.title = label;
   emitTabsChanged();
 }
@@ -199,7 +149,7 @@ function maybeLinkBlankTab(id: string): void {
   const mine = candidates[blanks.findIndex((x) => x.id === id)];
   if (!mine) return;
   t.sessionPath = mine;
-  const label = sessionTitleFromFile(mine);
+  const label = sessionLabelFor(t, mine);
   if (label) t.title = label;
   setSessionWatcher(t); // switch dir-watch → file-watch so renames still update
   emitTabsChanged();
@@ -1108,10 +1058,13 @@ export function createTab(opts: CreateTabOptions): string {
   }
   // Title = project basename for blank sessions; resumed sessions use the
   // session file basename so different history tabs are distinguishable.
+  // Title = project basename for blank sessions; resumed sessions use the
+  // session label the AUTHORITY already knows (SessionIndex), falling back to
+  // the session file's basename so different history tabs stay distinguishable
+  // before that answer exists. No file read on this click path any more — see
+  // the seam note at the top of the title-watching section.
   const base = opts.cwd.replace(/\\/g, "/").split("/").pop() || opts.cwd;
-  // Range-read title (head+tail only) — never a full readFileSync of a
-  // multi-MB tool-output session on the click path.
-  const sessionBase = sessionTitleFromFile(opts.sessionPath ?? "")
+  const sessionBase = sessionLabelFor(opts, opts.sessionPath)
     ?? opts.sessionPath?.replace(/\\/g, "/").split("/").pop()?.replace(/\.jsonl$/i, "");
   const title = opts.title || (opts.sessionPath ? (sessionBase || `${base} ↻`) : base);
 
@@ -1471,7 +1424,7 @@ function createWslTab(id: string, opts: CreateTabOptions): string {
     wslInnerCommand(`cd ${cdArg(wslPath)} && ${modeEnv} ${inner}`),
   ];
 
-  const sessionBase = sessionTitleFromFile(opts.sessionPath ?? "")
+  const sessionBase = sessionLabelFor(opts, opts.sessionPath)
     ?? opts.sessionPath?.replace(/\\/g, "/").split("/").pop()?.replace(/\.jsonl$/i, "");
   const title = opts.title || sessionBase || w.distro;
 
@@ -1575,8 +1528,10 @@ function createRemoteTab(id: string, opts: CreateTabOptions): string {
   const remoteCmd = `cd ${shellPath} && bash -ic '${modeEnv}${agentDirEnv} ${inner}'`;
   sshArgs.push(remoteCmd);
 
-  const sessionBase = sessionTitleFromFile(opts.sessionPath ?? "")
-    ?? opts.sessionPath?.replace(/\\/g, "/").split("/").pop()?.replace(/\.jsonl$/i, "");
+  // A remote session file lives on the SERVER, so a local read could never
+  // answer: the initial title is the file basename and the real label arrives
+  // from the SFTP session list (remote hydration).
+  const sessionBase = opts.sessionPath?.replace(/\\/g, "/").split("/").pop()?.replace(/\.jsonl$/i, "");
   // Blank remote tabs get a path-basename placeholder (like local tabs); the
   // real session label arrives once pi writes the session file (SFTP sync).
   const remoteBase = (r.path || "~").replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop() || r.user;

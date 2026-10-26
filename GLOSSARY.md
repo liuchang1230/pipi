@@ -27,8 +27,9 @@
   _Avoid_: 工具列表、能力列表、探测文件（它是清单，不是探测器）
 - **能力体检（Capability Report）**：`src/shared/capabilities.ts` 的 `buildCapabilityReport` 把「能力清单 + 目标机 `models.json` / `web-search.json` 的读取结果」折成六行报表：会话目标 / pi 运行时 / 工具面 / 技能 / 模型 / 联网搜索，每行带 `ok | warn | fail | unknown` 与一句人话原因，能修的行带 `fix`（同步扩展包 / 打开模型与搜索设置）。**读不到 ≠ 不存在**：坏清单返回 `null` 而不是「0 个工具」，未知画灰问号不画红。工具面还会按名字点名缺失的能力族（委派 / 联网）。主进程 `main/capability-report.ts` 只经一条 `readPreview` 缝读三份文件，本机 / WSL / SFTP 三个 adapter 因此行为一致。边界：只说「在 / 不在」，不说「有新版」（ADR 0009）。
   _Avoid_: 健康检查、诊断面板、自检（体检回答的是「能做什么」，不是「有没有毛病」）
-- **连接车道（Connector Gutter）**：会话树每行行首那几列竖线（`│` / `├` / `└` / `…`），由 `src/shared/tree-layout.ts` 的 `treeGutters(all, visibleIds)` 从**实际渲染出来的行**算出：**只有真正分叉过的祖先**占一条车道（单子链不占列 → 线性会话完全不画线），行自己只在有可见兄弟时才画连接符。整表共享**一个车道宽度**（渲染层用 CSS 变量 `--gutter-lanes` 落在 `.tree-scroll` 上），所以内容列不随分支嵌套漂移（保住「同一层一定要对齐」）。它与内容缩进是两套独立的几何：车道画层级，缩进（`conversationLevel`：你 0 / AI 1 / 工具 2）画说话人。见 `docs/diagnosis/2026-10-12.md` §四。
-  _Avoid_: 分支标记、marker、树形缩进、连接线
+- **会话图谱（Session Graph）**：会话树对话框左侧的泳道图，由 `src/shared/tree-graph.ts` 的 `computeTreeGraph` 计算（纯函数，无 DOM）：每条**分叉出来的分支**一条泳道（14px），非首个子节点在**父行**登记新泳道并以竖线穿过中间兄弟的子树，首个子节点留在父泳道上（当前路径因此是一条连续的线），分支结束后泳道复用（同 git log）；行内再画分叉曲线与节点圆点。活动路径用强调色，其余分支压暗。泳道列宽全框统一（本屏最宽行），所以文字列不会左右跳。见 `docs/adr/0032-session-graph.md`。
+  _Avoid_: 连接车道、ASCII 连接线、树形缩进（前两者是 2026-10-18 退役的旧方案）、桑基图
+- **连接车道（Connector Gutter）**（**已退役**，2026-10-12–2026-10-18）：曾在扁平列表里用「每分支一列、每层 14px 缩进」的字符列表达层级；因为缩进编的是说话人层级、字符画不出「从哪一行分到哪一行」而被**会话图谱**取代。保留此条只为阻止有人再提它。
 - **会话树操作栏（Tree Dock）**：会话树窗口底部那条**常驻**栏 —— 选中那条的预览与行操作（导航到这里 / 回退文件到此状态 / 从这里继续）、分支摘要三选一、自定义提示词、导航进度、以及导航期间到达的**扩展提问**（pi-rewind 的 Restore Options）都画在它里面。它住在 `.dialog-body` **之外**（那是列表自己的滚动区），所以按钮位置与内容长度无关（2026-10-16 之前详情块排在滚动流里，选一条长消息就把按钮推出对话框）。栏里显示哪一相是纯函数判定（`src/renderer/src/dialogs/tree-dock.ts` 的 `dockPhase` / `docksPrompt` / `canStartNavigation`，配单测）：**文本与进度随相变，栏本身不出现也不消失**；**等待导航不锁界面**（再点一次＝改主意）；**停靠的提问在窗口关掉后回到叠加层**（提问是阻塞式的一次性帧，绝不能因为「停靠过」而消失）。见 `docs/adr/0021-session-tree-dock.md`。
   - **控制信号（Control Signal）**：我们**自己的**扩展向 app 发的结构化事件，借扩展界面面的 `setStatus` 形状但语义是事件而非声明 —— 主进程按保留 key（`pipi-control`）把它消化成 `tab:control:{tabId}` 的控制帧，**它永远不进扩展界面面**（否则会变成一个挂在输入栏上的状态芯片）。目前只有一条：`tree-nav-cancelled:<请求 id>` —— RPC/WSL 的会话树导航走 `/pipi-tree-nav` 提示词桥（没有 `navigate_tree` 响应帧），pi-rewind 取消导航时只有这条回执能让 app 立即解锁（实测 59.8s → 0.3s）。**请求 id 是必要字段**：改主意时两次导航重叠，没有它就会把新一次的等待认成被取消。
   _Avoid_: 通知、事件总线、自定义 UI 协议
@@ -88,3 +89,32 @@
 - **状态浮层（Status Overlays）**：聊天页所有「突然出现/消失」的横幅（压缩进度/压缩完成/重试/排队/错误）的**唯一住处**：绝对定位钉在 `.chat-pane-transcript`（滚动容器的兄弟定位层）底部的堆栈里，**不在消息流里**。契约：出现/消失改的是 overlay 自身的几何，不改 scrollHeight —— 也就不把贴底的读者顶走（压缩横幅曾在消息流里把内容顶起 91px 再塌回，读者正在看的字上下抖动）。overlay 必须是滚动容器的**兄弟**不是子元素：absolute 子元素在滚动容器里会随内容滚走。等待态（boot/读取中/空会话）不属于它：那些出现时转录区本来是空的，没有位移可谈。见 `docs/diagnosis/2026-10-14.md`。
   _Avoid_: 通知条、toast、行内横幅（它们都是消息流的一部分；这里说的是流外的定位层）
 
+
+- **边缘淡出（Edge Fade）**：滚动容器「哪一侧还有内容」的视觉表达 —— `src/renderer/src/panes/edge-fade.ts` 把几何判定成 `data-fade-top` / `data-fade-bottom`，CSS 用 `mask-image` 在那一侧做 22px 渐隐；**没有内容的那一侧不挂属性**（不写 `"false"`）。三条硬契约：只读容器只写 `data-*`（滚动期间零 React 渲染）、不拦滚动不改 `scrollTop`（那份所有权属于「转录视口」）、不溢出的容器什么都不淡。聊天流只淡上沿——下沿贴着输入框，淡在那里会压暗读者正在读的最后一行。见 `docs/adr/0025-borrowed-visual-language.md`。
+  _Avoid_: 滚动渐隐、mask 列表、软边（它们是实现手段，不是这个概念）
+- **hairline（细分隔线）**：中段实、两头渐隐的 1px 分隔线（`--hairline`），替换聊天头 / 输入栏 / 预览头的 `border`。规矩来源是 Apple 的层次做法与 percho 的 `docs/ui.md`：**非必要不画结构分隔线**，层次交给 `--shadow-soft` / `--shadow-pop` 与 hairline；必须画时才用 hairline，绝不用两端都硬的 1px 实线。
+  _Avoid_: 边框、分割线（那是原来那条会与内容抢注意力的实线）
+- **状态扫光（Sweep）**：工作中的状态行用「文字被一道光扫过」（`.sweep-text`，`background-clip: text` + 200% 渐变条行程 200% → -100%）加一枚 accent 圆点表达，取代转圈 spinner —— 转圈只说「在忙」，扫光带方向感，说「还在往前走」。`prefers-reduced-motion` 下退回实心文字。
+  _Avoid_: 加载动画、进度效果、呼吸灯
+- **空态字标（Chat Hero）**：空会话（`wait.kind === "empty"`）那张绝对定位的「构造稿」—— 空心描边 `pipi` + cap/x-height/base/desc 规线 + φ 圆 + 规线标注（`components/ChatHero.tsx`）。它是**纯装饰**（`pointer-events: none`、`aria-hidden` 的图形部分），落在 `.chat-pane-transcript` 上、不动输入框也不动滚动区；有横幅（失败/退出/不响应）时不出现，因为那时「开始对话」的邀请是错的话。见 `docs/adr/0025-borrowed-visual-language.md`。
+  _Avoid_: 欢迎页、logo 页、空状态插图（它是一张构造稿，不是一张插画）
+
+- **匀速吐字（Stream Pace）**：流式正文的显示节奏由**速率**决定，而不是「上游来一块就上屏一块」——`panes/transcript/stream-pace.ts` 的 `paceAdvance(state, fullLength, now)`：基速 80 cps，常规积压按 900ms 追平，积压超 600 字切 350ms 快进（上限 1000 cps），游标**保留小数**（60fps 下 80cps ≈ 1.33 字/帧，取整会把有效速率打成 62.5）。它把「provider 的颗粒度」与「屏幕上的节奏」解耦：网关一次吐 20–50 token 也照样连续滑出。见 `docs/adr/0026-stream-pace.md`。
+  _Avoid_: 打字机效果、节流（节流是「少提交几次」，这里是「按速率前进」——旧实现正是 400ms 节流，那才是「几句话几句话」的成因）
+- **稳定前缀（Stable Prefix）**：正在增长的一段文本里**已经写完、可以交给 Markdown 解析**的那部分（`splitStablePrefix`）：切点只在空行处，且切点前的 ``` 围栏必须闭合。前缀按字符串 memo，每完成一段才解析一次；剩下的「活跃尾巴」是纯文本，逐帧更新零成本（`react-markdown` 是整段重算的，逐帧跑不起；增量解析需要换渲染管线）。尾巴从代码围栏开始时按代码块样子显示（等宽 + 底色），不裸奔。
+  _Avoid_: 已渲染部分、前缀缓存、分段渲染（它说的是「哪一段已经稳定」，不是缓存或分片）
+
+- **IPC 面（AppApi）**：渲染层能用到的全部跨进程能力，类型住在 `src/shared/api.ts` 的 `AppApi`，**preload 实现它、renderer 只 import 它**（ADR 0027）。它回答的是「`window.api` 上有什么」——不包括主进程内部 87 个 handler 的分工，也不包括通道名（通道是实现细节）。判据：加一个成员时，另一个 project 必须同时变红或变绿；任何需要「两边各改一处」的类型都不算住在面里。
+  _Avoid_: API 定义、preload 类型、window.api 声明（那是旧的三份写法，正是要消灭的）
+
+- **pi 线协议（PiEvent）**：`pi --mode rpc` 的入站事件词表，唯一 owner 是 `src/shared/pi-events.ts`：`decodePiEvent(raw)` 把一帧 JSON 解成判别联合（字段类型不对就当它不存在；**未知 type 返回 `null`**），`streamKeyOf(event)` 决定一个 rAF 内哪些增量可以相加。`chatStore.applyEvent(tabId, rawEvent)` 先过批处理再解码一次，之后靠 `event.type` 的窄化读字段 —— 读错字段是编译错。出站命令不在里面（仍是按需拼，见 ADR 0028 的「有意没做」）。
+  _Avoid_: RPC 事件、pi 消息、事件总线（它是**线协议**，不是消息模型也不是总线）
+
+- **回合改动统计（Turn Changes）**：一轮对话「改了哪几个文件、多少行」的**纯派生**结果（`panes/transcript/turn-files.ts` 的 `turnChanges(tools)`）：只读已经流过的工具块字段（`name/argsText/resultText/isError`），`edit` 用 `oldText/newText` 合成 diff、`write` 整份算新增、`apply_patch` 按文件头切分；失败的工具不计、同一文件合并、计数口径与工具卡的 `diffStat` 是同一份。它回答的是「**这一轮**动了什么」，与「工作区改动」（`ChangesView`，与 git 的差）不是一回事。渲染在回合尾部的胶囊里（`TurnFooter`，只在 `status === "done"` 时出现）。
+  _Avoid_: 变更面板、工作区 diff、文件统计（那是工作区视角或另一个口径）
+
+- **接入铺装计划（Provision Plan）**：「连上这台机器之后要铺哪些内容」的**决策表**，唯一 owner 是 `src/main/provision.ts` 的 `provisionPlan(ctx)`：三种凭据形态（`sftp-password` / `ssh-key` / `wsl`）× 六种内容（themes / extensions / skills / webSearch / officialPackages / userPackages），每一项要么 `run`、要么 `skip` 并带一句**人话原因**。它只回答「该不该铺」，不回答「这次要不要重传」——后者的 TTL/digest 门仍住在各自的传输体里。新增一种内容必须给三条通道各写一格（穷尽检查 + 矩阵测试），历史漏格（官方包在密码服务器静默缺席、用户包镜像在 WSL 从未接过）因此不会再无声发生。见 `docs/adr/0030-provision-plan.md`。
+  _Avoid_: 同步清单、provisioning 流程、初始化步骤（它是一张**表**，不是一个流程）
+
+- **当前项目（Active Project）**：左栏里「读者此刻在哪」的那一行，判据由 `panes/sidebar-active.ts` 独占：**会话文件命中**（`activeSessionPath` 属于该项目）优先；否则看**当前标签自己的落点**（SSH：同 `remoteKey` 且 `remoteDir === project.cwd`；WSL：同 `wslDistro` 且同目录）。连接 shell 标签没有项目目录，**永远不算任何项目 active**。**不许**用 `project.tabId === activeTab` 判：`remote-servers` 给同一服务器的每个项目写的是同一个 tabId（连接 shell 优先、没有就退化成任意会话标签），拿它比较会把整台服务器的项目一起点亮（2026-10-21 真机回归，`docs/diagnosis/2026-10-21.md`）。
+  _Avoid_: 高亮项、选中项目、当前目录（它们说的是样式或路径，不是「这一行是不是读者的所在」）

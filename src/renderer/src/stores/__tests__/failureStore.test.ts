@@ -1,7 +1,7 @@
 // failureStore: a failure must outlive the toast, must not repeat itself, and
 // must never grow without bound.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { FAILURE_DEDUPE_MS, MAX_FAILURES, failureKey, useFailureStore } from "../failureStore";
+import { FAILURE_DEDUPE_MS, MAX_FAILURES, barFailure, failureKey, useFailureStore } from "../failureStore";
 
 beforeEach(() => {
   useFailureStore.setState({ failures: [] });
@@ -90,5 +90,20 @@ describe("dismiss / clearAll", () => {
     expect(useFailureStore.getState().failures.map((f) => f.title)).toEqual(["b"]);
     useFailureStore.getState().clearAll();
     expect(useFailureStore.getState().failures).toEqual([]);
+  });
+});
+
+describe("barFailure（浮动条挑哪一条）", () => {
+  const rec = (id: string, quiet?: boolean) => ({ id, at: 0, code: "internal" as const, title: id, count: 1, quiet });
+
+  it("跳过 quiet：对话里已经显示过的失败不再浮一层", () => {
+    // 2026-10-21 真机：同一条 403 既在对话里、又弹一个盖住输入区的红条。
+    expect(barFailure([rec("a", true), rec("b", true)])).toBeUndefined();
+    expect(barFailure([rec("a", true), rec("b")])?.id).toBe("b");
+  });
+
+  it("没有 quiet 时仍然是「最新的一条」", () => {
+    expect(barFailure([rec("a"), rec("b")])?.id).toBe("a");
+    expect(barFailure([])).toBeUndefined();
   });
 });

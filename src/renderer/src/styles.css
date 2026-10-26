@@ -80,17 +80,18 @@
 /* SVG icons size with 1em and sit on the text baseline (replaces emoji). */
 .icon { display: inline-block; vertical-align: -0.135em; flex: 0 0 auto; }
 
-/* Thin theme-aware scrollbars — paint-only, no layout cost. */
+/* Thin theme-aware scrollbars — paint-only, no layout cost. 颜色走 token（percho
+   的 scrollbar-thumb 两档），不再从文字色 color-mix 出来。 */
 *::-webkit-scrollbar { width: 9px; height: 9px; }
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--text) 22%, transparent);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 *::-webkit-scrollbar-thumb:hover {
-  background-color: color-mix(in srgb, var(--text) 38%, transparent);
+  background-color: var(--scrollbar-thumb-hover);
 }
 *::-webkit-scrollbar-corner { background: transparent; }
 
@@ -1147,13 +1148,18 @@ body.is-row-resizing * { cursor: inherit; }
   overflow: hidden;
   flex: 0 0 auto;
   contain: layout paint;
-  will-change: width;
+  /* `will-change: width` 曾经配合 160ms 宽度动画存在。width 本来就不可合成，
+     这个提示只换来一个常驻图层的显存；动画去掉后它没有任何收益。 */
 }
 .viewer.collapsed {
   min-width: 0;
   width: 0;
   border: none;
   pointer-events: none;
+  /* 收起 = 完全跳过内容的 layout/paint：预览里可能是一份几万行的文件，
+     宽度为 0 时它仍会被排布（逐行折行），那是「关闭也卡」的来源。
+     展开时只排一次。 */
+  content-visibility: hidden;
 }
 .viewer-header {
   display: flex;
@@ -1407,9 +1413,11 @@ body.is-row-resizing * { cursor: inherit; }
   margin: 16px 0 8px;
   font-weight: 600;
   line-height: 1.3;
+  color: var(--text);
 }
-.markdown-body h1 { font-size: 1.5em; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
-.markdown-body h2 { font-size: 1.3em; border-bottom: 1px solid var(--border); padding-bottom: 3px; }
+/* 标题不带下划线：percho 的标题只用字号与字重分层（结构线会与正文抢注意力）。 */
+.markdown-body h1 { font-size: 1.5em; }
+.markdown-body h2 { font-size: 1.3em; }
 .markdown-body h3 { font-size: 1.15em; }
 .markdown-body h4 { font-size: 1em; }
 .markdown-body p { margin: 8px 0; }
@@ -1417,29 +1425,34 @@ body.is-row-resizing * { cursor: inherit; }
 .markdown-body ol { margin: 8px 0; padding-left: 28px; }
 .markdown-body li { margin: 3px 0; }
 .markdown-body li > input[type="checkbox"] { margin-right: 6px; }
+/* 引用：中性竖线 + 弱化文字（不再用强调色——那是「链接/选中」的语言，不是引用）。 */
 .markdown-body blockquote {
   margin: 8px 0;
-  padding: 4px 12px;
-  border-left: 3px solid var(--accent);
-  color: var(--text-dim);
+  padding: 2px 12px;
+  border-left: 2px solid var(--markdown-quote-border);
+  color: var(--markdown-quote-text);
 }
 .markdown-body code {
   font-family: var(--mono);
   font-size: 0.9em;
-  background: var(--bg-input);
+  background: var(--markdown-code-bg);
+  color: var(--markdown-code-text);
   padding: 1px 5px;
-  border-radius: 3px;
+  border-radius: 4px;
 }
+/* 代码块：无边框悬浮卡片（percho 的 rounded-xl + shadow-soft，层次靠阴影不靠框）。 */
 .markdown-body pre {
-  background: var(--bg-input);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  background: var(--markdown-code-bg);
+  border: 0;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-soft);
   padding: 10px 12px;
   overflow: auto;
   margin: 10px 0;
 }
 .markdown-body pre code {
   background: none;
+  color: inherit;
   padding: 0;
   font-size: 12px;
   line-height: 1.5;
@@ -1452,14 +1465,20 @@ body.is-row-resizing * { cursor: inherit; }
 }
 .markdown-body th,
 .markdown-body td {
-  border: 1px solid var(--border);
+  border: 1px solid var(--markdown-table-border);
   padding: 5px 10px;
   text-align: left;
 }
-.markdown-body th { background: var(--bg-input); font-weight: 600; }
+.markdown-body th { background: var(--markdown-table-head-bg); font-weight: 600; }
 .markdown-body tr:nth-child(even) { background: var(--hover-faint); }
-.markdown-body a { color: var(--accent); text-decoration: none; }
-.markdown-body a:hover { text-decoration: underline; }
+/* 链接：带颜色的下划线（percho 的做法）——不靠颜色本身区分，避免在深色下与正文撞色。 */
+.markdown-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: var(--markdown-link-decoration);
+  text-underline-offset: 2px;
+}
+.markdown-body a:hover { color: var(--markdown-link-hover); }
 .markdown-body hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
 .markdown-body img { max-width: 100%; }
 
@@ -1539,8 +1558,10 @@ textarea:focus-visible,
   z-index: 500;
 }
 .dialog {
+  /* 无边框浮层（percho：rounded-xl bg-surface shadow-dialog）——白底上用边框分层的
+     做法换成阴影分层，对话框才像「浮起来的纸」而不是「表格里的一格」。 */
   background: var(--bg-panel);
-  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border: 0;
   border-radius: var(--radius-xl);
   padding: var(--space-5);
   width: 560px;
@@ -1548,7 +1569,8 @@ textarea:focus-visible,
   max-height: 86vh;
   display: flex;
   flex-direction: column;
-  box-shadow: var(--shadow-pop);
+  /* 对话框是第三层（menu = pop，dialog = dialog）：扩散更大、更浅。 */
+  box-shadow: var(--shadow-dialog);
 }
 .dialog-body {
   flex: 1;
@@ -2179,16 +2201,14 @@ textarea:focus-visible,
   justify-content: flex-end;
 }
 .chat-bubble.user {
-  /* Soft theme-tinted bubble instead of solid accent — reads better in both
-     dark and light themes without the harsh blue block. The 3px "tail" corner
-     is the only asymmetry; everything else comes from the scale. */
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  /* 中性气泡（percho）：不带强调色调——强调色只用在「可操作」上。
+     16px 圆角 + 右下 8px 的尾巴；层次用 shadow-soft，不用边框。 */
+  background: var(--bubble);
   color: var(--text);
-  padding: 10px 14px;
-  border-radius: var(--radius-lg) var(--radius-lg) 4px var(--radius-lg);
+  padding: 10px 16px;
+  border-radius: var(--radius-xl) var(--radius-xl) var(--radius-md) var(--radius-xl);
   max-width: 78%;
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 6%, transparent);
+  box-shadow: var(--shadow-soft);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -2206,6 +2226,19 @@ textarea:focus-visible,
 .chat-msg-streaming {
   white-space: pre-wrap;
   word-break: break-word;
+}
+/* 正在写的代码（尾巴从 ``` 开始）：先用等宽 + 代码块底色显示，围栏闭合后由
+   Markdown 接管（见 transcript/messages.tsx 的 PacedMarkdown）。 */
+.chat-stream-code {
+  display: block;
+  margin: 6px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-lg);
+  background: var(--markdown-code-bg);
+  color: var(--markdown-code-text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .chat-msg-md p {
   margin: 4px 0;
@@ -2287,7 +2320,7 @@ textarea:focus-visible,
   border-color: var(--danger);
 }
 .chat-tool.error .chat-tool-head {
-  background: color-mix(in srgb, var(--danger, #f87171) 7%, transparent);
+  background: color-mix(in srgb, var(--danger, var(--danger)) 7%, transparent);
 }
 .chat-tool-head {
   display: flex;
@@ -2359,8 +2392,8 @@ textarea:focus-visible,
 .chat-tool-chip.chip-fail {
   color: var(--danger);
 }
-.diffstat-add { color: var(--success, #4ade80); }
-.diffstat-del { color: var(--danger, #f87171); }
+.diffstat-add { color: var(--success, var(--success)); }
+.diffstat-del { color: var(--danger, var(--danger)); }
 .chat-tool-status {
   flex: 0 0 auto;
   font-size: 12px;
@@ -2472,7 +2505,7 @@ textarea:focus-visible,
 .chat-turn-status.empty {
   visibility: hidden;
 }
-.chat-turn-status.completed { color: #4caf72; }
+.chat-turn-status.completed { color: var(--success); }
 /* Extension UI surface (docs/adr/0006-extension-ui-surface.md): the widgets an
    extension declared, and the status chips that ride in the input bar next to
    the usage stats. For the widgets, the left hairline is what tells "declared by
@@ -2545,15 +2578,8 @@ textarea:focus-visible,
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
-.chat-turn-spinner {
-  width: 10px;
-  height: 10px;
-  border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: chat-turn-spin .75s linear infinite;
-}
-@keyframes chat-turn-spin { to { transform: rotate(360deg); } }
+/* 状态行 glyph：一枚着色圆点（扫光文字见文件末尾的 .sweep-text）。以前的转圈
+   只说「在忙」，扫光把「还在往前走」也画出来。 */
 .chat-exited-bar {
   display: flex;
   align-items: center;
@@ -2590,27 +2616,30 @@ textarea:focus-visible,
   position: relative;
 }
 .chat-textarea {
+  /* percho 的输入框：surface + **0.5px** 边框 + shadow-soft + 大圆角（20px）。
+     半边像素的框在 Retina/缩放屏上是一条极细的线，比 1px 更像「浮起来的纸」；
+     底色回到 surface（不再用灰底），层次交给阴影。 */
   width: 100%;
   resize: none;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-input);
+  border: 0.5px solid var(--border);
+  border-radius: 20px;
+  background: var(--bg-panel);
   color: var(--text);
-  padding: var(--space-3) var(--space-4);
-  font-size: var(--fs-body);
+  padding: 10px 16px;
+  font-size: var(--fs-chat);
   font-family: inherit;
-  line-height: 1.5;
+  line-height: 1.6;
   outline: none;
   min-height: 40px;
   max-height: 180px;
   box-sizing: border-box;
   display: block;
+  box-shadow: var(--shadow-soft);
 }
 .chat-textarea:focus {
-  border-color: var(--accent);
-  /* Focus is visible as a ring, not just a 1px colour change: the old state was
-     easy to miss on a tinted input, and this is the control the user types in. */
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  /* 焦点只抬边框一档 + 一圈极淡的强调色环——强调色是紫，画粗环会抢注意力。 */
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-soft), 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 .chat-textarea:disabled {
   opacity: 0.6;
@@ -2960,11 +2989,11 @@ textarea:focus-visible,
   width: 560px;
 }
 .tree-scroll {
-  max-height: 340px;
+  max-height: 46vh;
   overflow-y: auto;
   border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 4px 0;
+  border-radius: var(--radius-md);
+  padding: 2px 0;
 }
 .tree-empty {
   padding: 16px;
@@ -3272,7 +3301,8 @@ textarea:focus-visible,
 
 /* --- Session tree dialog (aligned with /tree) --- */
 .tree-dialog {
-  width: 720px;
+  /* 泳道要横向空间：720 只够旧版「缩进 + ASCII 连接线」。 */
+  width: 880px;
   max-width: 94vw;
 }
 /* 树窗口是一条三段式纵列：标题 — 身体（搜索/筛选/列表）— 脚（操作栏 + 动作行）。
@@ -3366,10 +3396,10 @@ textarea:focus-visible,
 }
 .tree-dialog .tree-row {
   display: flex;
-  align-items: baseline;
-  gap: 2px;
+  align-items: center;
+  gap: 6px;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 10px 0 4px;
   cursor: pointer;
   line-height: 24px;
   white-space: nowrap;
@@ -3379,6 +3409,8 @@ textarea:focus-visible,
   box-sizing: border-box;
   overflow: hidden;
   flex: 0 0 auto;
+  /* 用 box-shadow 画分隔线：border 会占掉 1px 内容高度，泳道 SVG 就会被裁。 */
+  box-shadow: inset 0 -1px 0 var(--border);
 }
 /* These must not use the `background` SHORTHAND: it resets background-image, and
    `.on-active-path` below (which draws the accent stripe as a gradient) comes
@@ -3403,63 +3435,65 @@ textarea:focus-visible,
   color: var(--accent);
   font-weight: 600;
 }
-/* Connector gutter: the hierarchy, drawn as real lanes. Each lane is a fixed
-   12px column and the gutter's TOTAL width is one shared value per dialog
-   (`--gutter-lanes`, set from the widest row actually rendered) — so the text
-   column never shifts, and a session with no branch does not pay for lanes it
-   does not use. One lane per BRANCHING ancestor (see treeGutters), never one per
-   depth, so a linear session renders with no lines at all. */
-.tree-gutter {
+/* --- 会话图谱（2026-10-18 重做）-----------------------------------------
+   左侧泳道由 shared/tree-graph.ts 计算：每条分支一个 x，分叉画曲线，本行节点画
+   圆点。活动路径的线/点用强调色；其余分支用次级灰 —— 一眼就能顺着当前对话
+   走到底，也能看出在哪一行分出去了哪几支。 */
+.tree-graph {
   flex: 0 0 auto;
   display: flex;
-  width: calc(var(--gutter-lanes, 0) * 12px);
-  overflow: hidden;
+  align-items: center;
+  height: 24px;
 }
-.tree-lane {
-  flex: 0 0 12px;
-  width: 12px;
-  text-align: center;
-  font-style: normal;
-  color: color-mix(in srgb, var(--text-dim) 75%, transparent);
+.tree-graph svg {
+  display: block;
+  overflow: visible;
 }
-/* Indentation: one fixed-width column per conversation level (one `.tree-rail`
-   per level, 14px — the step scripts/diagnose-tree-rows.mjs measures). Alignment is
-   geometric, not typographic — the columns carry no lines, because a "level" is a
-   speaker, not a nesting depth. The LINES live in `.tree-gutter` above. */
-.tree-rails {
-  flex: 0 0 auto;
-  display: flex;
-  align-self: stretch;
+.tree-edge {
+  fill: none;
+  stroke: color-mix(in srgb, var(--text-dim) 45%, transparent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
 }
-.tree-rail {
-  position: relative;
-  width: 14px;
-  align-self: stretch;
+.tree-edge.active {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.tree-node {
+  fill: var(--bg-panel);
+  stroke: color-mix(in srgb, var(--text-dim) 75%, transparent);
+  stroke-width: 1.5;
+}
+.tree-node.active {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+.tree-row.current .tree-node.active {
+  stroke: var(--bg);
+  stroke-width: 2;
 }
 .tree-fold {
   flex: 0 0 auto;
-  color: var(--accent);
+  margin-left: auto;
+  color: var(--text-dim);
+  background: transparent;
+  border: 0;
   cursor: pointer;
-  width: 16px;
-  text-align: center;
-  border-radius: 4px;
+  width: 20px;
+  height: 20px;
+  line-height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  font-size: 11px;
 }
 .tree-fold:hover {
-  background: var(--hover-strong);
-}
-.tree-pathmark {
-  flex: 0 0 auto;
-  color: var(--accent);
-  width: 10px;
-  text-align: center;
+  background: var(--hover);
+  color: var(--text);
 }
 
 /* --- "where is the current conversation?" ---------------------------------
-   The active path is what a reader needs to follow; dimming everything else is
-   what makes it obvious at a glance (a lone • marker was not). */
-.tree-dialog .tree-row.on-active-path {
-  background-image: linear-gradient(90deg, color-mix(in srgb, var(--accent) 18%, transparent) 0 3px, transparent 3px);
-}
+   活动路径靠**泳道本身**表达（强调色线 + 实心节点）；行上不再画左侧色条——
+   两套强调会互相打架。其余分支整体压暗，一眼就能顺着当前对话读。 */
 .tree-dialog .tree-row.on-active-path .tree-entrytext {
   color: var(--text);
 }
@@ -3472,8 +3506,7 @@ textarea:focus-visible,
 /* The current node is the answer to the question — strongest treatment.
    `background-color`, not the shorthand: see the note on `.selected` above. */
 .tree-dialog .tree-row.current {
-  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
-  box-shadow: inset 3px 0 0 var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .tree-leaf-tag {
   flex: 0 0 auto;
@@ -3486,6 +3519,20 @@ textarea:focus-visible,
   line-height: 15px;
   align-self: center;
 }
+/* 折进回合的工具调用：一个可点的入口，不再占行。 */
+.tree-toolchip {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-meta);
+  line-height: 15px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+.tree-toolchip:hover { background: var(--hover); color: var(--text); }
+
 /* Branch point: where the reader must choose. */
 .tree-branchcount {
   flex: 0 0 auto;
@@ -3498,16 +3545,20 @@ textarea:focus-visible,
   line-height: 15px;
   align-self: center;
 }
-/* Connectors carry the hierarchy — make them readable, not decorative. */
-.tree-dialog .tree-rails {
-  margin-right: 2px;
-}
+/* 说话人 = 一个 10px 的胶囊；颜色只区分「你 / AI」，其余保持中性。 */
 .tree-entrylabel {
   flex: 0 0 auto;
+  min-width: 26px;
+  text-align: center;
+  font-size: var(--fs-meta);
+  line-height: 16px;
+  border-radius: var(--radius-pill);
+  padding: 0 6px;
+  background: var(--bg-input);
   color: var(--text-dim);
 }
-.tree-entrylabel.user { color: var(--accent); }
-.tree-entrylabel.assistant { color: var(--success); }
+.tree-entrylabel.user { color: var(--accent-strong); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.tree-entrylabel.assistant { color: var(--success); background: color-mix(in srgb, var(--success) 12%, transparent); }
 .tree-time {
   flex: 0 0 auto;
   font-size: 10px;
@@ -3740,10 +3791,10 @@ textarea:focus-visible,
 /* Update-result states: success (ok) vs failure (err), shown in both the
    chat notice bar and the global banner after "对齐版本". */
 .chat-notice.update.ok {
-  border-color: #4caf72;
+  border-color: var(--success);
 }
 .chat-notice.update.ok .chat-notice-text {
-  color: #4caf72;
+  color: var(--success);
 }
 .chat-notice.update.err {
   border-color: var(--danger);
@@ -3751,7 +3802,7 @@ textarea:focus-visible,
 .chat-notice.update.err .chat-notice-text {
   color: var(--danger);
 }
-.update-banner-row.ok { color: #4caf72; }
+.update-banner-row.ok { color: var(--success); }
 .update-banner-row.err { color: var(--danger); }
 
 /* --- File-changes dialog (git diff / tool-diff fallback) --- */
@@ -3773,8 +3824,8 @@ textarea:focus-visible,
 .diff-dialog-title { display: flex; align-items: center; gap: 8px; }
 .diff-dialog-count { font-weight: 400; color: var(--text-dim); font-size: 12px; display: flex; align-items: center; gap: 6px; }
 .diff-total { display: inline-flex; gap: 6px; margin-left: 2px; }
-.diff-total .add, .diff-filecount .add { color: #3fb950; }
-.diff-total .del, .diff-filecount .del { color: #f85149; }
+.diff-total .add, .diff-filecount .add { color: var(--success); }
+.diff-total .del, .diff-filecount .del { color: var(--danger); }
 .diff-dialog-actions { display: flex; align-items: center; gap: 8px; }
 .diff-fallback-tag {
   font-size: 11px;
@@ -3796,8 +3847,8 @@ textarea:focus-visible,
 .diff-error {
   padding: 6px 14px;
   font-size: 12px;
-  color: #f85149;
-  background: color-mix(in srgb, #f85149 10%, transparent);
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 .diff-body { flex: 1; display: flex; min-height: 0; }
 .diff-filelist {
@@ -3827,11 +3878,11 @@ textarea:focus-visible,
   background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 .diff-status.st-M { color: #d29922; background: color-mix(in srgb, #d29922 16%, transparent); }
-.diff-status.st-A, .diff-status.st-U { color: #3fb950; background: color-mix(in srgb, #3fb950 16%, transparent); }
-.diff-status.st-D { color: #f85149; background: color-mix(in srgb, #f85149 16%, transparent); }
+.diff-status.st-A, .diff-status.st-U { color: var(--success); background: color-mix(in srgb, var(--success) 16%, transparent); }
+.diff-status.st-D { color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
 .diff-filepath { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .diff-filecount { flex: 0 0 auto; font-size: 11px; display: flex; gap: 5px; font-variant-numeric: tabular-nums; }
-.diff-filecount.new { color: #3fb950; }
+.diff-filecount.new { color: var(--success); }
 .diff-content { flex: 1; min-width: 0; overflow: auto; }
 .diff-placeholder, .diff-empty {
   color: var(--text-dim);
@@ -3852,10 +3903,10 @@ textarea:focus-visible,
 }
 .diff-sig { flex: 0 0 18px; text-align: center; user-select: none; }
 .diff-code { flex: 1; min-width: 0; }
-.diff-add { background: color-mix(in srgb, #3fb950 13%, transparent); color: #4ade80; }
-.diff-add mark { background: color-mix(in srgb, #3fb950 55%, transparent); color: #fff; padding: 0 1px; border-radius: 2px; }
-.diff-del { background: color-mix(in srgb, #f85149 13%, transparent); color: #f87171; }
-.diff-del mark { background: color-mix(in srgb, #f85149 55%, transparent); color: #fff; padding: 0 1px; border-radius: 2px; }
+.diff-add { background: color-mix(in srgb, var(--success) 13%, transparent); color: var(--success); }
+.diff-add mark { background: color-mix(in srgb, var(--success) 55%, transparent); color: #fff; padding: 0 1px; border-radius: 2px; }
+.diff-del { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--danger); }
+.diff-del mark { background: color-mix(in srgb, var(--danger) 55%, transparent); color: #fff; padding: 0 1px; border-radius: 2px; }
 .diff-ctx { color: var(--text); opacity: 0.75; }
 .diff-header { color: var(--accent); padding: 4px 12px; font-weight: 600; }
 .diff-hunk { color: #d29922; padding: 2px 12px; }
@@ -3968,8 +4019,8 @@ textarea:focus-visible,
   width: max-content;
   min-width: 100%;
 }
-.diff-add { background: color-mix(in srgb, #3fb950 18%, transparent); color: #4ade80; }
-.diff-del { background: color-mix(in srgb, #f85149 18%, transparent); color: #f87171; }
+.diff-add { background: color-mix(in srgb, var(--success) 18%, transparent); color: var(--success); }
+.diff-del { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
 .diff-ctx { background: color-mix(in srgb, var(--text) 3%, transparent); }
 .diff-row mark {
   background: color-mix(in srgb, #2ea043 75%, transparent);
@@ -4001,14 +4052,14 @@ textarea:focus-visible,
   border-color: var(--accent);
   outline: none;
 }
-.diff-fallback-tag.init { color: #3fb950; background: color-mix(in srgb, #3fb950 14%, transparent); }
+.diff-fallback-tag.init { color: var(--success); background: color-mix(in srgb, var(--success) 14%, transparent); }
 
 /* --- tree: rollback checkpoint tag --- */
 .tree-cp-tag {
   font-size: 10px;
-  color: #3fb950;
-  background: color-mix(in srgb, #3fb950 14%, transparent);
-  border: 1px solid color-mix(in srgb, #3fb950 40%, transparent);
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 40%, transparent);
   border-radius: 999px;
   padding: 0 6px;
   margin-left: 6px;
@@ -4068,7 +4119,7 @@ textarea:focus-visible,
   font-size: 14px;
   margin-bottom: 10px;
 }
-.pi-install-result.ok { color: #3fb950; }
+.pi-install-result.ok { color: var(--success); }
 .pi-install-result.err { color: #f38ba8; }
 .pi-install-error-detail {
   font-family: var(--mono);
@@ -4729,3 +4780,244 @@ textarea:focus-visible,
 
 /* 区块标题下的一行动作：沿用同一条行布局，但不重复画分隔线。 */
 .dialog-action-row.flat { margin-top: var(--space-2); padding-top: 0; border-top: 0; }
+
+/* ============================================================================
+ * 视觉语言：hairline / edge fade / 扫光 / 空态（2026-10-19，借鉴 percho）
+ * ----------------------------------------------------------------------------
+ * percho 的层次不靠「到处一条 1px 实线」，靠三件事：
+ *   ① hairline —— 中段实、两头渐隐的 1px，不与内容抢注意力；
+ *   ② edge fade —— 滚动边界按「还有没有另一边」渐隐，而不是硬裁切；
+ *   ③ 扫光 —— 工作中的状态是**文字被一道光扫过**，不是转圈。
+ * 这里只引入这三条 + 一张空态构造稿字标；配色全部走语义 token，深浅各一份
+ * 效果自动成立。每条都遵守「不新增布局前提、不动滚动所有权」。
+ * ========================================================================== */
+
+:root {
+  /* hairline 的中段色 = percho 的 --color-rule（比 border 稍实一档：两端渐隐会掉
+     一档视觉强度，但远不到实线的重量）。 */
+  --hairline: var(--rule);
+}
+
+/* --- ① hairline：替换聊天 / 预览面板的硬分隔线 ---------------------------- */
+.chat-header {
+  border-bottom: 0;
+  position: relative;
+}
+.chat-header::after,
+.chat-input-wrap::before,
+.viewer-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0, var(--hairline) 16%, var(--hairline) 84%, transparent 100%);
+}
+.chat-header::after { bottom: 0; }
+.chat-input-wrap { border-top: 0; }
+.chat-input-wrap::before { top: 0; }
+.viewer-header {
+  border-bottom: 0;
+  position: relative;
+}
+.viewer-header::after { bottom: 0; }
+
+/* --- ② edge fade：滚动容器边缘按方向渐隐 --------------------------------- */
+.edge-fade {
+  --edge-fade-size: 22px;
+}
+/* 只有一侧有内容时只淡那一侧；两侧都有时用一条合成 mask。
+   不需要淡的一侧**没有属性**（见 edge-fade.ts 的 syncEdgeFade：删属性、不写 false）。 */
+.edge-fade[data-fade-top="true"] {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 var(--edge-fade-size));
+}
+.edge-fade[data-fade-bottom="true"] {
+  mask-image: linear-gradient(to top, transparent 0, #000 var(--edge-fade-size));
+}
+.edge-fade[data-fade-top="true"][data-fade-bottom="true"] {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--edge-fade-size),
+    #000 calc(100% - var(--edge-fade-size)),
+    transparent 100%
+  );
+}
+
+/* --- ③ 工作中的状态行：一枚着色 glyph + 扫光文字 -------------------------- */
+.chat-turn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: busy-pulse 1.8s ease-in-out infinite;
+}
+/* 光带只扫文字本身（background-clip: text），背景不变。渐变图宽 200%，
+   行程 200% → -100% 恰好整条滑出两侧，循环无缝无重置卡顿。 */
+.sweep-text {
+  /* 光带色 = percho 的 --shimmer-highlight：日间往黑推（文字加深，对比度升高），
+     夜间往白推（提亮）。用纯白会把白天文字推向近白背景，像消散而不是高光。 */
+  background-image: linear-gradient(
+    90deg,
+    currentColor 0%,
+    color-mix(in srgb, currentColor 25%, var(--shimmer-highlight)) 28%,
+    color-mix(in srgb, currentColor 70%, var(--shimmer-highlight)) 46%,
+    var(--shimmer-highlight) 50%,
+    color-mix(in srgb, currentColor 70%, var(--shimmer-highlight)) 54%,
+    color-mix(in srgb, currentColor 25%, var(--shimmer-highlight)) 72%,
+    currentColor 100%
+  );
+  background-size: 200% 100%;
+  background-position: 200% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: sweep-text 3.2s linear infinite;
+}
+@keyframes sweep-text {
+  from { background-position: 200% 0; }
+  to { background-position: -100% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-turn-dot { animation: none; }
+  .sweep-text {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+    color: var(--text);
+  }
+  .chat-hero { animation: none; }
+}
+
+/* --- ④ 空态：构造稿字标 + 一行可用的提示 --------------------------------- */
+/* 绝对定位在 .chat-pane-transcript（滚动容器的兄弟）：不参与滚动高度、
+   pointer-events: none —— 空态再漂亮也不接管读者对输入框/滚动的操作。 */
+.chat-hero {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 0 clamp(16px, 6vw, 64px) 6vh;
+  pointer-events: none;
+  user-select: none;
+  animation: hero-in 520ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+@keyframes hero-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+.chat-hero-mark {
+  width: min(430px, 78%);
+  height: auto;
+  display: block;
+}
+/* 空心描边字：字形由构造稿的规线框住，填实反而失去「制图」的气质。 */
+.chat-hero-word {
+  font-family: var(--font-ui);
+  font-size: 84px;
+  font-weight: 700;
+  letter-spacing: 6px;
+}
+.chat-hero-caption {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--text-dim) 68%, transparent);
+}
+.chat-hero-hint {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  text-align: center;
+  max-width: 46ch;
+  line-height: 1.6;
+}
+
+/* --- ⑤ 结构分隔线：三条主轴与标签栏也改用 hairline -------------------------
+ * percho 的规矩是「非必要不画结构分隔线」；必须画时中段实、两头渐隐。
+ * 用 background-image（1px 条纹）而不是伪元素：这些容器内部有绝对定位子元素，
+ * 给它们加 position: relative 会改变那些浮层的定位祖先。
+ */
+.sidebar,
+.main,
+.diff-filelist {
+  border-right: 0;
+  background-image: linear-gradient(to bottom, transparent 0, var(--hairline) 14%, var(--hairline) 86%, transparent 100%);
+  background-size: 1px 100%;
+  background-position: 100% 0;
+  background-repeat: no-repeat;
+}
+.tab-bar,
+.sidebar-header {
+  border-bottom: 0;
+  background-image: linear-gradient(90deg, transparent 0, var(--hairline) 16%, var(--hairline) 84%, transparent 100%);
+  background-size: 100% 1px;
+  background-position: 0 100%;
+  background-repeat: no-repeat;
+}
+
+/* --- ⑥ 回合尾部 chip（这一轮改了哪些文件 / 多少行 / 多久） --------------------
+ * percho 的 TurnDiffChip：一枚胶囊 + 展开成文件列表。层次靠 hairline 与阴影，
+ * 不用色底；数字用 tabular-nums，免得 1/7 之类的宽度让胶囊抖。
+ */
+.chat-turn-chip {
+  margin: 6px 0 2px;
+}
+.chat-turn-chip > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  padding: 3px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.chat-turn-chip > summary::-webkit-details-marker { display: none; }
+.chat-turn-chip > summary:hover { background: var(--hover); color: var(--text); }
+.chat-turn-chip[open] > summary { background: var(--hover); color: var(--text); }
+.chat-turn-chip-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.chat-turn-chip-add { color: var(--success); }
+.chat-turn-chip-del { color: var(--danger); }
+.chat-turn-chip-time { color: var(--ink-faint); }
+.chat-turn-chip-body {
+  margin: 6px 0 0 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.chat-turn-chip-file > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.chat-turn-chip-file > summary::-webkit-details-marker { display: none; }
+.chat-turn-chip-file > summary:hover { background: var(--hover); color: var(--text); }
+.chat-turn-chip-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-turn-chip-nodiff { padding: 4px 8px; font-size: 11px; color: var(--ink-faint); }
+.chat-turn-chip-file .diff-body { margin-top: 4px; }
