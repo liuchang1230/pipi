@@ -51,4 +51,11 @@ describe("workbenchActionFor", () => {
   it("macOS 的 ⌘ 与 Ctrl 等价", () => {
     expect(workbenchActionFor(key("n", { meta: true }))).toBe("session:new");
   });
+
+  it("Ctrl+B 收起/展开侧栏（与 VSCode 同键）", () => {
+    expect(workbenchActionFor(key("b", { control: true }))).toBe("view:toggle-sidebar");
+    expect(workbenchActionFor(key("B", { meta: true }))).toBe("view:toggle-sidebar");
+    expect(workbenchActionFor(key("b"))).toBeNull();
+    expect(workbenchActionFor(key("b", { control: true, alt: true }))).toBeNull();
+  });
 });

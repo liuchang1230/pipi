@@ -5,7 +5,7 @@
  * rehype-highlight (syntax-highlighted code blocks). The highlight.js theme
  * is toggled via CSS `data-theme` so it follows the app theme.
  */
-import React, { memo, useEffect, useState } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import type { PluggableList } from "unified";
 import ReactMarkdown from "react-markdown";
 import { openExternalSafe } from "./openExternal";
@@ -13,6 +13,7 @@ import { useViewerStore } from "./stores/viewerStore";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { Icon } from "./components/Icon";
+import { CopyButton } from "./components/CopyButton";
 
 // Import the light theme globally. Dark-mode overrides live in styles.css
 // under [data-theme="dark"] so they scope correctly without theme-specific JS.
@@ -114,6 +115,21 @@ const MarkdownImageComponent = (props: { src?: string; alt?: string; node?: unkn
   <MarkdownImage src={props.src} alt={props.alt} />
 );
 
+/**
+ * 代码块 = 原 <pre> + 右上角复制。文本取自 DOM 的 textContent（点击时），所以
+ * 高亮插入的 <span> 不影响内容，复制出来与源码逐字一致。
+ */
+type PreProps = React.ComponentProps<"pre"> & { node?: unknown };
+function MarkdownPre({ node: _node, children, ...rest }: PreProps) {
+  const ref = useRef<HTMLPreElement>(null);
+  return (
+    <div className="md-code">
+      <pre ref={ref} {...rest}>{children}</pre>
+      <CopyButton className="md-code-copy" label="复制代码" getText={() => (ref.current?.textContent ?? "").replace(/\n$/, "")} />
+    </div>
+  );
+}
+
 /** Anchor needs the Markdown instance's `currentPath`, so it is bound
  *  per-render — but cached by path, so identities stay stable while a message
  *  is mounted and the memo keeps working. */
@@ -161,7 +177,7 @@ const Markdown = memo(function Markdown({ content, plainCode = false, disableStr
       <ReactMarkdown
         remarkPlugins={disableStrikeThrough ? REMARK_PLUGINS_NO_STRIKE : REMARK_PLUGINS}
         rehypePlugins={plainCode ? [] : REHYPE_PLUGINS}
-        components={{ a: anchorFor(currentPath), img: MarkdownImageComponent }}
+        components={{ a: anchorFor(currentPath), img: MarkdownImageComponent, pre: MarkdownPre }}
       >
         {markdownContent}
       </ReactMarkdown>

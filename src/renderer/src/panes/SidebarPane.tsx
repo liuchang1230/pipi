@@ -22,12 +22,15 @@ import {
   buildRemoteKey,
 } from "../stores/sessionsStore";
 import { groupRemoteServers } from "../stores/remote-servers";
+// 员工区（ADR 0033）：列表 + 新对话 + 数据目录 + 删除；新建入口在区头。
+import { EmployeesSection } from "./EmployeesSection";
 import { targetOfOrigin } from "../stores/remote-target";
 import { useRemoteStore } from "../stores/remoteStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { useViewerStore } from "../stores/viewerStore";
 import { useUiStore } from "../stores/uiStore";
 import { useLayoutStore } from "../stores/layoutStore";
+import { SIDEBAR_RAIL, sidebarIsRail } from "./layout-columns";
 import { Icon, type IconName } from "../components/Icon";
 import { useOverlayDismiss } from "../components/overlay-dismiss";
 import { frameFor, readSavedSplit, splitFromPointer, SPLIT_DEFAULT, type SplitFrame } from "./sidebar-split";
@@ -108,6 +111,9 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   const rightWidth = useLayoutStore((s) => s.rightWidth);
   const viewerCollapsed = useLayoutStore((s) => s.viewerCollapsed);
   const leftWidth = useLayoutStore((s) => s.leftWidth);
+  // 侧栏图标轨（Ctrl+B / 窄屏自动收起）：几何判据在 layout-columns，这里只读结果。
+  const rail = useLayoutStore(sidebarIsRail);
+  const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
 
   // --- Local state owned by this pane ---
   const [sidebarSplit, setSidebarSplit] = useState(() => {
@@ -690,6 +696,23 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
 
   return (
     <>
+      {rail ? (
+        <aside className="sidebar sidebar-rail" style={{ width: SIDEBAR_RAIL, flex: "0 0 auto" }} aria-label="侧栏（已收起）">
+          <button className="rail-btn" onClick={toggleSidebar} title="展开侧栏（Ctrl+B）" aria-label="展开侧栏">
+            <Icon name="chevron-down" className="rail-expand" />
+          </button>
+          <button className="rail-btn" onClick={onNewLocalProject} title="新增本地项目" aria-label="新增本地项目">
+            <Icon name="plus" />
+          </button>
+          <button className="rail-btn" onClick={onAddRemoteServer} title="连接远程服务器" aria-label="连接远程服务器">
+            <Icon name="globe" />
+          </button>
+          <div className="rail-spacer" />
+          <button className="rail-btn" onClick={toggleTheme} title={theme === "dark" ? "浅色主题" : "深色主题"} aria-label={theme === "dark" ? "浅色主题" : "深色主题"}>
+            <Icon name={theme === "dark" ? "sun" : "moon"} />
+          </button>
+        </aside>
+      ) : (
       <Sidebar
         tabs={tabs}
         leftWidth={leftWidth}
@@ -739,6 +762,7 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
         renderTree={renderTree}
         onTreeCtx={openTreeMenu}
       />
+      )}
 
       {/* Session context menu */}
       {ctxMenuSession && (
@@ -983,6 +1007,7 @@ const Sidebar = memo(function Sidebar({
           </div>
         )}
         <div className="session-scroll">
+          <EmployeesSection />
           <ProjectGroupSection
             title="本地项目"
             emptyText="（暂无本地项目）"
@@ -1237,6 +1262,7 @@ const ProjectItem = memo(function ProjectItem({
                 <SessionRow
                   key={session.path}
                   session={session}
+                  parentLabel={session.parentSession ? forkParentLabel(session.parentSession, project.sessions) : undefined}
                   active={session.path === activeSessionPath}
                   checked={selectedSessions.has(session.path)}
                   onToggleChecked={onToggleSessionSelect}
@@ -1565,8 +1591,24 @@ const RemoteServerSection = memo(function RemoteServerSection({
   );
 });
 
+/**
+ * fork / clone 出来的会话的来源，给「分支」角标的悬停说明用。来源在同一个项目里就用它的
+ * 标题（与侧栏那一行同一个 `sessionLabel`）；不在（被删了 / 别的目录）就退回文件名里的
+ * 时间戳，至少说得出「哪一次的会话」。
+ */
+function forkParentLabel(parentPath: string, siblings: readonly SessionItem[]): string {
+  const norm = (p: string) => p.replace(/\\/g, "/");
+  const parent = siblings.find((s) => norm(s.path) === norm(parentPath));
+  if (parent) return sessionLabel(parent);
+  const base = norm(parentPath).split("/").pop() ?? parentPath;
+  const stamp = base.match(/^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})/);
+  return stamp ? `${stamp[1]} ${stamp[2]}:${stamp[3]} 的会话（已不在列表中）` : base;
+}
+
 interface SessionRowProps {
   session: SessionItem;
+  /** 有值 = 这是一条 fork / clone 出来的会话（`parentSession`），值是来源的显示名。 */
+  parentLabel?: string;
   active?: boolean;
   checked: boolean;
   onToggleChecked: (path: string) => void;
@@ -1575,7 +1617,7 @@ interface SessionRowProps {
   onContextMenu?: (e: React.MouseEvent) => void;
 }
 
-const SessionRow = memo(function SessionRow({ session, active, checked, onToggleChecked, onOpen, onDelete, onContextMenu }: SessionRowProps) {
+const SessionRow = memo(function SessionRow({ session, parentLabel, active, checked, onToggleChecked, onOpen, onDelete, onContextMenu }: SessionRowProps) {
   // Remote metadata-only entries (not yet hydrated) carry no name/firstMessage
   // and a placeholder count of 0 — rendering "0 条" would be misleading. The
   // predicate is shared with the project-level "正在补全…" note, so the two
@@ -1592,7 +1634,13 @@ const SessionRow = memo(function SessionRow({ session, active, checked, onToggle
       <input type="checkbox" className="session-check" checked={checked} onChange={() => onToggleChecked(session.path)} onClick={(e) => e.stopPropagation()} />
       <div className="session-body">
         <div className="session-preview">{sessionLabel(session)}</div>
-        <div className="session-meta"><span>{hydrating ? "同步中…" : `${session.messageCount} 条`}</span><span>{relativeTime(session.mtime)}</span></div>
+        <div className="session-meta">
+          {parentLabel !== undefined && (
+            <span className="session-fork-badge" title={`分支自：${parentLabel}`}>分支</span>
+          )}
+          <span>{hydrating ? "同步中…" : `${session.messageCount} 条`}</span>
+          <span>{relativeTime(session.mtime)}</span>
+        </div>
       </div>
       <button className="row-delete session-delete" onClick={(e) => { e.stopPropagation(); onDelete(); }} title="删除会话">×</button>
     </div>

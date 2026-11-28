@@ -201,35 +201,38 @@ describe("openRemoteSession", () => {
   });
 });
 
-describe("deleteSession cache refresh", () => {
-  it("refreshes BOTH local projects that cached the deleted session (no snapshot clobber)", async () => {
+describe("deleteSession 是增量的（删一行只改一行）", () => {
+  it("只剔掉那一行：不重新列举项目、不重读远端（删一个会话不该让所有会话重新加载）", async () => {
     vi.stubGlobal("confirm", () => true);
-    const fresh = [
-      { ...SESSION, path: "/sessions/x.jsonl" },
-      { ...SESSION, path: "/sessions/other.jsonl", firstMessage: "另一个会话" },
-    ];
-    const api = makeApi({ sessionList: async (cwd) => (cwd === "/p1" || cwd === "/p2" ? fresh : []) });
+    const other = { ...SESSION, path: "/sessions/other.jsonl", firstMessage: "另一个会话" };
+    // session.list 如果被调用就会返回一份「没删干净」的列表 —— 断言它**根本没被调用**。
+    const api = makeApi({ sessionList: async () => [SESSION, other] });
     const projects = [
       { id: "p1", type: "local" as const, name: "P1", cwd: "/p1" },
       { id: "p2", type: "local" as const, name: "P2", cwd: "/p2" },
     ];
+    const remoteKey = remoteSessionCacheKey("u@h:22", "/remote", undefined);
     useSessionsStore.setState({
       projects,
-      sessions: [SESSION],
-      projectSessions: {
-        p1: [SESSION], // both projects cache the deleted session
-        p2: [SESSION],
-      },
+      sessions: [SESSION, other],
+      projectSessions: { p1: [SESSION, other], p2: [SESSION, other] },
       projectSessionStatus: { p1: "ready", p2: "ready" },
+      // 远端缓存里也有同一行（同一份会话可能被两处缓存引用）
+      remoteSessions: { [remoteKey]: [SESSION, other] },
     });
+
     await useSessionsStore.getState().deleteSession(SESSION);
+
     const s = useSessionsStore.getState();
-    // Both projects must now show the fresh list (which no longer contains
-    // the deleted path) — a stale snapshot would revert p1's update.
-    expect(s.projectSessions.p1?.map((x) => x.path)).toEqual(["/sessions/x.jsonl", "/sessions/other.jsonl"]);
-    expect(s.projectSessions.p2?.map((x) => x.path)).toEqual(["/sessions/x.jsonl", "/sessions/other.jsonl"]);
-    expect(s.projectSessionStatus.p1).toBe("ready");
-    expect(s.projectSessionStatus.p2).toBe("ready");
+    expect(s.sessions.map((x) => x.path)).toEqual(["/sessions/other.jsonl"]);
+    expect(s.projectSessions.p1?.map((x) => x.path)).toEqual(["/sessions/other.jsonl"]);
+    expect(s.projectSessions.p2?.map((x) => x.path)).toEqual(["/sessions/other.jsonl"]);
+    expect(s.remoteSessions[remoteKey]?.map((x) => x.path)).toEqual(["/sessions/other.jsonl"]);
+    // 其余行**还是同一个对象**（没有整列表替换 → 不闪「同步中…」/「加载中」）。
+    expect(s.projectSessions.p1?.[0]).toBe(other);
+    // 关键：没有一次整列表重读。
+    expect(api.session.list).not.toHaveBeenCalled();
+    expect(api.session.listRemote).not.toHaveBeenCalled();
     expect(api.session.delete).toHaveBeenCalledWith(SESSION.path, undefined);
   });
 });

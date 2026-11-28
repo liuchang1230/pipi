@@ -11,6 +11,7 @@ import {
   type MountInput,
   type MountState,
 } from "../transcript-mount";
+import { TRANSCRIPT_READ_FLOOR_MESSAGES } from "../../../../shared/transcript";
 
 const step = (total: number, over: Partial<MountInput> = {}): MountInput => ({
   total,
@@ -178,5 +179,14 @@ describe("clampMount only clamps — growth happens on explicit slices", () => {
   it("the window start keeps the whole short transcript visible", () => {
     const mounted = clampMount({ mounted: 1, growing: false }, 2).mounted;
     expect(windowStart(2, mounted)).toBe(0); // slice(0) → both rows
+  });
+});
+
+describe("挂载预算与读取预算共用一个数（跨进程契约）", () => {
+  it("读取下限必须等于 AUTO_CEILING", () => {
+    // 主进程的 read-budget 用这个数决定「一次打开至少读多少条」。两者一旦不等，
+    // 读者贴底时就铺不满（少读），或者白读（多读）——这正是
+    // TRANSCRIPT_WINDOW_MESSAGES 那条注释记下的教训（两个进程各写一份同值常量）。
+    expect(TRANSCRIPT_READ_FLOOR_MESSAGES).toBe(AUTO_CEILING);
   });
 });

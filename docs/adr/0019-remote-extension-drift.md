@@ -37,7 +37,7 @@ Status: **accepted**（2026-10-15）。与 `docs/adr/0009-no-chase-latest.md` �
 - **「超前」也会被列出来，而按钮会把它降级**——这是镜像语义的代价。横幅写的是「与本机不一致」而不是「落后」，tooltip 明确说会降级几个；用户若不接受降级就不要按那个按钮（ADR 0009 允许目标机比我们新，只是不一致本身要可见）。
 - **本机永不出现这类提示**：本机标签走的是「清空」分支（ADR 0009 决策 1）。本机 pi 坏掉仍由 `PiPresence` 那条路说。
 - **诚实的边界**：
-  1. `disabledFeatures` 只承诺「不碰语义」，**没有实测这三个族省多少字符**（全关的上限是 18,239 → 10,263）。
+  1. `disabledFeatures` 只承诺「不碰语义」，**没有实测这三个族省多少字符**（全关的上限是 18,239 → 10,263）。**2026-11-03 补记**：0.84.0 起模型面 schema 已改为 13 个顶层参数 + 开放 `options`，开关不再有这种量级的收益，见文末补记。
   2. XDG 只在探针拿得到值时生效；远端若把 XDG 指向一个还不存在的目录，配置写在那里而 pi 也去那里找（行为一致，只是多一层目录）。
   3. 探测不到远端包清单（`cat` 失败 / 包目录不存在）时横幅不说话——这是「没探明」，不是「已同步」。
 
@@ -58,3 +58,36 @@ Status: **accepted**（2026-10-15）。与 `docs/adr/0009-no-chase-latest.md` �
 - 副作用（可见且**是本意**）：那台机器的远端 web 搜索从此跑在 0.40.0 上，与本机参考版一致——ADR 0018 里针对 0.35.0 做的兼容性核对因此也变成同版本核对。
 
 完整的环境、命令与残留清单见 `docs/diagnosis/2026-10-15.md`（本轮真机证据的落点）。
+
+## 补记（2026-11-03）：`disabledFeatures` 写错了文件
+
+上面决策 3 说「写 `subagents.disabledFeatures`」，这条**从实现那天起就没有生效**：pi-subagents 的
+`getConfigPath()` 只读 `<agentDir>/extensions/subagent/config.json`，而 `settings.json` 的
+`subagents.*` 只解析 `defaultModel` / `agentOverrides` / `modelScope` 等，**不解析**
+`disabledFeatures` 与 `scheduledRuns`（0.78.0 与 0.84.0 的 `src/extension/config.js` 同款）。
+更糟的是 `settings:set` 从未调用 `ensureSubagentToolSurface`，所以开关连那个无效键都没写出去。
+两个版本都用真实 loader 实测：只在 settings.json 写该键 → 扩展 0 错误、schema 与空配置完全一样；
+写进 config.json 才生效。
+
+同一轮还确认了 `schedules` 是**地雷**：0.78.0 起 pi-subagents 明确拒绝它
+（`config.disabledFeatures does not accept "schedules"; set config.scheduledRuns.enabled to false instead`），
+照原清单搬进 config.json 会让**整个扩展加载失败**（不只是少一项裁剪）。
+
+修法（2026-11-03）：
+
+- `ensureSubagentToolSurface` 改写 `subagentConfigPath(agentHome)`（`extensions/subagent/config.json`），
+  合并而不是覆盖：只碰 `disabledFeatures`（缺席或全在我们的 `panes`/`lane-metadata` 集合里）与
+  `scheduledRuns.enabled`（缺席或 `false`）；用户显式写 `scheduledRuns.enabled: true` 时保留定时 run，
+  只裁 panes/lane-metadata。
+- 关闭时只删这两个键（`scheduledRuns` 的其他键保留；空对象/空文件才删除）。
+- 旧版本写进 settings.json 的那个键由 `stripLegacySubagentDisabledFeatures` 迁移掉（只删我们自己的
+  组合，`subagents.agentOverrides` 等原样保留）。
+- 启动时与 `settings:set` 都调用它；新增 config.json 解析失败不覆盖的测试。
+- UI 文案从「panes / schedules / lane-metadata」改成「panes / lane-metadata + 关掉定时 run」，
+  并写明「你手动打开过 scheduledRuns.enabled 时我们不会覆盖它」。
+
+同一轮实测（0.84.0 的真实 loader，临时 agentDir）：`subagent` 的模型面声明已经是
+**13 个顶层参数 + 开放 `options`**（~2k 字符），开/关 `disabledFeatures` 的顶层 schema
+**完全相同**——`focus`/`lane`/`every` 等都不在顶层了。所以开关现在的作用是
+「运行时拒绝 + 描述/guide 文本」，**不再有 18,239 → 10,263 那种量级的收益**；
+`src/shared/subagent-tools.ts` 与 UI 文案都按这个事实改写，不再承诺「省 8k」。

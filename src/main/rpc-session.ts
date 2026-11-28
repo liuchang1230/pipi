@@ -26,6 +26,9 @@ import { debugLog, debugLogDebug, debugLogWarn } from "./debug-log";
 import { clearUiSurface } from "./extension-ui";
 import { isSshAuthError } from "./sftp-failure";
 import { piEnv, piShellPrefix } from "./pi-env";
+import { isStalePiBundleError } from "../shared/stale-pi";
+import { buildRemoteKey } from "../shared/remote-key";
+import { emitTabEventObserved } from "./tab-events";
 import { wslInnerCommand } from "./wsl-shell";
 import {
   closeTab, createTab, getTab, linkTabSession, markTabRemoteDown, markTabRemoteReady, registerExternalTab, setTabTitle, unregisterExternalTab,
@@ -343,6 +346,29 @@ export function shouldAutoReconnect(
 }
 
 /**
+ * A pi process that predates an in-place bundle upgrade dies on its next lazy
+ * chunk import (`Cannot find module …/dist/bundle/chunks/<old-hash>.js`) — see
+ * shared/stale-pi.ts. Unlike a crash, one fresh spawn of the SAME session file
+ * is the fix. Only the ORIGINAL process (`reconnectAttempt === 0`) restarts
+ * automatically, so a genuinely broken install still surfaces after one try.
+ */
+export function shouldRestartAfterUpgrade(state: {
+  remote: boolean;
+  authFailed: boolean;
+  exited: boolean;
+  reconnectAttempt: number;
+  stderr: string;
+}): boolean {
+  return (
+    state.remote &&
+    !state.authFailed &&
+    !state.exited &&
+    state.reconnectAttempt === 0 &&
+    isStalePiBundleError(state.stderr)
+  );
+}
+
+/**
  * "Wrote a command, nothing came back" clock. Pure state machine: the timer
  * only polls it, so the policy is unit-testable without a transport.
  * `take` disarms, so one silence window produces exactly ONE report — a dead
@@ -419,6 +445,10 @@ export class RpcSession {
   private transport: RpcTransport;
   private buffer = "";
   private exited = false;
+  /** Set by emitExit: the terminal exit the renderer was told about. Kept so a
+   *  renderer that (re)loads AFTER the exit event can still learn it (tab:list) —
+   *  otherwise a dead tab reads 「正在启动 Pi…」 forever. */
+  private exitRecord: { code: number; stderr: string } | null = null;
   private pendingResponses = new Set<(r: RpcResponse) => void>();
   /** Send time per request id, so a response can report its round trip. */
   private readonly sentAt = new Map<string, number>();
@@ -470,13 +500,18 @@ export class RpcSession {
     const label = `${opts.remote ? `${opts.remote.user}@${opts.remote.host}` : opts.wsl ? `wsl:${opts.wsl.distro}` : "local"} tab ${id}`;
 
     if (opts.wsl) {
+      // 员工会话（ADR 0033）：agentDir 覆盖在 bash -ic 内 export（远程 .bashrc
+      // 压不掉）；目录已过 sanitize 白名单，内插安全。
+      const employeeDirEnv = opts.employeeAgentDirOverride
+        ? `export PI_CODING_AGENT_DIR=${opts.employeeAgentDirOverride}; `
+        : "";
       const inner = opts.sessionPath
         ? sessionArg(wslSessionToLinux(opts.wsl.distro, opts.sessionPath))
         : `${piShellPrefix()}pi --mode rpc`;
       const wslBin = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "wsl.exe");
       // --exec 绕开 wsl.exe 的 $VAR 预展开（详情见 wsl-shell.ts）；
       // PATH 清洗让聊天跑的是发行版自己的 pi（ADR 0010）。
-      const wslCmd = wslInnerCommand(`cd ${cdArg(opts.wsl.path || "~")} && ${inner}`);
+      const wslCmd = wslInnerCommand(`cd ${cdArg(opts.wsl.path || "~")} && ${employeeDirEnv}${inner}`);
       debugLog("rpc", `tab ${id} CMD wsl=${opts.wsl.distro} ${JSON.stringify(wslCmd)}`);
       this.transport = new ChildProcessTransport(
         existsSync(wslBin) ? wslBin : "wsl.exe",
@@ -489,8 +524,13 @@ export class RpcSession {
       // Pi derives sessions from agentDir/sessions/<encoded-cwd>; do not pass
       // a flat session directory or the app's session index cannot find them.
       const agentDirEnv = r.agentDir ? `export PI_CODING_AGENT_DIR=${r.agentDir}; ` : "";
+      // 员工会话（ADR 0033）：员工自己的 agentDir 优先于连接级覆盖；同样内插安全
+      // （tab:create 已 sanitize）。员工的人设文件由 employee-persona.ts 落位。
+      const employeeDirEnv = opts.employeeAgentDirOverride
+        ? `export PI_CODING_AGENT_DIR=${opts.employeeAgentDirOverride}; `
+        : "";
       const inner = opts.sessionPath ? sessionArg(opts.sessionPath) : `${piShellPrefix()}pi --mode rpc`;
-      const remoteCmd = `cd ${cdArg(r.path || "~")} && bash -ic '${agentDirEnv}${inner}'`;
+      const remoteCmd = `cd ${cdArg(r.path || "~")} && bash -ic '${employeeDirEnv || agentDirEnv}${inner}'`;
       debugLog("rpc", `tab ${id} CMD ssh=${r.user}@${r.host} ${JSON.stringify(remoteCmd)}`);
       if (r.password) {
         this.transport = new Ssh2Transport(r, remoteCmd, label, (msg) => this.reportAuthFailure(r, msg));
@@ -572,18 +612,59 @@ export class RpcSession {
   }
 
   /**
+   * Does this session run on the same target identity? Used after an explicit
+   * align: remote = user@host + port + agentDir override, WSL = distro. Paths
+   * and passwords are deliberately not part of identity.
+   */
+  matchesTarget(target: { remote?: RemoteOpts; wsl?: WslOpts }): boolean {
+    const remote = this.opts.remote;
+    if (remote && target.remote) {
+      return (
+        remote.host === target.remote.host &&
+        remote.user === target.remote.user &&
+        (remote.port ?? 22) === (target.remote.port ?? 22) &&
+        (remote.agentDir ?? "") === (target.remote.agentDir ?? "")
+      );
+    }
+    const wsl = this.opts.wsl;
+    return !!wsl && !!target.wsl && wsl.distro === target.wsl.distro;
+  }
+
+  /**
+   * Replace a LIVE process whose on-disk pi bundle was just upgraded under it.
+   * The process still holds the old bundle and will die on its next lazy chunk
+   * import; reseat it through the normal reconnect path (same tab, same
+   * session file, renderer re-reads history on state_ready). Returns false when
+   * a reconnect is already scheduled.
+   */
+  restartAfterUpgrade(): boolean {
+    if (this.exited || this.reconnectTimer) return false;
+    this.scheduleReconnect("upgrade");
+    return true;
+  }
+
+  /**
    * The transport is gone. Three cases, and confusing them is what made the
    * 2026-10-05 diagnosis expensive:
    *   1. we killed it (tab close / mode switch / app quit) — say nothing;
    *   2. it dropped under a remote session (`code === -1` is synthesized by our
    *      transport, never by pi) — the reported "特别容易掉线". Re-open the SAME
    *      tab with backoff instead of stranding the user on a dead pane;
+   *   2b. it ran a bundle that an in-place upgrade replaced (stale chunk import,
+   *      see shared/stale-pi.ts) — one fresh spawn, not a crash banner;
    *   3. anything else (local/WSL pi crash, pi's own exit, retries exhausted) —
    *      the exit banner, as before.
    */
   private handleTransportExit(code: number): void {
     const remote = this.opts.remote;
-    const revivable = this.shouldReconnect(code);
+    const staleUpgrade = shouldRestartAfterUpgrade({
+      remote: !!remote,
+      authFailed: this.authFailed,
+      exited: this.exited,
+      reconnectAttempt: this.reconnectAttempt,
+      stderr: this.lastStderr,
+    });
+    const revivable = staleUpgrade || this.shouldReconnect(code);
     // The connection proved by get_state is gone: the tab's server must stop
     // reading "connected" in the sidebar. Only a FINAL drop paints it red — a
     // reconnect in flight would flash red for a second, then green again.
@@ -608,6 +689,14 @@ export class RpcSession {
       debugLog("rpc", `tab ${this.id} closed by app (code ${code})`);
       return;
     }
+    if (staleUpgrade) {
+      debugLogWarn(
+        "rpc",
+        `tab ${this.id} ran the pre-upgrade pi bundle — one fresh spawn stderr=${JSON.stringify(this.lastStderr.trimEnd().slice(-300))}`
+      );
+      this.scheduleReconnect("upgrade");
+      return;
+    }
     debugLogWarn(
       "rpc",
       `tab ${this.id} EXIT ${code}${revivable ? ` (auto-reconnect #${this.reconnectAttempt + 1})` : ""} stderr=${JSON.stringify(this.lastStderr.trimEnd().slice(-600))}`
@@ -617,7 +706,8 @@ export class RpcSession {
       return;
     }
     debugLogWarn("rpc", `tab ${this.id} exited: ${code}`);
-    this.emitExit(code);  }
+    this.emitExit(code);
+  }
 
   /**
    * Can this death be revived without the user? Only a REMOTE session whose
@@ -635,19 +725,26 @@ export class RpcSession {
     });
   }
 
-  /** Wait out the backoff, then hand the tab to a fresh session object. */
-  private scheduleReconnect(): void {
+  /** Wait out the backoff, then hand the tab to a fresh session object.
+   *  `reason === "upgrade"` is the stale-bundle reseat: the process is alive but
+   *  its on-disk files changed, so say that instead of "connection lost". */
+  private scheduleReconnect(reason: "drop" | "upgrade" = "drop"): void {
     if (this.reconnectTimer) return;
     const attempt = this.reconnectAttempt + 1;
     const delayMs = reconnectDelayMs(attempt);
-    debugLogWarn("rpc", `tab ${this.id} transport dropped — reconnecting in ${delayMs}ms (attempt ${attempt}/${RECONNECT_MAX_ATTEMPTS})`);
+    const why = reason === "upgrade" ? "pi bundle replaced on disk" : "transport dropped";
+    debugLogWarn("rpc", `tab ${this.id} ${why} — reconnecting in ${delayMs}ms (attempt ${attempt}/${RECONNECT_MAX_ATTEMPTS})`);
     debugLogWarn("rpc", `tab ${this.id} RECONNECT #${attempt} in ${delayMs}ms`);
     forwardEvent(this.id, {
       type: "rpc_reconnecting",
+      reason,
       attempt,
       maxAttempts: RECONNECT_MAX_ATTEMPTS,
       delayMs,
-      detail: this.lastStderr.trimEnd().split("\n").filter((l) => l.trim()).slice(-1)[0]?.slice(0, 160),
+      detail:
+        reason === "upgrade"
+          ? "远程 pi 已升级，旧进程已失效"
+          : this.lastStderr.trimEnd().split("\n").filter((l) => l.trim()).slice(-1)[0]?.slice(0, 160),
     });
     forwardEvent(this.id, { type: "app_phase", phase: "connecting" });
     const opts = this.opts;
@@ -746,6 +843,11 @@ export class RpcSession {
         reconnected: this.reconnectAttempt > 0,
       });
     });
+  }
+
+  /** The exit the renderer was told about (null while alive / reconnecting). */
+  get exitInfo(): { code: number; stderr: string } | null {
+    return this.exitRecord;
   }
 
   /** Send a command (JSONL to stdin). Returns false if the process is gone. */
@@ -918,6 +1020,7 @@ export class RpcSession {
   private emitExit(code: number): void {
     if (this.exited) return;
     this.exited = true;
+    this.exitRecord = { code, stderr: this.lastStderr.trimEnd().slice(-2000) };
     this.noteBytes(); // a dead session must not also fire the silence report
     // The extensions went with the process: their declarations are no longer
     // true, and nothing will ever clear them (the surface is fed by frames from
@@ -934,6 +1037,7 @@ export class RpcSession {
 const sessions = new Map<string, RpcSession>();
 
 function forwardEvent(tabId: string, msg: Record<string, unknown>): void {
+  emitTabEventObserved(tabId, msg);
   for (const win of BrowserWindow.getAllWindows()) {
     win.webContents.send(`tab:rpc-event:${tabId}`, msg);
   }
@@ -944,7 +1048,7 @@ function forwardEvent(tabId: string, msg: Record<string, unknown>): void {
  *  (get_state failed) — the "connected" claim must come from pi actually
  *  booting, never from a tab merely existing. */
 function emitRemoteState(remote: RemoteOpts, status: "connected" | "failed" | "disconnected", needPassword?: boolean, error?: string): void {
-  const remoteKey = `${remote.user}@${remote.host}:${remote.port ?? 22}${remote.agentDir ? `[${remote.agentDir}]` : ""}`;
+  const remoteKey = buildRemoteKey(remote);
   for (const win of BrowserWindow.getAllWindows()) {
     win.webContents.send("remote:status", {
       remoteKey,
@@ -980,6 +1084,25 @@ export function getRpcSession(id: string): RpcSession | null {
 
 export function listRpcSessions(): RpcSession[] {
   return [...sessions.values()];
+}
+
+/**
+ * Restart every RPC tab on the target whose pi was just replaced on disk (the
+ * app's 「对齐版本」). Without this, each already-open tab keeps running the OLD
+ * bundle and dies on its next lazy chunk import (`Cannot find module …/chunks/…`)
+ * — the user sees a cryptic crash minutes after a successful upgrade. Doing it
+ * here means the only process that can hit that state is one we did not start.
+ *
+ * Returns how many sessions were reseated. WSL is matched by distro; remote by
+ * user@host + port + agentDir (path/password are not identity).
+ */
+export function restartRpcSessionsForTarget(target: { remote?: RemoteOpts; wsl?: WslOpts }): number {
+  let restarted = 0;
+  for (const session of sessions.values()) {
+    if (!session.matchesTarget(target)) continue;
+    if (session.restartAfterUpgrade()) restarted += 1;
+  }
+  return restarted;
 }
 
 /** Spawn `pi --mode rpc` (local / wsl / remote) and register the tab. */

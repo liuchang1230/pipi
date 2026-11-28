@@ -62,3 +62,16 @@ percho 的 `docs/ui.md` 把这套语言写成了规矩（「浮层/卡片无边�
 - **快捷键不丢**：菜单原本是这些键的唯一载体，所以把「按键 → 工作台命令」抽成纯函数 `src/main/workbench-accelerators.ts` 的 `workbenchActionFor`，由主进程用**本窗口的** `webContents.on("before-input-event")` 兑现（不是系统级全局快捷键）。接管的是原菜单里的全部组合：`Ctrl+O / Ctrl+Shift+O / Ctrl+N / Ctrl+W / Ctrl+Shift+P / Ctrl+Shift+L / Ctrl+, / Ctrl+/`，外加 `F11` 切换全屏。
 - **刻意不接管**：无修饰键的键、`Ctrl+C/V/X/A/Z`（Chromium 自己在输入框与页面上处理，菜单里那些 `role:*` 只是「能从菜单点到的同一动作」）、`Ctrl+R`（生产里刷新会丢掉聊天状态，菜单原本也没有这一项）。
 - 守护：`src/main/__tests__/workbench-accelerators.test.ts`（6 例：原菜单快捷键全在、`Shift` 不串档、编辑动作放行、打字/刷新放行、带 `Alt` 不接管、macOS 的 ⌘ 与 Ctrl 等价）。
+
+## 补记（2026-11-04）：功能至上，反转决策 3/4，其余保留
+
+用户新判据：「UI 中保持简洁，没必要展示的，或者没用的都不需要显示，功能至上，第一性原理」。这与本 ADR 不冲突在**方法**上（都问「屏幕上这一块为什么存在」），冲突在**答案**上：上次的判据是「像不像 percho 的语言」，这次是「它回答读者此刻的哪个问题，或让哪个本来做不到的动作变得可做」。按这条判据过了一遍 chrome，切了四刀：
+
+1. **输入栏常驻提示退役**（`.chat-input-hint`）。证据是一条硬重复：同一屏里 placeholder 写着「输入消息…（Shift+Enter 换行）」，提示行又写「Enter 发送 · Shift+Enter 换行 · @ 引用文件 · / 命令」；而 `@` / `/` 在触发的那一刻自己有弹层。连「Enter 排队」「正在停止」这两种状态也不例外 —— placeholder 与停止按钮各自已经在说同一句话。删掉后那一行的 `flex: 1` 占位弹簧一并没了，**右对齐改由 `.chat-btn:first-of-type { margin-left: auto }` 负责**（真机量：发送按钮 right 818 = 输入栏 right 818）。
+2. **技能芯片行退役**（`components/SkillChips.tsx` 删除）。它把**全部**技能（真机 15 个）常驻排在输入框上方一行；而同一批 `skill:*` 命令本来就在 `/` 菜单里（`filterCommands` 不过滤 `source: "skill"`）。一整行常驻面积 vs 少打几个字 —— 功能至上选前者。
+3. **工具卡头部**：裸工具名（`bash` / `read` / `edit`）进 `title`，因为头部摘要已经说清「做了什么 · 哪个文件 · +N −N」，一个工具名不回答任何问题；「超时：5000 ms」改成**只在失败时显示**（正常结束的超时值没人问）。
+4. **装饰退场**：空态构造稿字标（决策 4，`components/ChatHero.tsx` 删除）回到一行真话（`EMPTY_TRANSCRIPT_HINT`）；工作中状态行去掉文字扫光（决策 3），只留 accent 圆点 + 状态文字。这样同时去掉 `mask-image` 之外的第二个合成层路径（`background-clip: text` 的 200% 渐变），`prefers-reduced-motion` 也少一条特例。
+
+**保留了什么，为什么不是「全盘改回去」**：hairline（中段实两头渐隐）与 `.edge-fade` 承担的是**层次与边界可读性**（滚动容器被硬裁切时读者看不出「上面还有东西」），token 换皮与 `--shadow-*` 承担的是层次表达 —— 它们回答「这块内容属于哪一层」「还能往上翻吗」，不是装饰。删掉的四项都不回答任何问题。
+
+**代价与已知边界**：快捷键现在只在 placeholder 里说一次（`Shift+Enter 换行`），`@` / `/` 全靠弹层自解释；技能只能从 `/` 菜单插入（少一个点击入口）。CSS 净减 3013 字节、两个组件文件。回归：`typecheck` ✅ ｜ `vitest` **2093 passed** ✅ ｜ `build` ✅ ｜ 真机（CDP 量几何 + 空态文字）：`hintExists:false`、`skillChipsExist:false`、`heroExists:false`、`placeholderText:"输入问题开始对话（…）"`、空会话 `stats:null`（0% 不再画）、发送按钮右缘贴齐输入栏；`--remote` 打开 60 行真实会话，工具卡正常、无错误横幅、零白读。

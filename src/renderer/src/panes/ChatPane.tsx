@@ -12,6 +12,7 @@ import Markdown from "../Markdown";
 import { useChatStore, exitBannerText, type ChatBlock, type ChatMessage } from "../stores/chatStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { useTasksStore, useTask } from "../stores/tasksStore";
+import { shouldFloatError } from "./error-banner";
 import { useUiStore } from "../stores/uiStore";
 import {
   actionVerb,
@@ -37,9 +38,9 @@ import { UiDialog, handleFireAndForget, type UiRequest } from "../dialogs/UiDial
 } from "../dialogs/QuestionnaireDialog";
 import { TreeDialog } from "../dialogs/TreeDialog";
 import { CHAT_MARKDOWN_MAX_CHARS, MessageView, fmtTokens } from "./transcript/messages";
-import { ChatHero } from "../components/ChatHero";
 import { useEdgeFade } from "./edge-fade";
-import { CapabilitiesDialog } from "../dialogs/CapabilitiesDialog";
+import { RECALL_IDLE, recallEntries, recallStep, type RecallState } from "./prompt-recall";
+import { forkSessionName } from "./fork-name";
 import { docksPrompt } from "../dialogs/tree-dock";
 import { treeNavPending } from "../stores/treeNavStore";
 import { SlashMenu } from "../components/SlashMenu";
@@ -62,7 +63,7 @@ import {
   deriveTranscriptWait,
   historyTaskKey,
 } from "./chat-transcript-wait";
-import { TRANSCRIPT_WINDOW_MESSAGES, isInternalProbeId } from "../../../shared/transcript";
+import { isInternalProbeId } from "../../../shared/transcript";
 import { retryBannerText } from "../../../shared/retry-message";
 
 /**
@@ -127,10 +128,15 @@ const HISTORY_REQUEST_TIMEOUT_MS = 120_000;
  *  back to RPC. */
 const TRANSCRIPT_FILE_TIMEOUT_MS = 60_000;
 /**
- * How many messages a file-first open crosses the bridge with. The store keeps
- * the already-rendered older history, so this is a latency/scrollback trade:
- * big enough that a fresh open has real content, small enough that a reopen of
- * a 600+ message session paints in one frame instead of mounting everything.
+ * 聊天**不再**向文件路要「多少条」：一次打开的窗口就是这一次能读到的历史。
+ *
+ * 这里以前写死 `tail: 120`（`TRANSCRIPT_WINDOW_MESSAGES`），于是远端 / WSL 会话的聊天永远
+ * 只有这次上下文最后 120 条 —— 300 条的会话里最旧只能翻到第 181 条，再滚就不动了，而
+ * 折叠条同时归零，读者也看不出上面还有东西（2026-11-03 反馈，
+ * `docs/diagnosis/2026-11-03-chat-oldest-unreachable.md`）。切那一刀是**分页之前**的残留：
+ * 当时主进程解析整份文件再 `slice(-120)`，如今读的边界早就是「页」（ADR 0012：≥120 条 /
+ * 一页 ≤400 条 / ≤6MB）。本机真会话实测放开只多 0.3–0.5MB、+2ms 的 JSON，换回 161 条历史；
+ * 渲染成本不受影响 —— 挂载预算照旧只挂一屏。
  */
 
 import {
@@ -260,6 +266,8 @@ const HIDDEN_TIMELINE = {
   followUpQueue: [] as string[],
   lastError: undefined as string | undefined,
   historyLoaded: false,
+  /** 会话**上下文**一共多少条（main 报的 `total`；不是 `messages.length`）。 */
+  historyTotal: undefined as number | undefined,
   exited: false,
 };
 
@@ -269,14 +277,20 @@ const ChatTimeline = memo(function ChatTimeline({
   bootTimeoutDetail,
   onRetryHistory,
   onRebuildAfterCompaction,
+  onOpenTree,
+  sendEpoch,
 }: {
   tabId: string;
+  /** 读者每发一条消息加一（ChatView 的发送路径）：视口据此恢复跟随并跳底。 */
+  sendEpoch: number;
   bootTimedOut: boolean;
   bootTimeoutDetail?: string | null;
   /** Re-request the transcript (the task's own retry is preferred when registered). */
   onRetryHistory: () => void;
   /** 压缩完成后的静默重建（ChatView 的 afterCompaction 路）。 */
   onRebuildAfterCompaction: () => void;
+  /** 窗口之外的历史去哪看：会话树（同一个文件、同一个页引擎、成熟的分段「加载更早」）。 */
+  onOpenTree: () => void;
 }) {
   const timeline = useChatStore(useShallow((s) => {
     const st = s.states[tabId];
@@ -299,6 +313,7 @@ const ChatTimeline = memo(function ChatTimeline({
       followUpQueue: st.followUpQueue ?? HIDDEN_TIMELINE.followUpQueue,
       lastError: st.lastError,
       historyLoaded: !!st.historyLoaded,
+      historyTotal: st.historyTotal,
       exited: !!st.exited,
     };
   }));
@@ -440,6 +455,12 @@ const ChatTimeline = memo(function ChatTimeline({
     [messages, mountedCount],
   );
   const hiddenCount = messages.length - visibleMessages.length;
+  /**
+   * 这次窗口**没读到**的更早消息条数 = 会话真实条数 − 手上有的条数。
+   * 只有在窗口没覆盖整个上下文时才是正数（长会话、或压缩边界在窗口外），今天它意味着
+   * 「文件的更早部分还在一页之外，聊天这条路读不到」。
+   */
+  const missingEarlier = Math.max(0, (timeline.historyTotal ?? messages.length) - messages.length);
 
   /**
    * 每次提交后派发一次：快照落地 / 流式追加 / 换会话都在 module 里分流。
@@ -447,6 +468,16 @@ const ChatTimeline = memo(function ChatTimeline({
    * deps 是**事实**而不是版本号：挂载条数变了必须重派（「加载更早」的补偿靠它落地），
    * 但补钉那一帧只改 `repin`，不会让这个 effect 再跑 —— 否则流式期间会自激。
    */
+  // 发送 → 回到底部、恢复跟随（transcript-viewport 的「读者发送」）。排在「提交」
+  // 之前：同一次提交里先把意图改成「看最新」，提交再按跟随去钉新长出来的内容。
+  const lastSendEpochRef = useRef(sendEpoch);
+  useLayoutEffect(() => {
+    if (sendEpoch === lastSendEpochRef.current) return;
+    lastSendEpochRef.current = sendEpoch;
+    rebuildPinRef.current = false;
+    dispatchViewport({ type: "读者发送" });
+  }, [sendEpoch, dispatchViewport]);
+
   useLayoutEffect(() => {
     if (rebuildPinRef.current) {
       rebuildPinRef.current = false;
@@ -549,6 +580,19 @@ const ChatTimeline = memo(function ChatTimeline({
     dispatchViewport({ type: "请求更早", total: messages.length });
   };
 
+  /**
+   * 这条错误是不是**已经在转录里**了？模型的失败会在那一轮的消息里渲染成
+   * `chat-msg-error`（同一段 `eventMessage`，见 chatStore 的 message_end），所以浮层再挂
+   * 一遍就是纯重复 —— 而且它半透明地钉在输入框上方，会盖住读者正在看的那几行。
+   *
+   * 判据用「全量 messages」而不是挂载窗口：读者上滚时那行可能不在窗口里，但它在流里，
+   * 浮层仍然没有资格出现（它提供不了一行之外的任何信息）。
+   */
+  const floatError = useMemo(
+    () => shouldFloatError(timeline.lastError, timeline.messages),
+    [timeline.lastError, timeline.messages],
+  );
+
   return (
     <div className="chat-pane-transcript">
       {/* 上滚手势先暂停跟随；滚动完成由视口判断是否回到底部。 */}
@@ -591,6 +635,14 @@ const ChatTimeline = memo(function ChatTimeline({
             down (50 → 44 → … → 0) reads as the UI twitching. The bar is for the
             reader's NEXT action, so it appears once the window has settled. */}
         {hiddenCount > 0 && !renderedMount.growing && <div className="chat-load-older" onClick={revealOlder}>↑ 更早的消息已折叠（还有 {hiddenCount} 条）— 点击或滚动到顶部加载</div>}
+        {/* 手上这一屏已经全部挂上、而会话本身还有更早的消息：说一句真话，并把读者送到
+            会话树 —— 那里是同一个会话文件、同一个页引擎「加载更早」。不在这里再长一套
+            向后翻页：一个文件浏览器，一个实时尾巴。 */}
+        {hiddenCount === 0 && !renderedMount.growing && missingEarlier > 0 && (
+          <div className="chat-load-older" onClick={onOpenTree} title="会话树按页读同一个会话文件，可以一直翻到开头">
+            ↑ 这次打开读到最近 {messages.length} 条（会话共 {timeline.historyTotal} 条）— 更早的在会话树里
+          </div>
+        )}
         {visibleMessages.map((message) => <MessageView key={message.id} message={message} onLayoutChange={onLayoutChange} turnActive={isStreaming} />)}
       </div>
       <div className="chat-scroll-end" />
@@ -601,7 +653,11 @@ const ChatTimeline = memo(function ChatTimeline({
         * 输入框与滚动区都不动 —— 空态变好看，不换任何布局前提。
         * 有横幅（失败/退出/不响应）时不显示：那些情境下「开始对话」的邀请是错的话。
         */}
-      {wait.kind === "empty" && !timeline.lastError && !timeline.exited && <ChatHero hint={wait.text} />}
+      {/* 空会话：一行真话就够（「输入问题开始对话…」）。构造稿字标已退役 ——
+          它不回答读者此刻的任何问题，而这一行正是他需要的唯一一句话。 */}
+      {wait.kind === "empty" && !timeline.lastError && !timeline.exited && (
+        <div className="chat-placeholder">{wait.text}</div>
+      )}
       {/**
         * 状态浮层（ChatStatusOverlays）：压缩中 / 压缩完成 / 重试 / 排队 / 错误。
         * 它们渲染在滚动容器的**兄弟定位层**里，不参与消息流的布局 —— 出现/消失
@@ -620,7 +676,8 @@ const ChatTimeline = memo(function ChatTimeline({
         onDismissCompaction={() => setDismissedAt((cur) => [...cur, compaction!.at])}
         steeringQueue={timeline.steeringQueue}
         followUpQueue={timeline.followUpQueue}
-        lastError={timeline.lastError}
+        lastError={floatError ? timeline.lastError : undefined}
+        onDismissError={() => useChatStore.getState().clearLastError(tabId)}
       />
     </div>
   );
@@ -645,6 +702,7 @@ function ChatStatusOverlays(props: {
   steeringQueue: string[];
   followUpQueue: string[];
   lastError?: string;
+  onDismissError: () => void;
 }) {
   const hasAny =
     props.compacting ||
@@ -703,7 +761,19 @@ function ChatStatusOverlays(props: {
         )}
         {props.steeringQueue.length > 0 && <div className="chat-queue-banner">⏳ 排队（当前回合后发送）：{props.steeringQueue.join(" · ")}</div>}
         {props.followUpQueue.length > 0 && <div className="chat-queue-banner">⏳ 排队（agent 完成后发送）：{props.followUpQueue.join(" · ")}</div>}
-        {props.lastError && <div className="chat-error-banner">{props.lastError}</div>}
+        {/**
+          * 一个错误只出现在它能被理解的地方：**失败的那一轮在转录里有自己的一行**
+          * （`chat-msg-error`，同一段文本，见 messages.tsx）—— 同一段错误不再重复挂在
+          * 输入框上方（用户 2026-11-06：重复 + 半透明遮挡）。
+          * 这里只剩「转录里没有对应那一行」的失败：发送被拒、连接断开、重试耗尽、
+          * 压缩失败。加「知道了」是因为它们没有别的关闭方式。
+          */}
+        {props.lastError && (
+          <div className="chat-error-banner">
+            {props.lastError}
+            <button className="chat-btn" onClick={props.onDismissError}>知道了</button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -749,6 +819,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       modelId: st.modelId,
       modelProvider: st.modelProvider,
       thinkingLevel: st.thinkingLevel,
+      thinkingSelectable: st.thinkingSelectable,
       sessionName: st.sessionName,
       lastError: st.lastError,
       restoreInput: st.restoreInput,
@@ -769,6 +840,12 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
    *  the frame, so reading the state variable inside that closure would test a
    *  stale draft. */
   const inputRef = useRef("");
+  /** ↑/↓ 回溯历史提问的游标（panes/prompt-recall.ts）。 */
+  const recallRef = useRef<RecallState>(RECALL_IDLE);
+  /** fork / clone / new 成功后置位：下一次 get_state 带回的新会话文件要同步给标签页记录。 */
+  const sessionSwitchPendingRef = useRef(false);
+  /** 发送计数（传给 ChatTimeline：发送 = 回到底部、恢复跟随）。 */
+  const [sendEpoch, bumpSendEpoch] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     inputRef.current = input;
   }, [input]);
@@ -809,7 +886,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     answers: Record<number, QAnswer>;
   } | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const [thinkMenuOpen, setThinkMenuOpen] = useState(false);
+  /** 一个「⋯」菜单装本会话的全部低频开关（思考级别 / 排队 / 自动压缩）。 */
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const [modelView, setModelView] = useState<"providers" | "models">("providers");
   const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
@@ -823,13 +900,11 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     const onPointerDown = (e: PointerEvent) => {
       if (headerMenusRef.current?.contains(e.target as Node)) return;
       setModelMenuOpen(false);
-      setThinkMenuOpen(false);
       setSessionMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setModelMenuOpen(false);
-        setThinkMenuOpen(false);
         setSessionMenuOpen(false);
       }
     };
@@ -841,8 +916,6 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     };
   }, []);
   const [treeOpen, setTreeOpen] = useState(false);
-  /** 能力体检：只读报表，事实由主进程从目标机 agent 目录读出。 */
-  const [capOpen, setCapOpen] = useState(false);
   const [bootTimedOut, setBootTimedOut] = useState(false);
   const [bootTimeoutDetail, setBootTimeoutDetail] = useState<string | null>(null);
   // Connection-death banner (see the probe effect below): set only when a
@@ -1038,8 +1111,12 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // screen (or arrives with the next full snapshot), so crossing the
         // bridge with 600+ messages only added open latency. `total` lets the
         // store stitch the tail onto what is rendered.
-        const file = await withTimeout(window.api.session.transcriptFromFile(tabId, { tail: TRANSCRIPT_WINDOW_MESSAGES }), TRANSCRIPT_FILE_TIMEOUT_MS);
+        // 不传 `tail`：一次打开的窗口（页引擎读到的那一段）就是这一次的历史。
+        // 要「更多」只有一条路 —— 多读一页，而那需要一个新的请求形状（今天没有）。
+        const file = await withTimeout(window.api.session.transcriptFromFile(tabId), TRANSCRIPT_FILE_TIMEOUT_MS);
         if (seq !== historyRequestSeq.current) return;
+        // 本机这条路会回「local tab」拒绝，但**顺手带回了早期模型**（一次 64KB 本地读）。
+        if (file?.model) useChatStore.getState().setSessionModel(tabId, file.model);
         if (file?.ok) {
           apply(file.messages, { total: file.total });
           return;
@@ -1221,20 +1298,19 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // The response data IS the full Model object (not wrapped in .model).
         const model = event.data as { name?: string; id?: string; provider?: string } | null;
         if (model?.id) {
-          const current = useChatStore.getState().states[tabId];
-          useChatStore.getState().applyEvent(tabId, {
-            type: "state_ready",
-            model,
-            sessionName: current?.sessionName ?? null,
-            // Pi may clamp the level for the new model. Keep the current UI
-            // value until get_state below returns the authoritative result.
-            thinkingLevel: current?.thinkingLevel ?? null,
-          });
+          useChatStore.getState().patchSessionState(tabId, { model });
         }
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
         return;
       }
       if (event.type === "response" && event.command === "get_state") {
+        // fork / clone / new 之后的第一次 get_state：pi 已在另一个会话文件上，让标签页
+        // 记录跟过去（侧栏的「当前打开」高亮、标题监听、重开都读它）。
+        const switchedTo = (event.data as { sessionFile?: unknown } | undefined)?.sessionFile;
+        if (sessionSwitchPendingRef.current && typeof switchedTo === "string" && switchedTo) {
+          sessionSwitchPendingRef.current = false;
+          void window.api.tab.sessionSwitched(tabId, switchedTo);
+        }
         const data = event.data as {
           model?: { name?: string; id?: string; provider?: string } | null;
           thinkingLevel?: string | null;
@@ -1252,14 +1328,12 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
             seenModelFallbackRef.current = true;
             useUiStore.getState().showToast(`模型恢复失败：${data.modelFallbackMessage}`, "err");
           }
-          useChatStore.getState().applyEvent(tabId, {
-            type: "state_ready",
+          useChatStore.getState().patchSessionState(tabId, {
             model: data.model ?? null,
-            sessionName: useChatStore.getState().states[tabId]?.sessionName ?? null,
             thinkingLevel: data.thinkingLevel ?? null,
-            steeringMode: data.steeringMode,
-            followUpMode: data.followUpMode,
-            autoCompactionEnabled: data.autoCompactionEnabled,
+            ...(data.steeringMode !== undefined ? { steeringMode: data.steeringMode } : {}),
+            ...(data.followUpMode !== undefined ? { followUpMode: data.followUpMode } : {}),
+            ...(data.autoCompactionEnabled !== undefined ? { autoCompactionEnabled: data.autoCompactionEnabled } : {}),
           });
           // Session is ready — fetch history. The SDK backend can answer the
           // mount-time get_messages BEFORE the tab is registered in the
@@ -1278,11 +1352,15 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       // transcript handler). Arrives while pi is still booting (get_state measured
       // 7–9.5s vs the file read 2.9s on the same remote): paint the parsed messages
       // NOW, zero extra download. The main process re-checks against pi's live count
-      // in the background and sends `transcript_recheck` only on a REAL mismatch
-      // (same file + complete window + different count); a non-complete window is
-      // normal — the boot-time request's own tip probe owns that correction.
+      // in the SAME request: on a mismatch it answers `ok:false` and the request's
+      // own fallback reads `get_messages` — there is no second notice (a
+      // `transcript_recheck` used to exist here and cost one extra 1.28 MB read for
+      // the identical 108-message window; see docs/diagnosis/2026-11-04-read-budget.md).
       if (event.type === "transcript_ready") {
-        const payload = event as { total?: number; messages?: unknown[] };
+        const payload = event as { total?: number; messages?: unknown[]; model?: { provider?: string; modelId: string } | null };
+        // 模型先填（它和「历史到没到」无关）：文件里最后一条 model_change 就是答案，
+        // 不必等 pi 启动完的 get_state（远端实测 4.58s 的「模型 ▾」）。
+        if (payload.model) useChatStore.getState().setSessionModel(tabId, payload.model);
         const st = useChatStore.getState().states[tabId];
         if (!payload.total || !payload.messages?.length || st?.historyLoaded || st?.exited) return;
         // If a mount-time request is already in flight it is waiting inside this very
@@ -1292,19 +1370,6 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // PARALLEL DOWNLOAD, which this path never opens (no IPC read at all).
         window.api.debug.log(`ChatPane(${tabId}) transcript_ready: painting file window early (total=${payload.total})`, "info");
         useChatStore.getState().initMessages(tabId, payload.messages, { total: payload.total });
-        return;
-      }
-      // Main → renderer: pi is live and its message count DISAGREES with the file
-      // window we painted (file behind pi at the tip, or pi navigated to another
-      // session file). Same contract as the old file-behind-state fallback: one
-      // requestHistory({preferRpc:true}) re-reads from pi's live state. The tag
-      // (the file window's lastId) is informational today — the RPC path replaces
-      // the whole window.
-      if (event.type === "transcript_recheck") {
-        const st = useChatStore.getState().states[tabId];
-        if (st?.exited) return;
-        window.api.debug.log(`ChatPane(${tabId}) transcript_recheck: pi disagrees with the file window — re-reading via RPC`, "info");
-        requestHistory({ preferRpc: true, force: true });
         return;
       }
       if (event.type === "response" && event.command === "get_session_stats") {
@@ -1326,19 +1391,53 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       }
       if (event.type === "response" && event.command === "fork") {
         const data = event.data as { text?: string; cancelled?: boolean } | undefined;
-        if (data && !data.cancelled) {
-          // The new branch starts empty; replay the forked message so the
-          // agent re-answers from that point (same as TUI /tree fork).
+        // 失败 / 被扩展拦截都要说出来：以前会话树窗口在发出请求时就报了「已创建新分支」，
+        // 这里又只看成功分支 —— 失败时用户看到的是成功提示、而会话没有任何变化。
+        if ((event as { success?: boolean }).success === false) {
+          const err = (event as { error?: string }).error;
+          useUiStore.getState().showToast(`创建分支失败${err ? `：${err}` : ""}`, "err");
+          return;
+        }
+        if (data?.cancelled) {
+          useUiStore.getState().showToast("创建分支被扩展拦截，仍在原会话", "err");
+          return;
+        }
+        if (data) {
+          // pi 已经切到新会话文件（内容 = 被选中那条用户消息之前的历史）。
+          // 按用户选定的行为（2026-11-11）：与 pi 终端 /fork 一致，把那条消息的原文放进
+          // 输入框让他改完再发；以前是自动原样重发。
           // requestHistory (NOT a bare get_messages): the transcript is only
           // ever applied via `initMessages`, so a bare send opened a multi-MB
           // RPC transfer whose payload was dropped — and left the chat stuck on
           // the OLD branch. This is the rule already documented for `onNavigated`.
+          const before = useChatStore.getState().states[tabId];
+          const firstUser = before?.messages.find((m) => m.role === "user");
+          const firstText = firstUser?.blocks[0]?.kind === "text" ? firstUser.blocks[0].text : "";
+          const branchName = forkSessionName(before?.sessionName, firstText, new Date());
+          // 新旧会话分得清：新会话自动命名「原名 · 分支 MM-DD HH:mm」（侧栏另有「分支」角标，
+          // 读的是 pi 写在会话头里的 parentSession）。原会话一个字节都不动。
+          void window.api.tab.rpcSend(tabId, { type: "set_session_name", name: branchName });
           requestHistory({ preferRpc: true, force: true });
+          sessionSwitchPendingRef.current = true;
           void window.api.tab.rpcSend(tabId, { type: "get_state" });
-          if (typeof data.text === "string" && data.text.trim()) {
-            useChatStore.getState().sendPrompt(tabId, data.text);
+          const text = typeof data.text === "string" ? data.text : "";
+          // 草稿读 ref（不是 updater 里的 prev）：提示要在同一拍说清「放没放进去」。
+          const placed = !!text.trim() && !inputRef.current.trim();
+          if (placed) {
+            setInput(text);
+            requestAnimationFrame(() => {
+              const editor = taRef.current;
+              if (editor) {
+                editor.focus();
+                editor.setSelectionRange(editor.value.length, editor.value.length);
+              }
+              grow();
+            });
           }
-          useUiStore.getState().showToast("已切换到新分支", "ok");
+          useUiStore.getState().showToast(
+            `已切到新分支「${branchName}」，原会话保留不变${text.trim() ? (placed ? "；那条消息已放进输入框，改完再发" : "；输入框里有草稿，原文未放入") : ""}`,
+            "ok",
+          );
         }
         return;
       }
@@ -1435,8 +1534,24 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
     // Session behavior fields (steeringMode/…) ride on get_state; the boot
     // handshake may have raced the subscription, so re-ask when missing.
-    if (activeRef.current && st2.steeringMode === undefined) {
-      void window.api.tab.rpcSend(tabId, { type: "get_state" });
+    //
+    // `booting` at mount = this renderer never saw the boot frame. Main emits
+    // `state_ready` exactly once (rpc-session probeState), so a renderer that is
+    // born AFTER pi booted — a reload, dev HMR, crash recovery — used to keep
+    // 「正在启动 Pi…」 above the composer forever, on every tab, hidden ones
+    // included (diagnose-boot-status.mjs --reload: 15s+ with the transcript
+    // already on screen). Ask once per tab; the response path below turns it
+    // into `state_ready`. A send that fails means the process is gone: the exit
+    // event went to the previous renderer, so recover it from tab:list.
+    const missedBoot = st2.turn.phase === "booting";
+    if (missedBoot || (activeRef.current && st2.steeringMode === undefined)) {
+      void window.api.tab.rpcSend(tabId, { type: "get_state" }).then(async (ok) => {
+        if (ok || !missedBoot) return;
+        const tab = (await window.api.tab.list()).find((t) => t.id === tabId);
+        if (tab?.exit && useChatStore.getState().states[tabId]?.turn.phase === "booting") {
+          useChatStore.getState().markExited(tabId, tab.exit);
+        }
+      });
     }
     return () => {
       offEvent();
@@ -1681,7 +1796,9 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     // finishes stopping must SAY so, not claim it was already sent.
     submitting: state?.turn.detail ?? "已发送，等待 Pi 开始处理…",
     accepted: "Pi 已受理，等待模型响应…",
-    thinking: "正在思考…",
+    // `detail` 优先：同一相里也有需要说清的话（「工具已返回，等待模型…」
+    // 「摘要已生成，继续本轮」）—— 改前这些 detail 被写进 turn 却没人显示。
+    thinking: state?.turn.detail ?? "正在思考…",
     streaming: "正在回复…",
     tool: state?.turn.detail ?? "正在执行工具…",
     retrying: "模型暂时不可用，正在重试…",
@@ -1792,8 +1909,14 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
   const grow = () => {
     const ta = taRef.current;
     if (!ta) return;
+    // ① 高度补上 border-box 的边框（0.5px × 2）：`scrollHeight` 不含边框而
+    //    `clientHeight` 含，直接设 `height = scrollHeight` 会留下一个永久的 1px
+    //    「溢出」→ 9px 滚动条卡在输入框右侧不消失（用户报告的「灰色竖块」）。
+    // ② 再加 2px 余量：高度恰好等于内容时，行高的亚像素舍入会让浏览器把内容
+    //    判成溢出 1px，滚动条一来一回闪（实测偶数行必现，+2px 后 1–5 行全绿）。
     ta.style.height = "auto";
-    ta.style.height = `${Math.min(Math.max(ta.scrollHeight, 40), 180)}px`;
+    const borderExtra = ta.offsetHeight - ta.clientHeight;
+    ta.style.height = `${Math.min(Math.max(ta.scrollHeight + borderExtra + 2, 40), 180)}px`;
   };
 
   const runBuiltinSlash = async (text: string): Promise<boolean> => {
@@ -1814,6 +1937,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // state is authoritative (the file may not have the new session yet).
         // force: 会话身份变了，飞行途中那次请求的快照属于旧会话。
         requestHistory({ preferRpc: true, force: true });
+        sessionSwitchPendingRef.current = true;
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
         setInput("");
@@ -1839,7 +1963,6 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         return true;
       case "model":
         setInput("");
-        setThinkMenuOpen(false);
         setSessionMenuOpen(false);
         setModelMenuOpen(true);
         setModelView("providers");
@@ -1881,6 +2004,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         // bare get_messages — the latter's payload is dropped. preferRpc: the
         // file cannot be trusted to hold the new session yet.
         requestHistory({ preferRpc: true, force: true });
+        sessionSwitchPendingRef.current = true;
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
         setInput("");
@@ -2028,6 +2152,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     // Keep the authored @path in the visible chat history; only Pi receives
     // the expanded <file> context, matching the native TUI's UX.
     logViewport(`SEND chars=${text.length}`);
+    bumpSendEpoch();
     useChatStore.getState().sendPrompt(tabId, `${text}${attachments.join("")}`, images.length ? images : undefined, text);
     setInput((current) => current === input ? "" : current);
     // The extension's awaited text was about the draft that just went out;
@@ -2085,30 +2210,14 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     });
   };
 
-  /** Skill chip click: append "/skill:name " to the input. */
-  const insertSkill = (name: string) => {
-    setInput((v) => (v ? `${v} /${name} ` : `/${name} `));
-    setSlashOpen(false);
-    requestAnimationFrame(() => {
-      taRef.current?.focus();
-      grow();
-    });
-  };
-
   /** Optimistic local update for session-behavior settings; get_state
    *  returns the authoritative value right after. */
-  const patchSessionState = (extra: { steeringMode?: string; followUpMode?: string; autoCompactionEnabled?: boolean }) => {
-    const cur = useChatStore.getState().states[tabId];
-    useChatStore.getState().applyEvent(tabId, {
-      type: "state_ready",
-      model: cur?.modelId ? { id: cur.modelId, name: cur.modelName, provider: cur.modelProvider } : null,
-      sessionName: cur?.sessionName ?? null,
-      thinkingLevel: cur?.thinkingLevel ?? null,
-      ...extra,
-    });
-  };
+  const patchSessionState = (extra: { steeringMode?: string; followUpMode?: string; autoCompactionEnabled?: boolean }) =>
+    useChatStore.getState().patchSessionState(tabId, extra);
 
   const slashList = useMemo(() => filterCommands(commands, slashQuery), [commands, slashQuery]);
+  /** 本会话发现的技能（get_commands 的 source === "skill"）：输入框上方一排可点的芯片。 */
+  const skillCommands = useMemo(() => commands.filter((c) => c.source === "skill"), [commands]);
   const commandMode = useTabsStore((s) => s.tabs.find((tab) => tab.id === tabId)?.mode);
   const visibleCommands = useMemo(
     () => commands.map((command) => command.name === "reload" && commandMode !== "sdk"
@@ -2117,8 +2226,16 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     [commands, commandMode],
   );
   const visibleSlashList = useMemo(() => filterCommands(visibleCommands, slashQuery), [visibleCommands, slashQuery]);
-  const skillCommands = useMemo(() => commands.filter((c) => c.source === "skill"), [commands]);
-  const extCommands = useMemo(() => commands.filter((c) => c.source === "extension"), [commands]);
+
+  /** 技能芯片：把 `/skill:name ` 接到输入框（与 `/` 菜单选中同一条路）。 */
+  const insertSkill = (name: string) => {
+    setInput((v) => (v ? `${v} /${name} ` : `/${name} `));
+    setSlashOpen(false);
+    requestAnimationFrame(() => {
+      taRef.current?.focus();
+      grow();
+    });
+  };
 
   const insertMention = (file: FileMention) => {
     const ta = taRef.current;
@@ -2189,7 +2306,28 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
+      recallRef.current = RECALL_IDLE;
       send();
+      return;
+    }
+    if (
+      (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+      !e.nativeEvent.isComposing && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey &&
+      !slashOpen && !mentionOpen
+    ) {
+      const ta = e.currentTarget;
+      const msgs = useChatStore.getState().states[tabId]?.messages ?? [];
+      const texts = msgs.filter((m) => m.role === "user").map((m) => (m.blocks[0]?.kind === "text" ? m.blocks[0].text : ""));
+      const step = recallStep(recallEntries(texts), recallRef.current, e.key === "ArrowUp" ? "up" : "down", ta.value, ta.selectionStart ?? 0);
+      if (!step) return;
+      e.preventDefault();
+      recallRef.current = step.state;
+      setInput(step.text);
+      requestAnimationFrame(() => {
+        const editor = taRef.current;
+        if (editor) editor.setSelectionRange(step.text.length, step.text.length);
+        grow();
+      });
     }
   };
 
@@ -2257,6 +2395,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     if (images.length > 0) {
       e.preventDefault();
       const text = input.trim();
+      bumpSendEpoch();
       useChatStore.getState().sendPrompt(tabId, text || "（图片）", images);
       setInput("");
       taRef.current?.focus();
@@ -2339,7 +2478,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
                   setModelMenuOpen(false);
                   return;
                 }
-                setThinkMenuOpen(false);
+                setSessionMenuOpen(false);
                 setModelMenuOpen(true);
                 setModelView("providers");
                 // Cache: don't re-request on every open (menu feels snappy).
@@ -2411,68 +2550,61 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
               </div>
             )}
           </span>
+          {/**
+            * 「思考」有两种形态，由 pi 的 Model 判定（`thinkingSelectable`）：
+            *  - 有真档位 → 收进右边的「⋯」菜单（它在那个菜单的第一节）；
+            *  - 只有开/关 → 一枚**不可点**的状态字。改前这里永远是个带 ▾ 的菜单，
+            *    而真机实测这条路（deepseek 网关）两档发出去的请求逐字节相同
+            *    （见 pi-events.ts 的 thinkingSelectability）。给一个假选择比不给更糟。
+            */}
+          {state?.thinkingSelectable === false && (
+            <span
+              className="chat-think-fixed"
+              title={`思考：开（当前 ${state.thinkingLevel ?? "默认"}）—— 该端点只区分开/关，列出的档位发出去是同一个请求`}
+            >
+              思考 开
+            </span>
+          )}
           <span className="chat-model-switch-wrap">
             <button
-              className="chat-header-btn chat-think-btn"
+              className="chat-header-btn chat-more-btn"
               onClick={() => {
-                if (thinkMenuOpen) {
-                  setThinkMenuOpen(false);
-                  return;
-                }
+                const open = !sessionMenuOpen;
+                setSessionMenuOpen(open);
                 setModelMenuOpen(false);
-                setThinkMenuOpen(true);
-                if (thinkingLevels.length === 0) {
+                // 思考档位只在**真能选**时请求：假选择时不发这条往返。
+                if (open && state?.thinkingSelectable !== false && thinkingLevels.length === 0) {
                   void window.api.tab.rpcSend(tabId, { type: "get_available_thinking_levels" });
                 }
               }}
-              title="点击切换思考级别"
+              title="本会话设置：思考级别、排队模式、自动压缩"
+              aria-label="本会话设置"
             >
-              思考 {state?.thinkingLevel ?? "—"} ▾
-            </button>
-            {thinkMenuOpen && (
-              <div className="chat-model-menu">
-                <div className="chat-model-menu-title">思考级别</div>
-                {thinkingLevels.length === 0 && <div className="chat-model-empty">该模型未声明可用的思考级别</div>}
-                {thinkingLevels.map((lv) => (
-                  <div
-                    key={lv}
-                    className={`chat-model-item${lv === state?.thinkingLevel ? " current" : ""}`}
-                    onClick={() => {
-                      // Optimistic local update; get_state confirms later.
-                      const current = useChatStore.getState().states[tabId];
-                      useChatStore.getState().applyEvent(tabId, {
-                        type: "state_ready",
-                        model: current?.modelId
-                          ? { id: current.modelId, name: current.modelName, provider: current.modelProvider }
-                          : null,
-                        sessionName: current?.sessionName ?? null,
-                        thinkingLevel: lv,
-                      });
-                      void window.api.tab.rpcSend(tabId, { type: "set_thinking_level", level: lv });
-                      void window.api.tab.rpcSend(tabId, { type: "get_state" });
-                      setThinkMenuOpen(false);
-                    }}
-                  >
-                    {lv}
-                  </div>
-                ))}
-              </div>
-            )}
-          </span>
-          <span className="chat-model-switch-wrap">
-            <button
-              className="chat-header-btn"
-              onClick={() => {
-                setSessionMenuOpen((v) => !v);
-                setModelMenuOpen(false);
-                setThinkMenuOpen(false);
-              }}
-              title="会话行为：steer/follow-up 排队模式、自动压缩"
-            >
-              会话 ▾
+              ⋯
             </button>
             {sessionMenuOpen && (
               <div className="chat-model-menu session-menu">
+                {state?.thinkingSelectable !== false && (
+                  <>
+                    <div className="chat-model-menu-title">思考级别</div>
+                    {thinkingLevels.length === 0 && <div className="chat-model-empty">该模型未声明可用的思考级别</div>}
+                    {thinkingLevels.map((lv) => (
+                      <div
+                        key={lv}
+                        className={`chat-model-item${lv === state?.thinkingLevel ? " current" : ""}`}
+                        onClick={() => {
+                          // Optimistic local update; get_state confirms later.
+                          useChatStore.getState().patchSessionState(tabId, { thinkingLevel: lv });
+                          void window.api.tab.rpcSend(tabId, { type: "set_thinking_level", level: lv });
+                          void window.api.tab.rpcSend(tabId, { type: "get_state" });
+                          setSessionMenuOpen(false);
+                        }}
+                      >
+                        {lv}
+                      </div>
+                    ))}
+                  </>
+                )}
                 <div className="chat-model-menu-title">steer 排队（运行中输入）</div>
                 {["all", "one-at-a-time"].map((m) => (
                   <div
@@ -2518,21 +2650,8 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
               </div>
             )}
           </span>
-          {extCommands.length > 0 && (
-            <span
-              className="chat-ext-badge"
-              title={extCommands
-                .map((c) => `/${c.name}${c.description ? ` — ${c.description}` : ""}`)
-                .join("\n")}
-            >
-            <Icon name="puzzle" /> {extCommands.length} 扩展
-          </span>
-          )}
         </div>
         <div className="chat-header-right">
-          <button className="chat-header-btn" onClick={() => setCapOpen(true)} title="能力体检：这个 agent 现在能做什么">
-            <Icon name="puzzle" /> 能力
-          </button>
           <button className="chat-header-btn" onClick={() => setTreeOpen(true)} title="会话分支（fork）">
             分支
           </button>
@@ -2550,6 +2669,8 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         bootTimeoutDetail={bootTimeoutDetail}
         onRetryHistory={requestHistory}
         onRebuildAfterCompaction={rebuildAfterCompaction}
+        onOpenTree={() => setTreeOpen(true)}
+        sendEpoch={sendEpoch}
       />
 
       {exited && !piUnusable && (() => {
@@ -2589,7 +2710,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           {/* 状态用一枚着色 glyph + 扫光文字表达，不再转圈：转圈只说「在忙」，
               扫光的方向感把「还在往前走」画出来（借鉴 percho 的 shimmer-sweep）。 */}
           {phaseActive && <span className="chat-turn-dot" aria-hidden="true" />}
-          <span className={phaseActive ? "sweep-text" : undefined}>{phaseActive || completionVisible ? phaseLabel[phase] : ""}</span>
+          <span>{phaseActive || completionVisible ? phaseLabel[phase] : ""}</span>
           {phaseActive && <span className="chat-turn-elapsed">已运行 {fmtElapsed(elapsed)}</span>}
         </div>
         {mentionOpen && (
@@ -2642,7 +2763,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           ref={taRef}
           className="chat-textarea"
           value={input}
-          placeholder={exited ? "pi 已退出，请切换到终端视图" : phase === "submitting" || phase === "accepted" ? "消息已发送，等待 Pi 响应…" : phase === "cancelling" ? "正在停止当前任务…" : isStreaming ? "agent 运行中 — Enter 排队发送" : "输入消息…（Shift+Enter 换行）"}
+          placeholder={exited ? "pi 已退出，请切换到终端视图" : phase === "submitting" || phase === "accepted" ? "消息已发送，等待 Pi 响应…" : phase === "cancelling" ? "正在停止当前任务…" : isStreaming ? "agent 运行中 — Enter 排队发送" : "输入消息…（Shift+Enter 换行 · ↑ 上一条提问）"}
           onChange={(e) => {
             const v = e.target.value;
             setInput(v);
@@ -2675,27 +2796,26 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           spellCheck={false}
         />
         <div className="chat-input-bar">
-          <span className="chat-input-stats" title="会话用量（输入↑ / 输出↓ / 缓存读取 / 上下文占用）">
-            {stats
-              ? (() => {
-                  const t = stats.tokens;
-                  const fmt = (n?: number) => (n ? `${n >= 1000 ? (n / 1000).toFixed(1) + "k" : n}` : "0");
-                  const parts: string[] = [];
-                  if (t) {
-                    parts.push(`↑${fmt(t.input)} ↓${fmt(t.output)}`);
-                    if (t.cacheRead) parts.push(`缓存${fmt(t.cacheRead)}`);
-                  }
-                  if (typeof stats.context?.percent === "number") parts.push(`${stats.context.percent.toFixed(1)}%`);
-                  return parts.join(" · ");
-                })()
-              : "用量将在首轮对话后显示"}
-          </span>
+          {/* 只在有数时画：没有用量时那行字（「首轮对话后显示」）不回答任何问题。
+              常驻内容只留上下文占用（它回答「会不会被压缩」）；输入/输出/缓存放进
+              title —— 要查的人悬停一次就有。 */}
+          {stats && (stats.tokens?.input || stats.tokens?.output || stats.context?.percent) && (
+            <span
+              className="chat-input-stats"
+              title={(() => {
+                const t = stats.tokens;
+                const fmt = (n?: number) => (n ? `${n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n)}` : "0");
+                return `${t ? `输入 ↑${fmt(t.input)} · 输出 ↓${fmt(t.output)}${t.cacheRead ? ` · 缓存读取 ${fmt(t.cacheRead)}` : ""}` : "用量将在首轮对话后显示"}${
+                  typeof stats.context?.percent === "number" ? ` · 上下文 ${stats.context.percent.toFixed(1)}%` : ""
+                }`;
+              })()}
+            >
+              {typeof stats.context?.percent === "number" && stats.context.percent > 0 ? `${stats.context.percent.toFixed(1)}%` : ""}
+            </span>
+          )}
           {/* 扩展声明的 status 紧跟用量：两者都是本会话的事实（◆ 3 checkpoints 与
               ↑…↓… · 缓存… · 26.5% 是一句话的两半）。 */}
           <ExtensionStatusChips surface={extensionSurface} />
-          <span className="chat-input-hint">
-            {phase === "cancelling" ? "正在停止…" : isStreaming ? "Enter 排队（steer）· Shift+Enter 换行" : "Enter 发送 · Shift+Enter 换行 · @ 引用文件 · / 命令"}
-          </span>
           {isStreaming && (
             <button className="chat-btn stop" onClick={() => useChatStore.getState().abort(tabId)} disabled={phase === "cancelling"}>
               {phase === "cancelling" ? "正在停止…" : "■ 停止"}
@@ -2709,7 +2829,6 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       </div>
       {/* 停在会话树操作栏里的那条不在这里画（它的宿主是树窗口）；树窗口一关，
           这个条件自然为真，问题又回到叠加层——提问绝不会因为「停靠过」而消失。 */}
-      {capOpen && <CapabilitiesDialog tabId={tabId} onClose={() => setCapOpen(false)} />}
       {uiReq && !(treeOpen && dockedPromptId === uiReq.id) && <UiDialog tabId={tabId} req={uiReq} onClose={() => setUiReq(null)} />}
       {questionnaire && (
         <QuestionnaireDialog

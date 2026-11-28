@@ -189,6 +189,53 @@ describe("chatStore streaming assembly", () => {
     expect(useChatStore.getState().states[T]!.messages).toBe(ended);
   });
 
+  it("工具返回后状态行立刻改口（不然会一直停在「正在执行 bash」）", () => {
+    // 现场：工具执行完、模型还在想下一句时，状态行必须说「工具已返回，等待模型…」，
+    // 而不是继续显示上一个工具名 —— 读者会以为命令还在跑（下一个 delta 可能十几秒后）。
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "c1", name: "bash" } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: { id: "c1", name: "bash", arguments: { command: "sleep 1" } } } },
+      { type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command: "sleep 1" } },
+    ]);
+    expect(useChatStore.getState().states[T]!.turn).toMatchObject({ phase: "tool", detail: "正在执行 bash" });
+    apply([{ type: "tool_execution_end", toolCallId: "c1", toolName: "bash", result: { content: [] }, isError: false }]);
+    expect(useChatStore.getState().states[T]!.turn).toMatchObject({ phase: "tool", detail: "工具已返回，等待模型…" });
+  });
+
+  it("并发工具：一个返回后仍报告还在跑的那一条", () => {
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "a", name: "bash" } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: { id: "a", name: "bash", arguments: { command: "sleep 5" } } } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, id: "b", name: "read" } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 1, toolCall: { id: "b", name: "read", arguments: { path: "x" } } } },
+      { type: "tool_execution_start", toolCallId: "a", toolName: "bash", args: { command: "sleep 5" } },
+      { type: "tool_execution_start", toolCallId: "b", toolName: "read", args: { path: "x" } },
+      { type: "tool_execution_end", toolCallId: "a", toolName: "bash", result: { content: [] }, isError: false },
+    ]);
+    expect(useChatStore.getState().states[T]!.turn.detail).toBe("正在执行 read");
+  });
+
+  it("早期模型只填空：有值时不覆盖（state_ready 是「现在」的权威）", () => {
+    // 文件里读到的是「上次运行时」的模型（见 shared/session-model.ts）。它先到就先显示，
+    // state_ready 一到就以 state_ready 为准 —— 所以晚到的文件结论不许盖掉已生效的值。
+    apply([{ type: "transcript_ready" } as never]);
+    useChatStore.getState().setSessionModel(T, { provider: "crscu", modelId: "from-file" });
+    expect(useChatStore.getState().states[T]!.modelId).toBe("from-file");
+    expect(useChatStore.getState().states[T]!.modelProvider).toBe("crscu");
+
+    // state_ready 说现在是别的 → 它赢
+    apply([{ type: "state_ready", model: { id: "from-state", name: "from-state", provider: "crscu" }, thinkingLevel: null }]);
+    expect(useChatStore.getState().states[T]!.modelId).toBe("from-state");
+
+    // 再晚到的文件结论不许把它改回去
+    useChatStore.getState().setSessionModel(T, { provider: "crscu", modelId: "late-file" });
+    expect(useChatStore.getState().states[T]!.modelId).toBe("from-state");
+  });
+
   it("marks streaming true on agent_start and false on agent_settled", () => {
     apply([{ type: "agent_start" }]);
     expect(useChatStore.getState().states[T]!.isStreaming).toBe(true);
@@ -505,6 +552,50 @@ describe("chatStore session-mode fallback", () => {
   });
 });
 
+describe("chatStore patchSessionState", () => {
+  it("carries the current model/level triplet through an optimistic patch", () => {
+    // The optimistic patch rides on state_ready (absent = cleared), so the
+    // STORE must carry the current values for fields the patch doesn't name —
+    // otherwise a thinking-level click would blank the model chip.
+    apply([{ type: "state_ready", model: { id: "m", name: "M", provider: "p" }, thinkingLevel: "high", steeringMode: "all" }]);
+    useChatStore.getState().patchSessionState(T, { steeringMode: "one-at-a-time" });
+    const st = useChatStore.getState().states[T]!;
+    expect(st.modelId).toBe("m");
+    expect(st.modelName).toBe("M");
+    expect(st.modelProvider).toBe("p");
+    expect(st.thinkingLevel).toBe("high");
+    expect(st.steeringMode).toBe("one-at-a-time");
+    expect(st.booted).toBe(true);
+  });
+
+  it("autoCompactionEnabled:false survives the patch (false is a value, not absence)", () => {
+    apply([{ type: "state_ready", model: { id: "m" }, autoCompactionEnabled: false }]);
+    useChatStore.getState().patchSessionState(T, { followUpMode: "all" });
+    const st = useChatStore.getState().states[T]!;
+    expect(st.autoCompactionEnabled).toBe(false);
+    expect(st.followUpMode).toBe("all");
+  });
+
+  it("no current model → patch passes null, chip goes blank as before", () => {
+    useChatStore.getState().ensure(T);
+    useChatStore.getState().patchSessionState(T, { thinkingLevel: "off" });
+    const st = useChatStore.getState().states[T]!;
+    expect(st.modelId).toBeUndefined();
+    expect(st.thinkingLevel).toBe("off");
+    expect(st.booted).toBe(true);
+  });
+
+  it("explicit model in the patch wins over the current one (set_model receipt)", () => {
+    apply([{ type: "state_ready", model: { id: "old", name: "Old", provider: "p" }, thinkingLevel: "high" }]);
+    useChatStore.getState().patchSessionState(T, { model: { id: "new", name: "New", provider: "q" } });
+    const st = useChatStore.getState().states[T]!;
+    expect(st.modelId).toBe("new");
+    expect(st.modelName).toBe("New");
+    // level wasn't in the patch → carried from current
+    expect(st.thinkingLevel).toBe("high");
+  });
+});
+
 // pi answers every prompt command with a response frame (preflight verdict),
 // emitted BEFORE any agent event. These tests pin the contract that turns that
 // frame into UI truth — without it a refused prompt left "已发送，等待 Pi 开始
@@ -747,6 +838,20 @@ describe("exitBannerText", () => {
     expect(banner.kind).toBe("crash");
     expect(banner.headline).toContain("异常退出");
     expect(banner.detail).toContain("TypeError");
+  });
+
+  it("explains a stale pre-upgrade pi process instead of dumping the module path", async () => {
+    const { exitBannerText } = await import("../chatStore");
+    const banner = exitBannerText(
+      1,
+      "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/home/u/.nvm/versions/node/v22/lib/node_modules/" +
+        "@earendil-works/pi-coding-agent/dist/bundle/chunks/openai-completions-BGCEXFAB.js' imported from " +
+        "/home/u/.nvm/versions/node/v22/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks/chunk-66G7ITPS.js",
+    );
+    expect(banner.kind).toBe("crash");
+    expect(banner.headline).toContain("本次升级前");
+    expect(banner.detail).toContain("重开这个标签");
+    expect(banner.detail).not.toContain("openai-completions");
   });
 
   it("never shows job-control noise as the cause", async () => {
@@ -1333,6 +1438,24 @@ describe("initMessages tail stitching", () => {
     expect(useChatStore.getState().states[T]!.messages[0]!.blocks[0]).toMatchObject({ text: "早先的问题" });
   });
 
+  it("历史累计条数：`total` 与内存里真实的条数取大者（更早的 N 条就靠这个差值说出来）", () => {
+    useChatStore.getState().ensure(T);
+    // 窗口只给了 2 条，而会话共 5 条 → 差 3 条是「这次没读到的更早消息」。
+    useChatStore.getState().initMessages(
+      T,
+      [
+        { id: "m4", role: "user", content: [{ type: "text", text: "第 4 条" }] },
+        { id: "m5", role: "assistant", content: [{ type: "text", text: "第 5 条" }] },
+      ],
+      { total: 5 },
+    );
+    expect(useChatStore.getState().states[T]!.historyTotal).toBe(5);
+    // 缝合可能让手上比 `total` 更多（压缩后重建保留全部旧行）：取大者才不会把「缺」算成负数。
+    useChatStore.getState().initMessages(T, [{ id: "m9", role: "user", content: [{ type: "text", text: "压缩后" }] }], { total: 1 }, { afterCompaction: true });
+    expect(useChatStore.getState().states[T]!.messages).toHaveLength(3); // 2 条旧行 + 1 条快照
+    expect(useChatStore.getState().states[T]!.historyTotal).toBe(3);
+  });
+
   it("replaces everything for a full snapshot (no tailOf)", () => {
     useChatStore.getState().ensure(T);
     useChatStore.setState((s) => ({
@@ -1340,6 +1463,8 @@ describe("initMessages tail stitching", () => {
     }));
     useChatStore.getState().initMessages(T, [{ id: "fresh", role: "user", content: [{ type: "text", text: "新会话" }] }]);
     expect(useChatStore.getState().states[T]!.messages.map((m) => m.id)).toEqual(["fresh"]);
+    // 没有 tailOf 的快照就是全部：会话条数 = 手上条数，聊天顶部不会说「更早的在会话树里」。
+    expect(useChatStore.getState().states[T]!.historyTotal).toBe(1);
   });
 
   // 压缩后的静默重建（2026-10-14）：快照 = [摘要, 压缩后消息…]，尾部与 live 列表
@@ -1656,5 +1781,31 @@ describe("extension errors are host faults, not model failures (2026-10-12)", ()
       { type: "agent_settled" },
     ]);
     expect(useChatStore.getState().states[T]!.turn.phase).toBe("completed");
+  });
+});
+
+describe("模型错误只出现一次（浮层不重复转录里的那一行）", () => {
+  it("message_end 的错误同时写进那一行与 lastError —— 浮层据此让位", async () => {
+    const E400 = '400: {"message":"The `reasoning_content` in the thinking mode must be passed back to the API."}';
+    apply([
+      { type: "agent_start" },
+      { type: "message_start", message: { role: "user", content: "hi" } },
+      { type: "message_end", message: { role: "user", content: "hi" } },
+      { type: "message_start", message: { role: "assistant", content: [] } },
+      { type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: E400 } },
+      // 失败相在 settle 时定稿（见 chatStore 的 agent_settled 分支）
+      { type: "agent_settled" },
+    ]);
+    const st = useChatStore.getState().states[T]!;
+    const asst = st.messages.find((m) => m.role === "assistant")!;
+    // 同一段文本：一行在转录里（要渲染），一条在 lastError（浮层据此判断要不要再挂）。
+    expect(asst.error).toBe(E400);
+    expect(st.lastError).toBe(E400);
+    // 用户点「知道了」：浮层消失，但转录里那行与 failed 相都不变（真相不删）。
+    useChatStore.getState().clearLastError(T);
+    const after = useChatStore.getState().states[T]!;
+    expect(after.lastError).toBeUndefined();
+    expect(after.messages.find((m) => m.role === "assistant")!.error).toBe(E400);
+    expect(after.turn.phase).toBe("failed");
   });
 });

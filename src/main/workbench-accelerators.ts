@@ -19,6 +19,7 @@ export type WorkbenchCommand =
   | "session:new"
   | "session:close"
   | "view:toggle-viewer"
+  | "view:toggle-sidebar"
   | "view:toggle-theme"
   | "models:configure"
   | "help:shortcuts";
@@ -64,6 +65,8 @@ export function workbenchActionFor(input: KeyInput): WorkbenchCommand | WindowAc
     case "o": return "project:open";
     case "n": return "session:new";
     case "w": return "session:close";
+    // 侧栏是工作台的第一根轴：与编辑器/VSCode 的 Ctrl+B 同键。
+    case "b": return "view:toggle-sidebar";
     case ",": return "models:configure";
     case "/": return "help:shortcuts";
     default: return null;

@@ -74,6 +74,27 @@ describe("turnChanges", () => {
     expect(stats).toMatchObject({ add: 3, del: 1 });
   });
 
+  it("write 的三种路径拼法都算（path / filePath / file_path）", () => {
+    // 改前这个 chip 只认 path / filePath：`write` 带 `file_path` 时工具卡有路径、chip
+    // 不计这个文件，于是「改了 2 个文件」在卡片与 chip 上说法不同。
+    for (const key of ["path", "filePath", "file_path"]) {
+      const stats = turnChanges([
+        { name: "write", argsText: JSON.stringify({ [key]: "src/x.ts", content: "a" + String.fromCharCode(10) + "b" }) },
+      ]);
+      expect(stats.files.map((f) => f.path)).toEqual(["src/x.ts"]);
+      expect(stats.add).toBe(2);
+    }
+  });
+
+  it("edit 带 file_path 也算（同一个归一化点）", () => {
+    const stats = turnChanges([
+      { name: "edit", argsText: JSON.stringify({ file_path: "src/y.ts", edits: [{ oldText: "a", newText: "a" + String.fromCharCode(10) + "b" }] }) },
+    ]);
+    expect(stats.files.map((f) => f.path)).toEqual(["src/y.ts"]);
+    // a → a+b：新增两行（a 与 b 都被算作 +）、删除一行（旧的 a）—— 与 diffStat 同口径。
+    expect({ add: stats.add, del: stats.del }).toEqual({ add: 2, del: 1 });
+  });
+
   it("同一文件多次改动合并成一行", () => {
     const stats = turnChanges([
       edit("a.ts", [{ oldText: "x", newText: "y" }]),

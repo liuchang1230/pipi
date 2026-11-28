@@ -25,6 +25,10 @@ export interface TreeViewEntryLike {
   modelId?: string;
   thinkingLevel?: string;
   label?: string;
+  /** context_edit: the entry whose model-context contribution this changes. */
+  targetId?: string;
+  /** context_edit: null = omit the target, otherwise `{ content }` replaces it. */
+  replacement?: unknown;
 }
 
 /** Minimal node shape (entry + optional label; children not needed here). */
@@ -59,7 +63,14 @@ function textOfContent(content: unknown): string {
 
 /** Entry types hidden by the default (标准) view — bookkeeping only. */
 function isSettingsEntry(e: TreeViewEntryLike): boolean {
-  return e.type === "label" || e.type === "custom" || e.type === "model_change" || e.type === "thinking_level_change" || e.type === "session_info";
+  return (
+    e.type === "label" ||
+    e.type === "custom" ||
+    e.type === "model_change" ||
+    e.type === "thinking_level_change" ||
+    e.type === "session_info" ||
+    e.type === "context_edit"
+  );
 }
 
 /** Searchable text: role/label/summary/type keywords + content, like the TUI. */
@@ -85,6 +96,9 @@ export function searchableText(node: TreeViewNodeLike): string {
     if (e.type === "thinking_level_change") parts.push("thinking", e.thinkingLevel ?? "");
     if (e.type === "label") parts.push("label", e.label ?? "");
     if (e.type === "compaction") parts.push("compaction");
+    if (e.type === "context_edit") {
+      parts.push("context edit", e.replacement === null ? "omitted" : "replaced", e.targetId ?? "");
+    }
   }
   return parts.join(" ");
 }

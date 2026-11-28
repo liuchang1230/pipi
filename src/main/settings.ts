@@ -78,11 +78,15 @@ export interface AppSettings {
   /** 子代理工具面（ADR 0019 决策 3）：显式打开才裁 pi-subagents 的
    *  `disabledFeatures`。缺席 = 不碰——那个键会影响用户终端里的 pi。 */
   subagentTools?: SubagentToolsSettings;
+  /** 关闭窗口时隐藏到托盘继续跑（默认），而不是退出。
+   *  远程 agent 常在关窗后还要跑几分钟——「点 × 就杀掉」是数据损失。 */
+  closeToTray: boolean;
 }
 
 const DEFAULTS: AppSettings = {
   autoFollow: { enabled: true, followReads: true },
   approval: { ...DEFAULT_APPROVAL_SETTINGS },
+  closeToTray: true,
 };
 
 function settingsPath(): string {
@@ -90,7 +94,7 @@ function settingsPath(): string {
 }
 
 function cloneDefaults(): AppSettings {
-  return { autoFollow: { ...DEFAULTS.autoFollow }, approval: { ...DEFAULTS.approval } };
+  return { autoFollow: { ...DEFAULTS.autoFollow }, approval: { ...DEFAULTS.approval }, closeToTray: DEFAULTS.closeToTray };
 }
 
 export function getSettings(): AppSettings {
@@ -115,6 +119,9 @@ export function getSettings(): AppSettings {
     approval: normalizeApproval(r.approval),
     packageMirror: normalizePackageMirror(r.packageMirror),
     subagentTools: normalizeSubagentTools(r.subagentTools),
+    // 老 settings.json 没有这个键：默认藏到托盘（本仓是工作台，关窗多半是
+    // 「先去干别的」，不是「结束任务」）。
+    closeToTray: r.closeToTray !== false,
   };
 }
 

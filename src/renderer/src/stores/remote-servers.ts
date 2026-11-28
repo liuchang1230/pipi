@@ -7,6 +7,7 @@
 //
 // Pure module: no store imports (the two key helpers live here and are
 // re-exported by sessionsStore for existing call sites). Fully unit-testable.
+import { buildRemoteKey as buildRemoteKeyShared } from "../../../shared/remote-key";
 import type {
   ProjectGroup,
   ProjectListItem,
@@ -19,8 +20,10 @@ import type {
   TabInfo,
 } from "./types";
 
+/** 远程身份键的唯一实现在 shared/remote-key.ts（2026-11-28，架构评审候选 F）；
+ *  这里保留渲染层历史的位置参数签名做转发，调用点不改。 */
 export const buildRemoteKey = (host?: string, user?: string, port?: number, agentDir?: string) =>
-  `${user ?? ""}@${host ?? ""}:${port ?? 22}${agentDir ? `[${agentDir}]` : ""}`;
+  buildRemoteKeyShared({ host, user, port, agentDir });
 
 export const remoteSessionCacheKey = (tabId: string, remoteCwd: string, agentDir = "") =>
   `${tabId}:${agentDir}:${remoteCwd}`;

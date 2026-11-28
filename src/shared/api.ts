@@ -7,9 +7,14 @@ import type { PiDrift } from "./pi-drift";
 import type { ProviderEditorConfig, ModelEditorSpec } from "./model-config-types";
 import type { ControlSignal } from "./extension-ui";
 import type { TreePageRequest, TreePageResult } from "./session-page";
+import type { SessionModelInfo } from "./session-model";
 import type { WebSearchStatus } from "./search-presets";
 import type { CapabilityReport } from "./capabilities";
 import type { PackageDrift } from "./package-drift";
+import type { EmployeeListItem, NewEmployee, EmployeePatch, EmployeeReportEntry, EmployeeRunFailurePayload } from "./employees";
+import type { TabSpawnOpts } from "./tab-spawn";
+// 开页参数再导出（pty.ts 也再导出 RemoteOpts/WslOpts——两处出口同一份定义）。
+export type { RemoteOpts, TabSpawnOpts, WslOpts } from "./tab-spawn";
 
 
 export interface FileNode {
@@ -68,6 +73,9 @@ export interface TabSummary {
   sshState?: "ready" | "failed";
   /** RPC remote tabs only: true once pi booted and answered get_state. */
   remoteReady?: boolean;
+  /** RPC tabs only: pi already exited (the renderer may have loaded after the
+   *  `tab:rpc-exit` event — reload / dev HMR / crash recovery). */
+  exit?: { code: number; stderr: string };
 }
 
 export interface SessionListItem {
@@ -78,6 +86,8 @@ export interface SessionListItem {
   messageCount: number;
   firstMessage: string;
   name: string | null;
+  /** fork / clone 出来的会话：来源会话文件路径（pi 写在会话头 `parentSession`）。 */
+  parentSession?: string;
 }
 
 export interface RemoteSessionListResult {
@@ -211,14 +221,9 @@ export interface SubagentModelSettings {
  */
 export interface AppApi {
       tab: {
-        create: (opts: {
-          cwd: string;
-          sessionPath?: string;
-          continueRecent?: boolean;
-          title?: string;
-          remote?: { host: string; user: string; port?: number; path?: string; password?: string; startPi?: boolean; agentDir?: string };
-          wsl?: { distro: string; path?: string };
-        }) => Promise<string>;
+        // 2026-11-28：此前是内联手抄（四份各缺一角）——现在引用 wire 形状
+        // TabSpawnOpts（shared/tab-spawn.ts），加字段时渲染层与 main 同时被检查。
+        create: (opts: TabSpawnOpts) => Promise<string>;
         close: (id: string) => Promise<boolean>;
         activate: (id: string) => Promise<boolean>;
         write: (id: string, data: string) => Promise<boolean>;
@@ -230,6 +235,8 @@ export interface AppApi {
         waitUntilAlive: (id: string, timeoutMs?: number, intervalMs?: number) => Promise<boolean>;
         /** Honest SSH session state for connection shell tabs: "ready" | "failed" | "timeout". */
         waitConnState: (id: string, timeoutMs?: number, intervalMs?: number) => Promise<"ready" | "failed" | "timeout">;
+        /** pi switched this chat tab to another session file (fork/clone/new): repoint the tab. */
+        sessionSwitched: (id: string, sessionPath: string) => Promise<boolean>;
         /** Send a JSON command to a tab's RPC pi session (prompt/steer/abort/…). */
         rpcSend: (id: string, cmd: Record<string, unknown>) => Promise<boolean>;
         /** Send a command and resolve with its response frame (id-matched). */
@@ -307,9 +314,11 @@ export interface AppApi {
          *  recorded when PIPI_LOG=debug. */
         log: (msg: string, level?: "debug" | "info" | "warn" | "error") => void;
       };
-      onWorkbenchCommand: (callback: (command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => void) => () => void;
+      onWorkbenchCommand: (callback: (command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-sidebar" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => void) => () => void;
       onTabsUpdate: (callback: (tabs: TabSummary[]) => void) => () => void;
       onAppBusy: (callback: (ev: { busy: boolean; p95Ms?: number; maxMs?: number; ops?: string }) => void) => () => void;
+      /** 员工定时轮次连败升级（连续 ≥2 次失败）。 */
+      onEmployeeRunFailed: (callback: (payload: EmployeeRunFailurePayload) => void) => () => void;
       onActiveTab: (callback: (payload: { id: string | null; cwd: string; isRemote?: boolean; sessions?: SessionListItem[] }) => void) => () => void;
       theme: {
         setMode: (mode: "dark" | "light") => Promise<boolean>;
@@ -361,6 +370,20 @@ export interface AppApi {
         addWsl: (distro: string, path: string) => Promise<ProjectListItem>;
         delete: (id: string) => Promise<boolean>;
       };
+      /** 员工：一等实体的创建/列举/编辑（存储 main/employees.ts；ADR 0033）。
+       *  派发（对话/定时）后续接入；本段只管实体本身。 */
+      employee: {
+        list: () => Promise<EmployeeListItem[]>;
+        add: (input: NewEmployee) => Promise<EmployeeListItem>;
+        update: (id: string, patch: EmployeePatch) => Promise<EmployeeListItem | undefined>;
+        delete: (id: string) => Promise<boolean>;
+        /** 员工的会话历史（按员工隔离 agentDir 作用域；展开员工行时拉取）。 */
+        sessions: (id: string) => Promise<SessionListItem[]>;
+        /** 员工的报告时间线（reports/ 目录；含已有回执）。 */
+        reports: (id: string) => Promise<EmployeeReportEntry[]>;
+        /** 对一份报告的回执（追加进员工 agentDir 的 feedback.md；反馈闭环）。 */
+        sendReportFeedback: (id: string, reportName: string, verdict: "useful" | "false-positive" | "handled") => Promise<{ ok: boolean; error?: string }>;
+      };
       session: {
         list: (cwd?: string) => Promise<SessionListItem[]>;
         /** Attempt a transcript from the session file. `ok: false` means "fall
@@ -368,7 +391,11 @@ export interface AppApi {
         transcriptFromFile: (
           tabId: string,
           opts?: { tail?: number },
-        ) => Promise<{ ok: true; messages: unknown[]; total: number } | { ok: false; reason: string }>;
+        ) => Promise<
+          | { ok: true; messages: unknown[]; total: number; model?: SessionModelInfo }
+          // 「早期模型」：从会话文件的 model_change 读出来的（本机这条路会直接拒，但顺手带上答案）
+          | { ok: false; reason: string; model?: SessionModelInfo }
+        >;
         listProjects: () => Promise<string[]>;
         listRemote: (target: TargetRef, remoteCwd?: string) => Promise<RemoteSessionListResult>;
         delete: (path: string, target?: TargetRef) => Promise<{ ok: boolean; error?: string }>;

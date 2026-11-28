@@ -34,6 +34,7 @@ import { parseTreeFileAsync } from "./tree-from-file";
 import { TRANSCRIPT_WINDOW_MESSAGES, compactionClosesContext, sessionContextMessages, type TranscriptEntry } from "../shared/transcript";
 import { PAGE_BUDGET, type SessionPageBudget, type SessionPageCursor, type SessionPageDegradation } from "../shared/session-page";
 import type { SessionPages } from "./session-pages";
+import { READ_MIN_PAGE_BYTES } from "./read-budget";
 
 /** Raw entries as the tail reader keeps them: every parsed line has a string id. */
 export type RawTranscriptEntry = TranscriptEntry & { id: string };
@@ -109,6 +110,15 @@ export interface TranscriptWindow {
   fileSize: number | null;
   degraded?: SessionPageDegradation;
   /**
+   * 这次打开**因为字节预算用尽**而少读了（`main/read-budget.ts`）。它不是 `degraded`：
+   * 页引擎没有失败、窗口是真的，只是「这次只买了这么多历史」。对界面的表达仍然是
+   * 既有的 `complete=false`（`historyTotal` 会说「更早的在会话树」），这个字段只给日志
+   * 与断言用 —— 否则「为什么只读到 48 条」又要去猜。
+   */
+  stoppedBy?: "budget";
+  /** 这次打开的字节封顶（诊断：与 `pages` 的字节和对比）。没有预算时不出现。 */
+  budgetBytes?: number;
+  /**
    * 每一页带回了什么（诊断用）。存在的理由：这条路的代价全在**往回翻了几页**上，
    * 而在此之前日志只有一行结论（`window=2005 complete=true`）—— 「为什么翻这么多」
    * 无从判断。`closes` 是 `compactionClosesContext` 在这一页之后的结果：一旦为真，
@@ -142,21 +152,75 @@ export interface TailPageTrace {
  * `pages=6 bytes=15000000 ms=14947 firstClose=0` —— 后 5 页读的全是解析器要丢掉的压缩前条目，
  * 而窗口里的消息一条也不少。见 `docs/diagnosis/2026-10-13.md` §十。
  */
+export interface TranscriptTailOptions {
+  minMessages?: number;
+  maxPages?: number;
+  budget?: SessionPageBudget;
+  escalateMaxBytes?: number;
+  /**
+   * 整次打开允许传输的总字节（`main/read-budget.ts` 算出来的封顶）。缺省 = 无上限，
+   * 也就是 ADR 0012 原本的行为：翻到够、翻到文件头、或翻到页数上限为止。
+   * 给了它就同时约束**三件事**：每一页的大小（按剩余量缩）、往回翻的循环（剩余不够一页
+   * 就停）、以及 ≤16MB 的整份读兜底（预算买不起整份就只给诚实的后缀）。
+   */
+  totalBytes?: number;
+}
+
 export async function transcriptTailFromSource(
   pages: SessionPages<RawTranscriptEntry>,
   sessionPath: string,
-  opts?: { minMessages?: number; maxPages?: number; budget?: SessionPageBudget; escalateMaxBytes?: number },
+  opts?: TranscriptTailOptions,
 ): Promise<TranscriptWindow | null> {
   const min = Math.max(1, Math.floor(opts?.minMessages ?? TRANSCRIPT_TAIL_MIN_MESSAGES));
   const maxPages = Math.max(1, Math.floor(opts?.maxPages ?? TRANSCRIPT_TAIL_MAX_PAGES));
   const budget = opts?.budget ?? PAGE_BUDGET;
   const escalateMaxBytes = opts?.escalateMaxBytes ?? TRANSCRIPT_WINDOW_ESCALATE_MAX_BYTES;
+  const totalBytes =
+    typeof opts?.totalBytes === "number" && Number.isFinite(opts.totalBytes) && opts.totalBytes > 0
+      ? Math.floor(opts.totalBytes)
+      : undefined;
 
   const trace: TailPageTrace[] = [];
   const leafOf = (list: RawTranscriptEntry[]): string | null => (list.length > 0 ? list[list.length - 1]!.id : null);
   const at = () => Date.now();
+  /** 已经为这次打开传了多少字节（不含还没返回的页）。 */
+  const spent = (): number => trace.reduce((sum, p) => sum + p.bytes, 0);
+  const remaining = (): number => (totalBytes === undefined ? Number.POSITIVE_INFINITY : totalBytes - spent());
+  /**
+   * 下一页能用多大的预算：剩余不足一页时按剩余缩（三个维度一起缩 —— 只缩 `maxBytes`
+   * 而留着 `maxPageBytes`，页引擎照样会为了凑满 400 条把整页读回来）。剩余连一页下限
+   * 都不够时返回 `null`：这一趟到此为止，而且要说清是预算停的。
+   */
+  const budgetForPage = (): SessionPageBudget | null => {
+    const left = remaining();
+    if (left === Number.POSITIVE_INFINITY) return budget;
+    // 「一页下限」是本 module 的常数，但不许比这份预算自己的页还大：小页预算（≤下限）
+    // 只要求剩下的钱够一页，不是要求 128KB。
+    const minPage = Math.min(READ_MIN_PAGE_BYTES, budget.maxBytes);
+    if (left < minPage) {
+      // 第一页例外：预算连一页都买不起（只有测试会构造这种数）时也读一页 ——
+      // 返回 null 会让调用方退回整份读，那正是预算要消灭的代价。之后的页一律停。
+      if (trace.length > 0) return null;
+      const cap = minPage;
+      return {
+        maxEntries: budget.maxEntries,
+        maxBytes: Math.min(budget.maxBytes, cap),
+        maxPageBytes: Math.min(budget.maxPageBytes, cap),
+        hardMaxBytes: Math.min(budget.hardMaxBytes, cap),
+      };
+    }
+    if (left >= budget.maxPageBytes) return budget;
+    return {
+      maxEntries: budget.maxEntries,
+      maxBytes: Math.min(budget.maxBytes, left),
+      maxPageBytes: Math.min(budget.maxPageBytes, left),
+      hardMaxBytes: Math.min(budget.hardMaxBytes, left),
+    };
+  };
+
+  const firstBudget = budgetForPage() ?? budget;
   const pageStart = at();
-  const newest = await pages.tail(sessionPath, budget);
+  const newest = await pages.tail(sessionPath, firstBudget);
   if (newest.entries.length === 0) return null; // nothing usable → the caller falls back
   let entries = newest.entries;
   let contextClosed = compactionClosesContext(entries, leafOf(entries));
@@ -175,8 +239,10 @@ export async function transcriptTailFromSource(
   // `!contextClosed`：再往回翻只会读到解析器要丢掉的条目（见函数头）。少了这一条，压缩过、
   // 上下文又比窗口短的会话会被整份读一遍。
   while (messages.length < min && cursor && !degraded && pagesRead < maxPages && !contextClosed) {
+    const nextBudget = budgetForPage();
+    if (nextBudget === null) break; // 预算用尽：诚实停页（由 stoppedByBudget 归因）
     const startedPage = at();
-    const older = await pages.before(sessionPath, cursor, budget);
+    const older = await pages.before(sessionPath, cursor, nextBudget);
     pagesRead += 1;
     // Overwrite (not accumulate): any degraded page ends the walk right below, so the flag
     // is a single "why we stopped" value rather than a history.
@@ -208,6 +274,16 @@ export async function transcriptTailFromSource(
   // cannot page into a loop), so "no cursor" alone would call a truncated window complete —
   // and then the count check would reject the transcript, which is how the fast path could
   // silently never apply.
+  // 预算用尽 = 循环没跑完（或被预算挡在门外），而不是「到了文件头/闭合了上下文」。
+  // 只在「还想要更多、而且确实还能往后读」时才算 —— 否则那是别的停止理由。
+  const stoppedByBudget =
+    totalBytes !== undefined &&
+    messages.length < min &&
+    cursor !== null &&
+    !contextClosed &&
+    degraded === undefined &&
+    (budgetForPage() === null || remaining() < Math.min(READ_MIN_PAGE_BYTES, budget.maxBytes));
+
   const reachedStart = cursor === null && (degraded === undefined || degraded === "whole-file-read");
   // The compaction half has to ask the resolver's own question ("is the kept entry ON this
   // leaf path, before the compaction?") — a mere id match would count a side branch's entry
@@ -216,9 +292,19 @@ export async function transcriptTailFromSource(
   const completeAlready = reachedStart || (leafGuess !== null && compactionClosesContext(entries, leafGuess));
   if (!completeAlready && messages.length < min) {
     const size = await pages.size(sessionPath);
-    if (size !== null && size <= escalateMaxBytes) {
-      const whole = await pages.all(sessionPath, budget);
+    // 兜底也受预算约束：整份读的代价正是这次改动要消灭的那一笔，病态会话不许绕过它。
+    const affordable = size !== null && size <= remaining();
+    if (size !== null && size <= escalateMaxBytes && affordable) {
+      const wholeStart = at();
+      const whole = await pages.all(sessionPath, budgetForPage() ?? budget);
       if (whole.entries.length > 0) {
+        // 整份读也是一次传输：记进 trace，日志里的 `bytes=` 才是这次打开的真实读量。
+        trace.push({
+          entries: whole.entries.length,
+          bytes: whole.bytesRead ?? size,
+          ms: at() - wholeStart,
+          closes: true,
+        });
         return {
           entries: whole.entries,
           messages: resolve(whole.entries),
@@ -227,6 +313,7 @@ export async function transcriptTailFromSource(
           oldestCursor: whole.cursor,
           fileSize: whole.fileSize ?? null,
           pages: trace,
+          ...(totalBytes !== undefined ? { budgetBytes: totalBytes } : {}),
         };
       }
     }
@@ -243,6 +330,8 @@ export async function transcriptTailFromSource(
     fileSize: coveredSize,
     pages: trace,
     ...(degraded !== undefined ? { degraded } : {}),
+    ...(stoppedByBudget ? { stoppedBy: "budget" as const } : {}),
+    ...(totalBytes !== undefined ? { budgetBytes: totalBytes } : {}),
   };
 
   /** What the context resolver says for this window, using the file's own newest entry as

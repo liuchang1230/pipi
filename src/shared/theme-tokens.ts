@@ -144,7 +144,8 @@ export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
     text: "#e6e6ea",
     textDim: "#9a9aa3",
     ink2: "#c6c6cd",
-    inkFaint: "#6e6e77",
+    // 2026-11 对比度：#6e6e77 在 panel 上只有 3.17:1，提到 3.99（bg 上 4.45），仍比 textDim 暗一档。
+    inkFaint: "#7e7e87",
     inkWorking: "#9a9aa3",
     border: "#38383f",
     borderStrong: "#4b4b53",
@@ -192,7 +193,8 @@ export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
     text: "#18181b",
     textDim: "#71717a",
     ink2: "#3f3f46",
-    inkFaint: "#a1a1aa",
+    // 2026-11 对比度：#a1a1aa 在白底上 2.56:1（低于可读线），提到 3.61，仍比 textDim（4.83）浅。
+    inkFaint: "#86868f",
     inkWorking: "#a1a1aa",
     border: "#e2e8f0",
     borderStrong: "#cbd5e1",

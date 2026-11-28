@@ -189,9 +189,12 @@ describe("transcriptTailFromSource", () => {
     const smalls = Array.from({ length: 5 }, (_, i) => line(userMsg(i))).join("\n");
     const giant = "y".repeat(400_000); // far past the tiny hardMaxBytes below
     const content = `${line({ type: "session", id: "s0", version: 3 })}\n${line(userMsg(0, giant))}\n${smalls}\n`;
+    // maxPages 2: the FIRST page only runs out of its own bytes (so it hands back a cursor,
+    // see session-pages.test.ts); the second one, with a whole page's budget, discovers the
+    // 400 KB line does not fit a page and degrades. One extra 8 KB read buys a usable cursor.
     const window = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", {
       minMessages: 100,
-      maxPages: 1,
+      maxPages: 2,
       escalateMaxBytes: 1, // no escalation: assert the honest-suffix behaviour
       budget: { maxEntries: 10, maxBytes: 4_096, maxPageBytes: 8_192, hardMaxBytes: 8_192 },
     }))!;
@@ -441,5 +444,130 @@ describe("窗口大小只有一个 owner：请求为准，默认值只做兜底"
       minMessages: requestedMinMessages(300)!,
     }))!;
     expect(window.messages.length).toBeGreaterThanOrEqual(300);
+  });
+});
+
+/**
+ * 2026-11-03 · 一次打开的窗口就是聊天的历史（渲染层不再传 `tail`）。
+ *
+ * 用户报告「会话太长的话，聊天视图向上滚动，就没法滚到最开始的位置」。原因不是滚动，是
+ * `ChatPane` 每次只请求最后 120 条（`tail: TRANSCRIPT_WINDOW_MESSAGES`），handler 照旧
+ * `slice(-tail)`：300 条的会话里最旧只能翻到第 181 条，折叠条同时归零、读者什么也看不出。
+ * 现在渲染层**不传 `tail`** —— 一次打开的窗口就是这个数字。归因与实测：
+ * `docs/diagnosis/2026-11-03-chat-oldest-unreachable.md`；渲染层那一半：
+ * `panes/__tests__/transcript-reach.test.ts`。
+ *
+ * `tail` 参数本身留着（契约没删：显式请求仍然生效，整份读的兜底路径也用它），
+ * 但它不再是「聊天能显示多少」的第二个真相。
+ */
+describe("聊天的历史长度（`tail` 缺省 = 整个窗口）", () => {
+  it("300 条的会话：不传 tail 就是全部 300 条，total 也报 300", async () => {
+    const content = chain(300);
+    const window = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", {
+      minMessages: TRANSCRIPT_WINDOW_MESSAGES,
+    }))!;
+    // 渲染层的请求形状：`transcriptFromFile(tabId)`，没有 tail。
+    const chat = resolveTranscriptAttempt({ window, tip: null, expected: 300 });
+    expect(chat.ok).toBe(true);
+    if (!chat.ok) return;
+    expect(chat.messages).toHaveLength(300); // 页引擎一次就够——数据在手上
+    expect(chat.total).toBe(300);
+    // 显式请求仍然会切（参数还在，只是今天没人传 120）。
+    const cut = resolveTranscriptAttempt({ window, tip: null, expected: 300, tail: 120 });
+    expect(cut.ok).toBe(true);
+    if (!cut.ok) return;
+    expect(cut.messages).toEqual(chat.messages.slice(-120));
+  });
+
+  it("900 条的会话：页引擎走一页（400 条）就停 —— 残余的天花板（>400 条仍看不到开头）", async () => {
+    const content = chain(900);
+    const window = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", {
+      minMessages: TRANSCRIPT_WINDOW_MESSAGES,
+    }))!;
+    expect(window.complete).toBe(false);
+    expect(window.oldestCursor).not.toBeNull(); // 更早的字节在一页之外，没人去读（聊天不做向后翻页）
+    const chat = resolveTranscriptAttempt({ window, tip: null, expected: 900 });
+    expect(chat.ok).toBe(true);
+    if (!chat.ok) return;
+    expect(chat.messages).toHaveLength(400); // 一页的上限，不是整份会话
+    expect(chat.total).toBe(900); // 渲染层据此说「更早的在会话树里」
+  });
+});
+
+describe("读取预算：这次打开只买这么多历史（ADR 0012 补记）", () => {
+  // 一页很小、页数上限很大：能清楚看出「总字节」在起作用，而不是页数或条目数。
+  const smallPage = { maxEntries: 50, maxBytes: 8_000, maxPageBytes: 32_000, hardMaxBytes: 64_000 };
+
+  it("总字节封顶：翻到预算为止，窗口仍是真上下文的后缀", async () => {
+    const content = chain(2000);
+    const source = countingSource(content);
+    const window = (await transcriptTailFromSource(reader(source), "s.jsonl", {
+      minMessages: 1500, // 预算不可能满足它 —— 这正是要断言的场景
+      maxPages: 6,
+      totalBytes: 40_000,
+      budget: smallPage,
+    }))!;
+    expect(source.bytes).toBeLessThanOrEqual(40_000);
+    expect(window.complete).toBe(false);
+    expect(window.stoppedBy).toBe("budget");
+    expect(window.budgetBytes).toBe(40_000);
+    // 少读 ≠ 乱读：解析结果仍是整份上下文的后缀（换序/丢新消息会让读者看到错的对话）。
+    expect(window.messages).toEqual((await transcriptFromContent(content))!.slice(-window.messages.length));
+  });
+
+  it("每一页按剩余量缩，而不是各自读满一页", async () => {
+    const content = chain(2000);
+    // 预算 40000，一页上限 32000：首页 32000，第二页只允许剩下那 8000。
+    const window = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", {
+      minMessages: 1500,
+      maxPages: 6,
+      totalBytes: 40_000,
+      budget: smallPage,
+    }))!;
+    expect(window.pages!.length).toBeGreaterThan(1);
+    expect(window.pages![0]!.bytes).toBeLessThanOrEqual(32_000);
+    expect(window.pages!.at(-1)!.bytes).toBeLessThanOrEqual(8_000);
+    expect(window.pages!.reduce((sum, p) => sum + p.bytes, 0)).toBeLessThanOrEqual(40_000);
+  });
+
+  it("预算买不起整份读兜底时，不做那一次整份读", async () => {
+    // 病态会话（一条大行挡住窗口）× 小预算：兜底正是这次改动要消灭的代价，
+    // 预算不够就只给诚实的后缀。
+    const content = chain(2000);
+    const source = countingSource(content);
+    const window = (await transcriptTailFromSource(reader(source), "s.jsonl", {
+      minMessages: 1500,
+      maxPages: 2,
+      totalBytes: 40_000,
+      budget: smallPage,
+    }))!;
+    expect(window.complete).toBe(false);
+    expect(window.messages.length).toBeLessThan(1500);
+    expect(source.bytes).toBeLessThanOrEqual(40_000);
+    expect(source.bytes).toBeLessThan(Buffer.byteLength(content));
+  });
+
+  it("预算足够时行为与不传预算一致（不留下新的分支）", async () => {
+    const content = chain(400);
+    const withBudget = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", {
+      minMessages: 120,
+      totalBytes: 5_000_000,
+    }))!;
+    const without = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", { minMessages: 120 }))!;
+    expect(withBudget.messages).toEqual(without.messages);
+    expect(withBudget.complete).toBe(without.complete);
+    expect(withBudget.lastId).toBe(without.lastId);
+    expect(withBudget.stoppedBy).toBeUndefined();
+  });
+
+  it("走到文件头（或闭合上下文）时不算「预算停的」", async () => {
+    const content = chain(20); // 一页就到底
+    const window = (await transcriptTailFromSource(reader(countingSource(content)), "s.jsonl", {
+      minMessages: 120,
+      totalBytes: 5_000_000,
+    }))!;
+    expect(window.complete).toBe(true);
+    expect(window.stoppedBy).toBeUndefined();
+    expect(window.budgetBytes).toBe(5_000_000); // 封顶仍然记账，只是没用上
   });
 });

@@ -109,3 +109,48 @@ Status: **accepted**（2026-10-05）
 不在本次范围（记录在案，避免下次重新发现）：1.2.0 的 `PI_CLIPBOARD_OSC52`、OSC 7501 程序状态、1.1.0 的 `--tools +name/-name` 都是**可选新增能力**，我们没有采用；`agent_settled.aborted` 与 `tool_execution_end.durationMs` 是更权威的新事实源，仍未接（停止标签仍用自推的 `abortResolved`/`turnCancelled`）。
 
 顺带记录：同月评估过用 oh-my-pi（OMP）替换引擎，A/B 结论是**不换**（pass 率饱和、无能力证据），见 `docs/diagnosis/2026-10-17-omp-vs-pi-capability.md`。
+
+## 修订（2026-11-03）：pin 1.3.0 → 1.5.0
+
+用户更新了本机全局 pi（1.5.0）与扩展包（pi-subagents 0.84.0 / pi-web-access 0.46.0 / pi-rewind 0.5.0 / rpiv 2.15.0），按既定节奏同步捆绑 pin。上表事实随之更新：
+
+| 事实 | 值 |
+|---|---|
+| app 自带 pi | **1.5.0** |
+| 它的 `engines` | `node >= 22.19.0`（与 1.3.0 相同） |
+| 内部依赖 | 继续**精确锁版**；新增传递依赖 `@earendil-works/pi-schema`（1.5.0 起工具参数校验改用它） |
+
+验证记录（逐面，不是"跑通了"）：
+
+- **RPC**：`dist/modes/rpc/*` 与 `modes/json-event.*` 在 1.3.0 → 1.5.0 之间**逐字节相同**（`diff -r` 为空）。远端/WSL 的 `pi --mode rpc` 不受影响。
+- **SDK**：`core/sdk.d.ts`、`core/model-runtime.d.ts`、`core/session-manager.d.ts`（除新增 `projectContextEntry`）无签名变化；`createAgentSessionServices`/`createAgentSessionFromServices`/`createAgentSessionRuntime` 契约不变。
+- **扩展面**：`core/extensions/types.d.ts` 仍是纯加法——`ctx.ui.custom({ blocked })`、渲染上下文注入的 `keyText`/`keyHint`（`KeybindingHints`）、`MessageRenderOptions.messageId`/`timestamp`。我们七个随包扩展一个都没用。**11 个扩展（7 随包 + 4 用户包）在 1.3.0 与 1.5.0 下各加载一次，`errors: []`。**
+- **守卫的运行时导出**：`DEFAULT_COMPACTION_SETTINGS`/`estimateTokens`/`convertToLlm`/`serializeConversation`/`getAgentDir` 仍在；`DEFAULT_COMPACTION_SETTINGS` 数值未变。
+- **主题**：`theme.js`/`theme-schema.js`/`dark.json`/`light.json` 无 diff；`terminal-theme-schema.test.ts` 仍过。
+- **会话格式**：两边 `CURRENT_SESSION_VERSION === 3`；`session-manager.d.ts` 只加 `projectContextEntry`。`transcript-pi-parity` 以 1.5.0 为 oracle 复跑通过（并新增 `context_edit` 两例，见下）。
+- **工具参数校验（1.5 的唯一破坏面）**：TypeBox 特性（`Refine`/`BigInt`/`Undefined`/codecs/`Format.Set()`）不再作用于工具参数；纯 JSON Schema 会拿到同样的强转。`pipi-ask-user-question` 用的正是纯 JSON Schema——实测合法参数通过、`"true"` → boolean、`minItems`/`maxLength` 正常拒绝。唯一要改的是**报错文案**：从 TypeBox 的 `must have required properties …` 变成 pi-schema 的 `- path: missing`，`ask-user-question.test.ts` 随之更新。
+- **打包闭包**：在全新目录装 1.5.0 后 npm 把 `@earendil-works/pi-schema` 提升到 `node_modules/@earendil-works/`；`collectPackageClosure` 模拟结果 122 个包、含 `pi-schema`。bundled → global 的目录复制不会漏包。
+- **类型/测试**：`npm run typecheck` 干净；`npm test` **2009 passed | 19 skipped**（唯一要改的是上面那条 pi-schema 报错文案断言）；`scripts/chat-sdk-smoke.mjs` PASS（真 Electron + SDK worker + 真 prompt 往返，SDK worker 实际加载 1.5.0）。
+
+不采用的新增能力（记录在案）：`ctx.ui.custom({ blocked })`、注入的 `keyText`/`keyHint`、扩展更新 changelog 通知、`PI_SELF_UPDATE_COMMAND`。
+
+### 升级期间的旧进程（2026-11-03 实报）
+
+远程对齐是**原地替换** package 目录。一个在升级前就已经启动的 `pi --mode rpc` 进程，内存里是旧版
+bundle；它下一次惰性 import provider chunk 时，旧文件已被新版本删除，整进程以
+`Cannot find module '…/pi-coding-agent/dist/bundle/chunks/openai-completions-*.js' imported from …/chunk-*.js`
+退出。实报的两个哈希都属于 1.3.0（`chunk-66G7ITPS.js` → 缺失的 `openai-completions-BGCEXFAB.js`），
+而 1.5.0 是 `chunk-44DLKSKE.js` + `openai-completions-EJNYB6IX.js` —— 所以「新对话没事、旧对话报错」
+不是会话数据坏了，也不是安装残缺，而是**旧进程**还在。
+
+现在的处理：
+
+- **对齐成功后就地重建**该目标上的所有 RPC 标签（`restartRpcSessionsForTarget`，复用既有 reconnect：
+  同一 tab、同一 session file，`rpc_reconnecting.reason = "upgrade"`，渲染层说「远程 pi 已在磁盘上更新，
+  正在用新版本重开此会话」）。
+- **兜底**：用户自己跑了 `pi update` / 手工 npm 时，`shouldRestartAfterUpgrade` 只允许**原始进程**
+  （`reconnectAttempt === 0`）自动重开一次；重开后再坏就按真实错误显示，不会把坏安装洗成「重连中」。
+- **文案**：`exitBannerText` 认这条错误时给「关闭并重开此标签即可继续（会话保存在服务器上）；若重开仍报
+  同样的错，请在服务器上重装 pi」，不再把模块路径当成人话。
+
+边界：**终端（pty）标签不自动重启**（会丢 TUI 滚动区/进行中的输入）——toast 仍提示「请重启标签页生效」。

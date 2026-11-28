@@ -32,7 +32,12 @@ export type IconName =
   | "clipboard"
   | "image"
   | "external-link"
-  | "chevron-down";
+  | "chevron-down"
+  | "plus"
+  | "maximize"
+  | "minimize"
+  | "copy"
+  | "check";
 
 const PATHS: Record<IconName, ReactNode> = {
   // Lucide "folder"
@@ -194,6 +199,38 @@ const PATHS: Record<IconName, ReactNode> = {
   // Lucide "chevron-down" — rotated 180° by CSS for the collapsed state, so the
   // one glyph animates between "收起" and "展开".
   "chevron-down": <path d="m6 9 6 6 6-6" />,
+  // Lucide "plus"
+  plus: (
+    <>
+      <path d="M5 12h14" />
+      <path d="M12 5v14" />
+    </>
+  ),
+  // Lucide "maximize" / "minimize" — 预览栏全屏/退出全屏。
+  maximize: (
+    <>
+      <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+      <path d="M16 3h3a2 2 0 0 1 2 2v3" />
+      <path d="M8 21H5a2 2 0 0 1-2-2v-3" />
+      <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+    </>
+  ),
+  minimize: (
+    <>
+      <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+      <path d="M16 3v3a2 2 0 0 0 2 2h3" />
+      <path d="M8 21v-3a2 2 0 0 0-2-2H3" />
+      <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+    </>
+  ),
+  // Lucide "copy" / "check" — 复制按钮与「已复制」回执。
+  copy: (
+    <>
+      <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+    </>
+  ),
+  check: <path d="M20 6 9 17l-5-5" />,
 };
 
 interface IconProps {

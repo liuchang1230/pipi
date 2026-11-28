@@ -12,6 +12,8 @@ import { useViewerStore, isManualOpenPending, VIEWER_TASK } from "../stores/view
 import { useTask } from "../stores/tasksStore";
 import { ChangesView } from "./ChangesView";
 import { useLayoutStore } from "../stores/layoutStore";
+import { resolvedRightWidth, resolvedSidebarWidth, sidebarIsRail } from "./layout-columns";
+import { Icon } from "../components/Icon";
 
 /** How often a remote/WSL tree is re-listed while it is the shown origin.
  *  Above the main process's 5s remote-file TTL so most ticks reuse its cache
@@ -36,9 +38,16 @@ export function ViewerPane() {
   const activeTab = useTabsStore((s) => s.activeTab);
   const isRemote = useTabsStore((s) => s.isRemote);
   const remoteLabel = useTabsStore((s) => s.remoteLabel);
-  const rightWidth = useLayoutStore((s) => s.rightWidth);
+  const rightWidth = useLayoutStore(resolvedRightWidth);
   const viewerCollapsed = useLayoutStore((s) => s.viewerCollapsed);
+  const viewerFullscreen = useLayoutStore((s) => s.viewerFullscreen);
+  const toggleViewerFullscreen = useLayoutStore((s) => s.toggleViewerFullscreen);
   const toggleViewer = useLayoutStore((s) => s.toggleViewer);
+  // 全屏覆盖层要从侧栏右边开始，所以要读侧栏的**有效**宽度与是否图标轨。
+  const sidebarWidth = useLayoutStore(resolvedSidebarWidth);
+  const sidebarRail = useLayoutStore(sidebarIsRail);
+  /** 宽度算出来是 0（窗口放不下预览）时，按收起处理：内容不排版、不绘制。 */
+  const hidden = viewerCollapsed || (!viewerFullscreen && rightWidth === 0);
   const wasCollapsedRef = useRef(viewerCollapsed);
 
   const [followSettingsState, setFollowSettingsState] = useState<"loading" | "ready" | "error">("loading");
@@ -51,6 +60,18 @@ export function ViewerPane() {
   useEffect(() => {
     wasCollapsedRef.current = viewerCollapsed;
   }, [viewerCollapsed]);
+
+  // 全屏预览的退出键。对话框叠加层开着时 Esc 归它（它是阻塞式的一次性帧）。
+  useEffect(() => {
+    if (!viewerFullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector(".dialog-overlay, .ui-dialog, .qq-dialog")) return;
+      useLayoutStore.getState().setViewerFullscreen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [viewerFullscreen]);
 
   // Refs so the stable auto-follow listener never reads stale closures.
   const currentFileRef = useRef<CurrentFile | null>(null);
@@ -197,19 +218,40 @@ export function ViewerPane() {
 
   return (
     <aside
-      className={`viewer${viewerCollapsed ? " collapsed" : ""}`}
+      className={`viewer${hidden ? " collapsed" : ""}${viewerFullscreen ? " fullscreen" : ""}`}
       /* 收起/展开是**瞬时**的：曾经这里有一条 `transition: width 160ms ease`，
          那 160ms 里中间面板每一帧都在重排（动的是 flex 宽度）—— 长转录的 60 条
          markdown 重新折行 + xterm 每帧 fit + 预览内容重新折行，用户感知就是
          「打开/关闭卡顿严重」（2026-10-21）。折中方案（只滑不重排）需要把预览改成
          覆盖层，代价是中间内容在动画期间被盖住，不值得。 */
-      style={{ width: viewerCollapsed ? 0 : rightWidth }}
+      style={{
+        width: hidden ? 0 : rightWidth,
+        // 全屏时不再占 flex 列，改成覆盖在中栏上（侧栏仍然可见）。
+        ...(viewerFullscreen ? { left: sidebarWidth + (sidebarRail ? 0 : 5) } : null),
+      }}
     >
-      <div className="viewer-header">
+      <div
+        className="viewer-header"
+        onDoubleClick={(e) => {
+          // 双击标题栏（不是按钮）＝ 全屏/退出全屏，与工具条按钮同一个动作。
+          if ((e.target as HTMLElement).closest("button")) return;
+          if (!hidden) toggleViewerFullscreen();
+        }}
+      >
         <button className="viewer-toggle" onClick={toggleViewer} title={viewerCollapsed ? "展开预览" : "收起预览"} aria-label={viewerCollapsed ? "展开预览" : "收起预览"}>
           <span className="viewer-toggle-icon">{viewerCollapsed ? "❮" : "❯"}</span>
         </button>
-        {!viewerCollapsed && (
+        {!hidden && (
+          <button
+            className="viewer-toggle viewer-fullscreen-btn"
+            onClick={toggleViewerFullscreen}
+            title={viewerFullscreen ? "退出全屏（Esc）" : "全屏预览（Esc 退出）"}
+            aria-label={viewerFullscreen ? "退出全屏" : "全屏预览"}
+          >
+            <Icon name={viewerFullscreen ? "minimize" : "maximize"} />
+          </button>
+        )}
+        {!hidden && (
           <div className="viewer-modes" role="tablist">
             <button
               className={`viewer-mode${viewerMode === "viewer" ? " active" : ""}`}
@@ -227,8 +269,8 @@ export function ViewerPane() {
             >变更</button>
           </div>
         )}
-        {!viewerCollapsed && viewerMode === "viewer" && <span className="viewer-path">{currentFile?.path ?? "（未选择文件）"}</span>}
-        {!viewerCollapsed && viewerMode === "viewer" && <div className="viewer-meta">
+        {!hidden && viewerMode === "viewer" && <span className="viewer-path">{currentFile?.path ?? "（未选择文件）"}</span>}
+        {!hidden && viewerMode === "viewer" && <div className="viewer-meta">
           <div className="viewer-follow-wrap">
             <button
               className={`viewer-follow-btn${followCfg.enabled ? "" : " off"}${followDegraded ? " degraded" : ""}`}
@@ -273,7 +315,7 @@ export function ViewerPane() {
           {currentFile?.followed && <span className="viewer-auto">自动跟随</span>}
         </div>}
       </div>
-      {!viewerCollapsed && viewerMode === "viewer" && (
+      {!hidden && viewerMode === "viewer" && (
         <FileViewer
           file={currentFile}
           loading={fileLoading}
@@ -282,7 +324,7 @@ export function ViewerPane() {
           onToast={(msg, type) => useUiStore.getState().showToast(msg, type)}
         />
       )}
-      {!viewerCollapsed && viewerMode === "changes" && (
+      {!hidden && viewerMode === "changes" && (
         <ChangesView
           tabId={activeTab ?? ""}
           focusPath={changesFocusPath}

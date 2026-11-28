@@ -124,6 +124,18 @@ export function walkerTitleStarts(title: string | undefined, q: QQuestion): bool
 }
 
 /**
+ * 「选项 + 附加补充」的提交文本。有补充时把两者合成一段按既有 custom 路径提交
+ * （select 对话框收到哨兵行 → walker 自己弹出 Type your answer 输入框 → 本文
+ * 原样进答案信封），**不改扩展、不改 RPC 契约**；没有补充返回 null = 纯选项
+ * （照旧走 option 路径，信封里是干净的选项标签）。
+ */
+export function composeOptionWithNote(label: string, note: string | undefined): string | null {
+  const n = (note ?? "").trim();
+  if (!n) return null;
+  return `${label} — ${n}`;
+}
+
+/**
  * Emission order of the walker's dialogs given the collected answers:
  * per question, one select (single) or input (multi), plus one follow-up
  * input when a single-select question was answered with a custom text.
@@ -302,6 +314,8 @@ export function QuestionnaireDialog({ questions, submitting, active, sentinelLab
   const [selected, setSelected] = useState<Record<number, number[]>>({});
   const [customMode, setCustomMode] = useState<Record<number, boolean>>({});
   const [customText, setCustomText] = useState<Record<number, string>>({});
+  /** 单选题里随选中选项一起提交的附加补充（per-question）。 */
+  const [optionNote, setOptionNote] = useState<Record<number, string>>({});
 
   const isMulti = (i: number) => questions[i]?.multiSelect === true;
   const focusOf = (i: number) => focus[i] ?? 0;
@@ -346,14 +360,28 @@ export function QuestionnaireDialog({ questions, submitting, active, sentinelLab
 
   // Derive the final answers (single-select: option or custom; multi: custom
   // text wins over checkbox selection, mirroring the walker's semantics).
+  // 自由文本（哨兵行输入的 customText）**永远生效**：只要非空，无论最后停在哪个
+  // 选项上，都合并成「选项 — 自由文本」一起提交（2026-11-13 远端反馈：先在
+  // Type something 打了字、又点回选项，文本被静默丢弃）。它与「附加补充」（
+  // 选项下方的小输入框）是两个通道：非空时优先用自由文本（它是用户主动写在
+  // 主输入区的，意图更强），补充只在没有自由文本时生效。
   const derived: Record<number, QAnswer> = {};
   for (let i = 0; i < questions.length; i++) {
+    const freeText = customOf(i).trim();
     if (isMulti(i)) {
-      derived[i] = customOf(i).trim()
-        ? { kind: "custom", text: customOf(i).trim() }
+      derived[i] = freeText
+        ? { kind: "custom", text: freeText }
         : { kind: "multi", selected: selected[i] ?? [] };
     } else {
-      derived[i] = inCustom(i) ? { kind: "custom", text: customOf(i).trim() } : { kind: "option", index: focusOf(i) };
+      const label = questions[i]!.options[focusOf(i)]?.label ?? "";
+      if (freeText) {
+        derived[i] = { kind: "custom", text: inCustom(i) || !label ? freeText : `${label} — ${freeText}` };
+      } else if (inCustom(i)) {
+        derived[i] = { kind: "custom", text: customOf(i).trim() };
+      } else {
+        const composed = composeOptionWithNote(label, optionNote[i]);
+        derived[i] = composed ? { kind: "custom", text: composed } : { kind: "option", index: focusOf(i) };
+      }
     }
   }
 
@@ -504,6 +532,17 @@ export function QuestionnaireDialog({ questions, submitting, active, sentinelLab
                       <div className="qq-option-body">
                         <div className="qq-option-label">{opt.label}</div>
                         {opt.description && <div className="qq-option-desc">{opt.description}</div>}
+                        {/* 单选选中后可以补充一句话，和选项一起提交（多选不用：
+                            它的哨兵行本来就是自由文本）。 */}
+                        {sel && !isMulti(tab) && (
+                          <input
+                            className="dialog-input qq-option-note"
+                            value={optionNote[tab] ?? ""}
+                            placeholder="附加补充（可选，随选项一起提交）"
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setOptionNote((m) => ({ ...m, [tab]: e.target.value }))}
+                          />
+                        )}
                       </div>
                     </div>
                   );
@@ -557,7 +596,15 @@ export function QuestionnaireDialog({ questions, submitting, active, sentinelLab
                 else if (a.kind === "option") summary = qq.options[a.index]?.label ?? "";
                 else if (a.kind === "multi")
                   summary = a.selected.length ? a.selected.map((x) => qq.options[x]?.label ?? "").join("、") : "（未选择）";
-                else summary = a.text || "（空白）";
+                else {
+                  // 选项 + 补充的提交文本是「选项 — 补充」：选项部分加粗显示，
+                  // 补充照原样跟在后面。
+                  const dash = a.text.indexOf(" — ");
+                  summary =
+                    dash > 0 && qq.options.some((o) => o.label === a.text.slice(0, dash))
+                      ? `${a.text.slice(0, dash)}（补充：${a.text.slice(dash + 3)}）`
+                      : a.text || "（空白）";
+                }
                 return (
                   <div key={i} className={`qq-summary-row${answered[i] ? "" : " unanswered"}`}>
                     <span className="qq-summary-q">{qq.header || `Q${i + 1}`}</span>

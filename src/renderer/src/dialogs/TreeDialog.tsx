@@ -45,6 +45,7 @@
  * instead of re-rendering — the poll costs nothing while nothing changes.
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { projectToolCall } from "../components/tool-call";
 import { useUiStore } from "../stores/uiStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { useChatStore } from "../stores/chatStore";
@@ -203,6 +204,12 @@ function entryDisplay(node: TreeNode, toolCalls: Map<string, { name: string; arg
       return { label: "", cls: "muted", text: `[label: ${e.label ?? "(cleared)"}]` };
     case "session_info":
       return { label: "", cls: "muted", text: e.name ? `[title: ${e.name}]` : "[title: empty]" };
+    case "context_edit":
+      return {
+        label: "",
+        cls: "muted",
+        text: `[context edit: ${e.replacement === null ? "omitted" : "replaced"}]`,
+      };
     case "custom":
       return { label: "", cls: "muted", text: `[custom: ${e.customType ?? ""}]` };
     default:
@@ -918,6 +925,8 @@ export function TreeDialog({
         canNavigate: canStartNavigation({ hasSelection: true, isLeaf }),
         editPath: selectedEditPath,
         canRollback: canRollbackFiles({ hasTarget: !!selectedEditPath, rollingBack }),
+        label: selected.label,
+        id: selected.entry.id,
       }
     : null;
 
@@ -1186,25 +1195,28 @@ export function TreeDialog({
       for (const msg of st?.messages ?? []) {
         for (const b of msg.blocks) {
           if (b.kind !== "tool") continue;
-          let args: { path?: string; filePath?: string; edits?: Array<{ oldText: string; newText: string }>; content?: string } = {};
-          try {
-            const raw = JSON.parse(b.argsText || "{}") as typeof args;
+          // 路径口径与工具卡 / 回合 chip 同源：一次投影、一种拼法（`path ?? filePath ?? file_path`）。
+          // 事件形状仍是这里的事（一个 edit 由若干 oldText/newText 对组成，那正是
+          // `diff.history` 要的结构），所以只借投影的 `path` 与解析后的 `args`。
+          const call = projectToolCall({
+            name: b.name,
+            argsText: b.argsText,
+            resultText: b.resultText,
+            isError: b.isError,
+          });
+          const eventPath = call.path;
+          if (!eventPath || !call.args || !isTarget(eventPath)) continue;
+          if (b.name === "edit") {
             // Normalize untrusted model args: a failed edit call keeps malformed
             // entries in the session, and main's history walk must only see
             // usable oldText/newText pairs.
-            const parsed = parseEditArgs(raw);
-            args = { ...raw, path: parsed.path, edits: parsed.edits };
-          } catch {
-            continue;
-          }
-          const eventPath = args.path ?? args.filePath;
-          if (!eventPath || !isTarget(eventPath)) continue;
-          if (b.name === "edit" && Array.isArray(args.edits) && args.edits.length) {
-            events.push({ type: "edit", edits: args.edits });
+            const { edits } = parseEditArgs(call.args);
+            if (edits.length === 0) continue;
+            events.push({ type: "edit", edits });
           } else if ((b.name === "apply_patch" || b.name === "patch") && b.resultText) {
             events.push({ type: "patch", patch: b.resultText });
-          } else if ((b.name === "write_file" || b.name === "write") && typeof args.content === "string") {
-            events.push({ type: "write", content: args.content });
+          } else if ((b.name === "write_file" || b.name === "write") && typeof call.args.content === "string") {
+            events.push({ type: "write", content: call.args.content });
           } else {
             continue;
           }
@@ -1234,6 +1246,37 @@ export function TreeDialog({
     } finally {
       setRollingBack(false);
     }
+  };
+
+  /**
+   * 给选中的节点打标签 / 改标签 / 清标签（pi 的 label 条目，终端 /tree 里是 Shift+L）。
+   * 本地 SDK 标签走原生 `set_label`（sdk-worker 直接 appendLabelChange）；远端 / WSL 的
+   * `pi --mode rpc` 没有这个命令，走随 app 分发的扩展命令 `/pipi-tree-label`（pi.setLabel）。
+   * 两条路都不产生用户消息、不开回合。树每 3s 增量拉一次 entries，label 条目随之到达。
+   */
+  const editLabel = async (label: string | undefined) => {
+    if (!selected) return;
+    const entryId = selected.entry.id;
+    const tab = useTabsStore.getState().tabs.find((t) => t.id === tabId);
+    const clean = label?.replace(/\s+/g, " ").trim() || undefined;
+    if (tab?.mode === "sdk") {
+      const res = await window.api.tab.rpcRequest(tabId, { type: "set_label", entryId, label: clean }, 15_000);
+      if (!res.success) {
+        useUiStore.getState().showToast(`标签保存失败：${res.error ?? "未知错误"}`, "err");
+        return;
+      }
+    } else {
+      if (treeLabelAvailableRef.current === false) {
+        useUiStore.getState().showToast("该会话的 pi 还没加载新版 pipi 扩展（缺 /pipi-tree-label）：重开这个会话后再试，或在终端视图 /tree 里按 Shift+L", "err");
+        return;
+      }
+      const ok = await window.api.tab.rpcSend(tabId, { type: "prompt", message: `/pipi-tree-label ${entryId}${clean ? ` ${clean}` : ""}` });
+      if (!ok) {
+        useUiStore.getState().showToast("标签保存失败：会话进程不可用", "err");
+        return;
+      }
+    }
+    useUiStore.getState().showToast(clean ? `已标记「${clean}」` : "已清除标签", "ok");
   };
 
   const doNavigate = (summarize?: string, instructions?: string) => {
@@ -1375,6 +1418,8 @@ export function TreeDialog({
    *  evidence of absence; see the probe effect). `commandCount` is kept so a
    *  real "missing" verdict can quote what was actually returned. */
   const treeNavAvailableRef = useRef<{ available: boolean; commandCount: number } | null>(null);
+  /** Same probe, for the label bridge (`/pipi-tree-label`, same shipped extension file). */
+  const treeLabelAvailableRef = useRef<boolean | null>(null);
   /** On open, centre the CURRENT conversation once — "where am I?" answered. */
   const didFocusCurrentRef = useRef(false);
   const focusCurrent = () => {
@@ -1532,6 +1577,7 @@ export function TreeDialog({
           }
           const available = r.commands.some((c) => c.name === "pipi-tree-nav");
           treeNavAvailableRef.current = { available, commandCount: r.commands.length };
+          treeLabelAvailableRef.current = r.commands.some((c) => c.name === "pipi-tree-label");
           // No log on the happy path (it would be noise); the forced re-probe and
           // every "missing" verdict are worth a line in the diagnostics file.
           if (!available || force) {
@@ -1589,6 +1635,8 @@ export function TreeDialog({
       const navKeyboardLive = navPhase === "idle" || navPhase === "navigating";
       if (!navKeyboardLive || e.isComposing) return;
       if (prompt && e.key === "Enter") return;
+      // 正在操作栏里写标签：Enter / Esc / 方向键属于那个输入框（它自己处理保存与取消）。
+      if ((document.activeElement as HTMLElement | null)?.closest?.(".tree-label-editor")) return;
       const isSearchFocused = document.activeElement === searchRef.current;
       if ((e.ctrlKey || e.metaKey) && (e.key === "f" || e.key === "F")) {
         e.preventDefault();
@@ -1830,13 +1878,17 @@ export function TreeDialog({
           onNavigate={openSummaryChoice}
           onRollback={() => void rollbackToNode()}
           onFork={async () => {
-            // fork: new branch session + replay (equivalent to /fork)
+            // fork = /fork：用被选用户消息之前的历史开一条新会话。成功/失败都等 pi 的回应
+            // （ChatPane 的 fork 响应处理说话）—— 以前这里一发出就报「已创建」，失败也一样。
             const ok = await window.api.tab.rpcSend(tabId, { type: "fork", entryId: selected?.entry.id });
             if (ok) {
-              useUiStore.getState().showToast("已创建新分支并重放该消息", "ok");
+              useUiStore.getState().showToast("正在创建分支…", "ok");
               onClose();
+            } else {
+              useUiStore.getState().showToast("创建分支失败：会话进程不可用", "err");
             }
           }}
+          onEditLabel={editLabel}
           onChoose={(choice) => {
             if (choice === "custom") doNavigate("summarize", customInstr.trim() || undefined);
             else navigate(choice);
@@ -1848,7 +1900,7 @@ export function TreeDialog({
         />
         <div className="ui-dialog-actions">
           {onOpenTerminal && (
-            <span className="tree-native-hint">标签编辑等完整分支能力在终端视图的原生 /tree 中</span>
+            <span className="tree-native-hint">选中一行后可在下方「打标签」；顶部「标签」筛选只看打过标签的节点</span>
           )}
           <button
             className="btn"

@@ -12,6 +12,7 @@ import { apply, type Updater } from "./utils";
 import { buildRemoteKey, remoteSessionCacheKey } from "./remote-servers";
 import { projectProfile, projectTarget, type TargetRef } from "./remote-target";
 import { useRemoteStore } from "./remoteStore";
+import { askConfirm } from "./confirmStore";
 import { withDeadline } from "../../../shared/with-deadline";
 import type {
   AutoFollowSettings,
@@ -30,17 +31,11 @@ import type {
 export { buildRemoteKey, remoteSessionCacheKey };
 
 /**
- * A remote session listing carries metadata only (path/mtime); name, preview and
- * message count come from a later per-file hydration. Until that lands, the row
- * has no name, no preview and a placeholder count of 0 — rendering "0 条" would
- * be a lie. This predicate is the ONE definition of that state: the row's
- * "同步中…" label and the project's "正在补全会话信息（x/y）" note both use it, so
- * the notice cannot outlive the rows it describes (the floating notice it
- * replaces was driven by a separate flag and got stuck after a lost event).
+ * 「这一行还没水合」的唯一定义现在住在 `shared/session-hydration.ts`（main 的调度与
+ * 侧栏的「同步中…」共用一份）。这里只做 re-export，既有 import 路径不变。
  */
-export function needsHydration(session: SessionItem): boolean {
-  return session.name === null && session.firstMessage === "" && session.messageCount === 0;
-}
+export { needsHydration } from "../../../shared/session-hydration";
+
 
 /**
  * Bound for the two SFTP reads a remote project row depends on (root listing,
@@ -161,35 +156,42 @@ interface SessionsState {
   addWslProject: (distro: string, path: string) => Promise<void>;
 }
 
-/** After deleting session files, refresh any LOCAL project cache that held
- *  them so the sidebar never shows deleted rows. Shared by deleteSession and
- *  batchDelete (the invariant lives with the delete, not at call sites). */
-async function refreshProjectCachesForDeleted(
-  deletedPaths: string[],
-  get: () => SessionsState,
+/**
+ * 删除后的**增量**收尾：把这几个 path 从三处缓存里剔掉，不重新列举。
+ *
+ * 三处：`sessions`（当前 cwd 的旧列表）、`projectSessions`（按项目）、`remoteSessions`
+ * （按远端缓存键）。改前这里靠「整列表重读」来保证「已删会话不得残留在侧边栏」：
+ * 本地一次 `session.list`（整目录重扫），远程更狠 —— `listRemote` 回来时会话集合变了，
+ * main 把 `hydratedCount` 归零，于是**所有**会话重新水合（每行一次名字查询 + 头尾窗口
+ * 读），侧栏一片「同步中…」。只剔掉这几行同样满足那条不变量，且其余行的对象身份不变。
+ */
+function pruneSessionRows(
   set: (updater: Partial<SessionsState> | ((s: SessionsState) => Partial<SessionsState>)) => void,
-): Promise<void> {
-  if (deletedPaths.length === 0) return;
-  const deletedSet = new Set(deletedPaths);
-  const st = get();
-  for (const p of st.projects) {
-    if (p.type !== "local" || !p.cwd) continue;
-    const cached = st.projectSessions[p.id];
-    if (!cached?.some((s) => deletedSet.has(s.path))) continue;
-    // Functional updaters only: the loop may touch several projects, and a
-    // snapshot taken once at the top would revert earlier updates (the
-    // deleted session would reappear for the first project).
-    set((s) => ({ projectSessionStatus: { ...s.projectSessionStatus, [p.id]: "loading" } }));
-    try {
-      const list = (await window.api.session.list(p.cwd)) as SessionItem[];
-      set((s) => ({
-        projectSessions: { ...s.projectSessions, [p.id]: list },
-        projectSessionStatus: { ...s.projectSessionStatus, [p.id]: list.length > 0 ? "ready" : "empty" },
-      }));
-    } catch {
-      set((s) => ({ projectSessionStatus: { ...s.projectSessionStatus, [p.id]: "error" } }));
-    }
-  }
+  paths: string[],
+): void {
+  if (paths.length === 0) return;
+  const gone = new Set(paths);
+  set((s) => {
+    const prune = (list: SessionItem[]): SessionItem[] => {
+      const next = list.filter((item) => !gone.has(item.path));
+      return next.length === list.length ? list : next;
+    };
+    const pruneMap = (map: Record<string, SessionItem[]>): Record<string, SessionItem[]> => {
+      let changed = false;
+      const next: Record<string, SessionItem[]> = {};
+      for (const [key, list] of Object.entries(map)) {
+        const out = prune(list);
+        if (out !== list) changed = true;
+        next[key] = out;
+      }
+      return changed ? next : map;
+    };
+    const sessions = prune(s.sessions);
+    const projectSessions = pruneMap(s.projectSessions);
+    const remoteSessions = pruneMap(s.remoteSessions);
+    if (sessions === s.sessions && projectSessions === s.projectSessions && remoteSessions === s.remoteSessions) return {};
+    return { sessions, projectSessions, remoteSessions };
+  });
 }
 
 export const useSessionsStore = create<SessionsState>()((set, get) => ({
@@ -332,7 +334,7 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
     }
   },
   deleteSession: async (session, project) => {
-    if (!confirm(`删除该会话？\n${sessionLabel(session)}`)) return;
+    if (!(await askConfirm({ title: "删除该会话？", detail: sessionLabel(session), confirmLabel: "删除", danger: true }))) return;
     const opened = useTabsStore.getState().tabs.filter((t) => t.sessionPath === session.path);
     for (const tab of opened) {
       try {
@@ -347,15 +349,9 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
       alert(`删除失败: ${result.error}`);
       return;
     }
-    set((s) => ({ sessions: s.sessions.filter((item) => item.path !== session.path) }));
-    await refreshProjectCachesForDeleted([session.path], get, set);
-    await get().loadSessions(useTabsStore.getState().cwd);
-    await get().refreshProjects();
-    if (project && target) {
-      const remoteList = await window.api.session.listRemote(target, project.cwd);
-      const cacheId = project.remoteKey ?? `wsl:${project.host}`;
-      set((s) => ({ remoteSessions: { ...s.remoteSessions, [remoteSessionCacheKey(cacheId, project.cwd, project.agentDir)]: remoteList.sessions as SessionItem[] } }));
-    }
+    // 删一行只改一行（见 pruneSessionRows）：不重新列举、不重读远端、
+    // 也不重扫任何项目的会话目录。
+    pruneSessionRows(set, [session.path]);
   },
   renameSession: async (session, name, project) => {
     const trimmed = name.replace(/[\r\n]+/g, " ").trim();
@@ -397,7 +393,7 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
   batchDelete: async (project) => {
     const selected = get().selectedSessions;
     if (selected.size === 0) return;
-    if (!confirm(`确定删除已选中的 ${selected.size} 个会话？\n此操作不可撤销。`)) return;
+    if (!(await askConfirm({ title: `确定删除已选中的 ${selected.size} 个会话？`, detail: "此操作不可撤销。", confirmLabel: "删除", danger: true }))) return;
     const paths = [...selected];
     try {
       const tabsNow = useTabsStore.getState().tabs;
@@ -426,17 +422,7 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
         const detail = errors.slice(0, 5).join("\n");
         alert(`删除完成：${ok} 个成功，${fail} 个失败${errors.length > 5 ? `（还有 ${errors.length - 5} 个省略）` : ""}\n\n${detail}`);
       }
-      if (ok > 0) {
-        await refreshProjectCachesForDeleted(paths, get, set);
-        await get().loadSessions(useTabsStore.getState().cwd);
-        await get().refreshProjects();
-      }
-      if (project) {
-        const target = projectTarget(project);
-        const remoteList = await window.api.session.listRemote(target, project.cwd);
-        const cacheId = project.remoteKey ?? (project.port === 0 ? `wsl:${project.host}` : buildRemoteKey(project.host, project.user, project.port, project.agentDir));
-        set((s) => ({ remoteSessions: { ...s.remoteSessions, [remoteSessionCacheKey(cacheId, project.cwd, project.agentDir)]: remoteList.sessions as SessionItem[] } }));
-      }
+      if (ok > 0) pruneSessionRows(set, paths);
     } catch (err) {
       alert(`批量删除出错：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -739,7 +725,7 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
   },
 
   deleteProject: async (project) => {
-    if (!confirm(`删除项目 ${project.label}？\n这不会删除实际文件夹。`)) return;
+    if (!(await askConfirm({ title: `删除项目 ${project.label}？`, detail: "这不会删除实际文件夹。", confirmLabel: "删除", danger: true }))) return;
     const ok = await window.api.project.delete(project.key);
     if (!ok) {
       alert("删除项目失败");
@@ -755,7 +741,7 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
 
   deleteServer: async (server) => {
     const n = server.projects.length;
-    if (!confirm(`删除服务器 ${server.label}？\n将移除 ${n} 个关联项目并关闭其已打开的标签。\n（不会删除服务器上的实际文件）`)) return;
+    if (!(await askConfirm({ title: `删除服务器 ${server.label}？`, detail: `将移除 ${n} 个关联项目并关闭其已打开的标签。\n（不会删除服务器上的实际文件）`, confirmLabel: "删除", danger: true }))) return;
     // Close every tab for this server (connection shell + pi sessions) so the
     // node's "connected" source disappears along with the record.
     const tabsNow = useTabsStore.getState().tabs;

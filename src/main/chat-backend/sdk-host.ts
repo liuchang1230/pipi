@@ -16,6 +16,8 @@
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { BrowserWindow } from "electron";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   closeTab,
   createTab,
@@ -33,6 +35,7 @@ import type { ExtensionUiRequest } from "../rpc-session";
 import { clearUiSurface } from "../extension-ui";
 import { debugLog } from "../debug-log";
 import { piEnv } from "../pi-env";
+import { emitTabEventObserved } from "../tab-events";
 
 interface PendingRequest {
   resolve: (r: { id?: string; command: string; success: boolean; data?: unknown; error?: string }) => void;
@@ -54,6 +57,7 @@ let nextRequestId = 1;
 let crashed = false;
 
 function forwardEvent(tabId: string, msg: Record<string, unknown>): void {
+  emitTabEventObserved(tabId, msg);
   for (const win of BrowserWindow.getAllWindows()) {
     win.webContents.send(`tab:rpc-event:${tabId}`, msg);
   }
@@ -237,6 +241,8 @@ export function openSdkSession(opts: CreateTabOptions & { id?: string; agentDir:
     agentDir: opts.agentDir,
     sessionPath: opts.sessionPath,
     continueRecent: opts.continueRecent,
+    // 员工会话：记忆机械注入（host 侧拼装 + 预算裁剪；缺失文件静默跳过）。
+    ...(opts.employeeAgentDirOverride ? { memoryContext: buildEmployeeMemoryContext(opts.employeeAgentDirOverride) } : {}),
     // Worker threads get their own env copy, so the approval policy travels
     // WITH each open and the worker applies it to its own process.env. (The
     // sub-agent model pin used to travel here too; it lives in pi's own
@@ -357,5 +363,46 @@ export function switchSdkToTerminal(id: string, agentDir: string): string | null
     } catch {
       return null;
     }
+  }
+}
+
+/** 员工记忆的机械注入内容：读员工 agentDir 的 memory/*.md，预算内拼装。
+ *  单文件 4KB、总 16KB（记忆膨胀不再无上限进每次上下文）；读不到 = 没有记忆，
+ *  返回 undefined（不注入空块）。快照语义：会话创建那一刻的记忆——员工本轮
+ *  的更新写进文件、下轮生效（与「会话是任务级」一致）。 */
+export function buildEmployeeMemoryContext(agentDir: string): string | undefined {
+  const MEMORY_SINGLE_FILE_CAP = 4_096;
+  const MEMORY_TOTAL_CAP = 16_384;
+  try {
+    const memoryDir = join(agentDir, "memory");
+    if (!existsSync(memoryDir)) return undefined;
+    const names = readdirSync(memoryDir).filter((n) => n.endsWith(".md")).sort();
+    if (names.length === 0) return undefined;
+    const parts: string[] = [];
+    let total = 0;
+    for (const name of names) {
+      let text: string;
+      try {
+        text = readFileSync(join(memoryDir, name), "utf8");
+      } catch {
+        continue;
+      }
+      if (text.length > MEMORY_SINGLE_FILE_CAP) {
+        text = `${text.slice(0, MEMORY_SINGLE_FILE_CAP)}\n…（超预算，已截断——请在下轮对话整理记忆）`;
+      }
+      if (total + text.length > MEMORY_TOTAL_CAP) {
+        parts.push(`（memory/${name} 与其余文件超出上下文预算，未注入）`);
+        break;
+      }
+      total += text.length;
+      parts.push(`### memory/${name}\n${text}`);
+    }
+    if (parts.length === 0) return undefined;
+    return [
+      "以下是你的持久记忆（机械注入，非本对话内容）。按记忆协议行事：延续既有结论，本轮新事实按协议写回。",
+      ...parts,
+    ].join("\n\n");
+  } catch {
+    return undefined;
   }
 }

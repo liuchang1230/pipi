@@ -258,3 +258,29 @@ describe("formatEntryTime", () => {
     void pad;
   });
 });
+
+describe("context_edit rows", () => {
+  const edit = (id: string, targetId: string, replacement: unknown): Record<string, unknown> => ({
+    id,
+    type: "context_edit",
+    parentId: null,
+    targetId,
+    replacement,
+  });
+
+  it("is bookkeeping in the default view but appears in 全部", () => {
+    const flat = flatFrom(entries(user("u1", "q"), edit("ce1", "u1", null), user("u2", "next")));
+    expect(applyVisibility(flat, "default", "", null).map((f) => f.node.entry.id)).toEqual(["u1", "u2"]);
+    expect(applyVisibility(flat, "all", "", null).map((f) => f.node.entry.id)).toEqual(["u1", "ce1", "u2"]);
+  });
+
+  it("is searchable by its target and effect", () => {
+    const flat = flatFrom(entries(user("u1", "q"), edit("ce1", "u1", null)));
+    const node = flat.find((f) => f.node.entry.id === "ce1")!;
+    expect(searchableText(node.node)).toContain("context edit");
+    expect(searchableText(node.node)).toContain("omitted");
+    expect(searchableText(node.node)).toContain("u1");
+    const replaced = flatFrom(entries(user("u1", "q"), edit("ce2", "u1", { content: "x" })));
+    expect(searchableText(replaced.find((f) => f.node.entry.id === "ce2")!.node)).toContain("replaced");
+  });
+});

@@ -41,6 +41,11 @@ declare module "@earendil-works/pi-coding-agent" {
     getLeafId(): string | null;
     getEntries(): Array<{ id: string; [k: string]: unknown }>;
     getTree(): Array<unknown>;
+    /** Session-tree label (pi 1.5.0 session-manager.d.ts:312). `undefined` clears. */
+    appendLabelChange(targetId: string, label: string | undefined): string;
+    /** Append a custom message entry that participates in LLM context
+     *  (session-manager.d.ts:280; `display:false` = hidden in TUI). */
+    appendCustomMessageEntry(customType: string, content: string | Array<unknown>, display: boolean, details?: unknown): string;
     buildSessionContext(): { messages: Array<unknown> };
   }
 

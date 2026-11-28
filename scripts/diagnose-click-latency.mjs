@@ -487,17 +487,43 @@ try {
   if (process.argv.includes("--remote")) {
     try {
       const logText = readFileSync(join(PROFILE, "pipi-debug.log"), "utf8");
-      const reads = logText.split("\n").filter((l) => l.includes("from-file tail OK") || l.includes("from-file FAILED"));
-      // 按标签分组才算得准：空白会话那次 `FAILED` 是设计内的回退路径（文件还没落盘），
-      // 不是重复读。要看的是**同一个标签**有没有成功读过两次。
-      const perTab = new Map();
-      for (const l of reads) {
-        const tab = /tab (\S+)/.exec(l)?.[1] ?? "?";
-        perTab.set(tab, [...(perTab.get(tab) ?? []), l.includes("tail OK") ? "OK" : "FAILED"]);
+      // 一次「读」= 一个 read-budget 计划周期（handler 每进一次就规划一次）。同一个周期里
+      // 可能落两行带 bytes 的日志（`transcript-ready notified` 是早读先上屏那条，
+      // `from-file tail OK` 是主路径结论那条）—— 它们是**同一次传输**，所以取 max，不能相加。
+      //
+      // 旧版只数 `from-file tail OK`：2026-11-04 真机抓到一次白读（窗口完整而 pi 多 1 条，
+      // 后台对账让渲染层再读 1.28MB，拿回同一份 108 条），那次打的是
+      // `complete but pi disagrees`，于是断言全绿 —— 盲区就在这里。现在按周期数读量，
+      // 任何一次真的传输都会被看见。
+      const perTab = new Map(); // tab -> [{bytes, failed}]
+      for (const l of logText.split("\n")) {
+        if (!l.includes("[transcript]")) continue;
+        const tab = /tab (\S+)/.exec(l)?.[1];
+        if (!tab) continue;
+        const cycles = perTab.get(tab) ?? [];
+        if (l.includes("read-budget channel=")) {
+          cycles.push({ bytes: 0, failed: false });
+        } else if (l.includes("transcript-ready notified") || l.includes("from-file tail OK") || l.includes("from-file FAILED")) {
+          if (cycles.length === 0) cycles.push({ bytes: 0, failed: false });
+          const cycle = cycles[cycles.length - 1];
+          if (l.includes("FAILED")) {
+            cycle.failed = true;
+          } else {
+            const bytes = Number(/bytes=(\d+)/.exec(l)?.[1] ?? 0);
+            cycle.bytes = Math.max(cycle.bytes, Number.isFinite(bytes) ? bytes : 0);
+          }
+        }
+        perTab.set(tab, cycles);
       }
-      const offenders = [...perTab].filter(([, v]) => v.filter((x) => x === "OK").length > 1);
-      console.log("\n=== 每个标签读了几次历史（同一标签 >1 次 OK 就是白读）:");
-      for (const [tab, v] of perTab) console.log(`   ${tab}: ${v.join(" / ")}`);
+      // 空白会话那次 FAILED 是设计内的回退（文件还没落盘），不是重复读：只有**真的传了
+      // 字节**的周期才算一次读，>1 就是白读。
+      const offenders = [...perTab].filter(([, v]) => v.filter((c) => c.bytes > 0).length > 1);
+      console.log("\n=== 每个标签读了几次历史（同一标签 >1 次**有字节的**读就是白读）:");
+      for (const [tab, v] of perTab) {
+        const shown = v.map((c, i) => `#${i + 1}${c.bytes > 0 ? ` ${c.bytes}B` : ""}${c.failed ? " FAILED" : ""}`).join(" / ");
+        const total = v.reduce((sum, c) => sum + c.bytes, 0);
+        console.log(`   ${tab}: ${shown}  → 合计 ${total}B`);
+      }
       console.log(offenders.length === 0 ? "   → 没有白读 ✓" : `   → 白读: ${offenders.map(([t]) => t).join(", ")}`);
     } catch (e) {
       console.log("\n=== 读日志失败:", String(e).slice(0, 80));

@@ -49,12 +49,14 @@ export interface PiModelInfo {
  * 与呈现层解释，不在这里重复建模。
  */
 export type PiEvent =
-  | { type: "rpc_reconnecting"; attempt?: number; maxAttempts?: number; delayMs?: number; detail?: string }
+  | { type: "rpc_reconnecting"; attempt?: number; maxAttempts?: number; delayMs?: number; detail?: string; reason?: string }
   | { type: "app_phase"; phase?: string }
   | {
       type: "state_ready";
       model?: PiModelInfo | null;
       thinkingLevel?: string | null;
+      /** 「思考」在这个模型上是否有**真档位**（见 thinkingSelectability）。缺省＝不知道，按旧行为给菜单。 */
+      thinkingSelectable?: boolean;
       sessionName?: string | null;
       steeringMode?: string;
       followUpMode?: string;
@@ -94,6 +96,29 @@ const asString = (v: unknown): string | undefined => (typeof v === "string" ? v 
 const asNumber = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
 const asBoolean = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
+/**
+ * 「思考」在这个模型上到底有没有真档位？
+ *
+ * 只回答两个**确知**的否定（其余一律 true，保持原来的菜单，不猜）：
+ *  - 不是推理模型（`reasoning: false`）→ 没有任何档位；
+ *  - 端点只接受开/关（`compat.supportsReasoningEffort === false` 且
+ *    `thinkingLevelMap.off` 显式为 `null`）→ 每一档发出去都是同一个请求体。
+ *
+ * 真机证据（2026-11-05）：`deepseek-v4-pro` 走自定义网关时只列出 `["high","max"]`，
+ * 而 pi 的 openai-completions 构造器在 `supportsReasoningEffort: false` 下只发
+ * `thinking: {type:"enabled"}`、**永不发** `reasoning_effort` ⇒ 两档请求逐字节相同；
+ * 又因 `off` 映射为 `null`，pi 的「关闭」分支也进不去 ⇒ 只能开。这时给一个菜单让人
+ * 选两档是假选择。
+ */
+function thinkingSelectability(model: PiPayload | undefined): boolean | undefined {
+  if (!model) return undefined;
+  if (model.reasoning === false) return false;
+  const compat = asRecord(model.compat);
+  const map = asRecord(model.thinkingLevelMap);
+  if (compat?.supportsReasoningEffort === false && map !== undefined && map.off === null) return false;
+  return true;
+}
+
 const asRecord = (v: unknown): PiPayload | undefined =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? (v as PiPayload) : undefined;
 const asStringArray = (v: unknown): string[] | undefined =>
@@ -124,6 +149,7 @@ export function decodePiEvent(raw: unknown): PiEvent | null {
         maxAttempts: asNumber(src.maxAttempts),
         delayMs: asNumber(src.delayMs),
         detail: asString(src.detail),
+        reason: asString(src.reason),
       });
     case "app_phase":
       return compact({ type, phase: asString(src.phase) });
@@ -135,6 +161,7 @@ export function decodePiEvent(raw: unknown): PiEvent | null {
           ? compact({ name: asString(model.name), id: asString(model.id), provider: asString(model.provider) })
           : null,
         thinkingLevel: asString(src.thinkingLevel) ?? null,
+        thinkingSelectable: thinkingSelectability(model),
         sessionName: asString(src.sessionName) ?? null,
         steeringMode: asString(src.steeringMode),
         followUpMode: asString(src.followUpMode),

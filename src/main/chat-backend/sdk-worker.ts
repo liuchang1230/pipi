@@ -123,6 +123,10 @@ interface OpenRequest {
   /** App-level approval policy for this worker's own process.env, applied by
    *  openTab (the pipi-approval-gate extension reads it there). */
   policyEnv?: Record<string, string>;
+  /** 员工会话（ADR 0033）：把员工 agentDir 的 memory/*.md 机械注入本轮上下文
+   *  （一条 display:false 的 custom_message——参与 LLM、不进转录显示）。
+   *  「会话开始先读记忆」从人设文本升级为系统保证：模型不用记得去读。 */
+  memoryContext?: string;
 }
 interface CmdRequest {
   kind: "cmd";
@@ -610,6 +614,19 @@ async function handleCommand(ts: TabSession, command: Record<string, unknown>): 
     }
     case "get_last_assistant_text":
       return success(id, "get_last_assistant_text", { text: session.getLastAssistantText() });
+    // 会话树标签（pi 的 label 条目；终端 /tree 里是 Shift+L）。上游 RPC 没有这个命令，
+    // 远端 / WSL 走 pipi-tree-nav.ts 里的 `/pipi-tree-label`（pi.setLabel）。
+    case "set_label": {
+      const entryId = command.entryId as string | undefined;
+      if (!entryId) return error(id, "set_label", "entryId is required");
+      const raw = typeof command.label === "string" ? command.label.trim() : "";
+      try {
+        session.sessionManager.appendLabelChange(entryId, raw || undefined);
+        return success(id, "set_label");
+      } catch (e) {
+        return error(id, "set_label", e instanceof Error ? e.message : String(e));
+      }
+    }
     case "set_session_name": {
       const name = (command.name as string).trim();
       if (!name) return error(id, "set_session_name", "Session name cannot be empty");
@@ -716,6 +733,16 @@ async function openTab(req: OpenRequest): Promise<void> {
       closing: false,
     };
     tabs.set(req.tabId, ts);
+    // 员工记忆机械加载：追加一条隐藏的 custom_message（参与 LLM 上下文，不进
+    // TUI/转录显示）。订阅已装好，排队重放的 prompt 在这条之后——记忆永远
+    // 在对话前。预算（单文件 4KB / 总 16KB）由 host 侧拼装时执行，这里只落盘。
+    if (req.memoryContext) {
+      try {
+        sessionManager.appendCustomMessageEntry("pipi-employee-memory", req.memoryContext, false);
+      } catch (e) {
+        console.error(`[sdk-worker] memory context append failed for ${req.tabId}:`, e instanceof Error ? e.message : String(e));
+      }
+    }
     const bindStartedAt = performance.now();
     // Fast path: install the event subscription synchronously (no extension
     // loading) and signal opened IMMEDIATELY so history renders while

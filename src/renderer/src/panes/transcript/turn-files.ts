@@ -16,8 +16,8 @@
  * 计数口径与工具卡自己的 `diffStat` 一致（同一份 `diff-utils`），所以 chip 上的数字
  * 与展开卡片里的 "+24 −8" 永远不会打架。
  */
-import { editsToDiff, isDiffish, parseEditArgs } from "../../components/diff-utils";
 import { diffStat } from "../../components/tool-summary";
+import { countContentLines, projectToolCall } from "../../components/tool-call";
 
 /** 结构化输入：工具块的显示字段（`ChatBlock` 的 tool 变体结构上就是它）。 */
 export interface ToolCallLike {
@@ -42,26 +42,10 @@ export interface TurnChanges {
   del: number;
 }
 
-const WRITE_TOOLS = new Set(["write", "write_file"]);
-const PATCH_TOOLS = new Set(["apply_patch", "patch"]);
 
-function parseJson(text: string | undefined): Record<string, unknown> | null {
-  if (!text) return null;
-  try {
-    const v: unknown = JSON.parse(text);
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** 行数：尾部那个换行不算一行（否则每个文件都多算 1）。 */
-export function countLines(text: string): number {
-  if (!text) return 0;
-  const lines = text.split("\n");
-  if (lines[lines.length - 1] === "") lines.pop();
-  return lines.length;
-}
+/** 行数：尾部那个换行不算一行（否则每个文件都多算 1）。**实现只有一份**，住在
+ *  `components/tool-call.ts`（`countContentLines`）—— 计数口径与工具卡同一个函数。 */
+export const countLines = countContentLines;
 
 /**
  * 把一段 unified diff 按文件切开。`diff --git a/x b/x` 优先；只有
@@ -105,43 +89,29 @@ ${diff}` : diff;
     if (!tool || tool.isError === true) continue;
     const name = tool.name ?? "";
 
-    if (name === "edit") {
-      const args = parseJson(tool.argsText);
-      const { path, edits } = parseEditArgs(args);
-      if (!path || edits.length === 0) continue;
-      const diff = editsToDiff(path, edits);
-      const stat = diffStat(diff);
-      if (stat) add(path, stat.adds, stat.dels, diff);
+    // 一次调用解析一次、路径口径与工具卡同源（`components/tool-call.ts`）。
+    // 改前这里自带一份 `path ?? filePath`，于是 `write` 带 `file_path` 时卡片有路径、
+    // 这个 chip 不计它 —— chip 上的数字与卡片里的 +N −N 会打架。
+    const call = projectToolCall({
+      name,
+      argsText: tool.argsText,
+      resultText: tool.resultText,
+      isError: tool.isError,
+    });
+
+    // 单文件改动（edit / write）：投影已经把路径、行数、diff 一起算好了。
+    if (call.change) {
+      add(call.change.path, call.change.add, call.change.del, call.change.diff);
       continue;
     }
 
-    if (WRITE_TOOLS.has(name)) {
-      const args = parseJson(tool.argsText);
-      const path = typeof args?.path === "string" ? args.path : typeof args?.filePath === "string" ? args.filePath : undefined;
-      const content = typeof args?.content === "string" ? args.content : undefined;
-      if (path && content !== undefined) {
-        // 旧内容未知：整份算新增（与计数口径一致，diff 里也只给 +）。
-        const added = content.split("\n").map((line) => `+${line}`).join("\n");
-        add(path, countLines(content), 0, `--- a/${path}\n+++ b/${path}\n${added}`);
-      }
-      continue;
-    }
-
-    if (PATCH_TOOLS.has(name)) {
-      const args = parseJson(tool.argsText);
-      const patch =
-        typeof args?.patch === "string" && isDiffish(args.patch)
-          ? args.patch
-          : tool.resultText && isDiffish(tool.resultText)
-            ? tool.resultText
-            : "";
-      if (!patch) continue;
-      const sections = splitFileDiffs(patch);
+    // 补丁是多文件：按文件头切开，一个补丁可能记到多个路径上。
+    if (call.preview?.kind === "patch-diff") {
+      const sections = splitFileDiffs(call.preview.diff);
       if (sections.length === 0) {
-        // 没有任何文件头（裸 hunk）：只能记到 args.path 名下，宁少不错。
-        const path = typeof args?.path === "string" ? args.path : "";
-        const stat = diffStat(patch);
-        if (path && stat) add(path, stat.adds, stat.dels);
+        // 没有任何文件头（裸 hunk）：只能记到目标路径名下，宁少不错。
+        const stat = diffStat(call.preview.diff);
+        if (call.path && stat) add(call.path, stat.adds, stat.dels);
         continue;
       }
       for (const section of sections) {

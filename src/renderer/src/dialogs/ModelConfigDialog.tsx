@@ -7,12 +7,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTabsStore } from "../stores/tabsStore";
 import { useSessionsStore } from "../stores/sessionsStore";
 import { useUiStore } from "../stores/uiStore";
+import { CapabilitiesDialog } from "./CapabilitiesDialog";
 import { formatTokens, specForModel } from "../../../shared/model-specs";
 import { MODEL_PRESETS, type ModelPreset } from "../../../shared/model-presets";
 import { SEARCH_PRESETS, type SearchPreset, type WebSearchStatus } from "../../../shared/search-presets";
 import type { ModelEditorSpec, PiApi, PiInputType, ProviderEditorConfig } from "../../../shared/model-config-types";
 import {
-  APPROVAL_POLICIES,
+  USER_SELECTABLE_POLICIES,
   APPROVAL_POLICY_LABELS,
   DEFAULT_APPROVAL_SETTINGS,
   MAX_APPROVAL_TIMEOUT_SECONDS,
@@ -151,6 +152,9 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   );
   // User-package mirror: also a global setting (does not depend on the target).
   const [packageMirror, setPackageMirror] = useState(false);
+  /** 能力体检：从聊天头搬来（2026-11-05）。它是**诊断**，低频；头部每个永久按钮
+   *  都该是动作，而不是「可能要看一眼」的信息。 */
+  const [capOpen, setCapOpen] = useState(false);
   /** 子代理工具面（ADR 0019 决策 3）：全局设置，要动的是本机 pi 的
    *  `subagents.disabledFeatures`，所以默认关、显式打开。 */
   const [trimSubagentTools, setTrimSubagentTools] = useState(false);
@@ -632,7 +636,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
               精简子代理工具面（省每请求的固定开销）
             </label>
             <span className="dialog-hint">
-把 app 用不到的 panes / schedules / lane-metadata 从 subagent 声明里删掉（省每请求约 8k 字符）；写本机 pi settings，新会话生效。终端里用 missions / 定时 run 的话别开。
+把 app 用不到的 panes / lane-metadata 从 subagent 声明里删掉，并关掉定时 run（scheduledRuns）；写 pi-subagents 自己的 extensions/subagent/config.json，新会话生效。终端里要用定时 run 的话别开（你手动打开过 scheduledRuns.enabled 时我们不会覆盖它）。
             </span>
           </div>
 
@@ -650,7 +654,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                   disabled={!approvalLoaded || busyAction !== null}
                   onChange={(e) => void handleApprovalPolicyChange(e.target.value as ApprovalPolicy)}
                 >
-                  {APPROVAL_POLICIES.map((p) => (
+                  {USER_SELECTABLE_POLICIES.map((p) => (
                     <option key={p} value={p}>
                       {APPROVAL_POLICY_LABELS[p]}
                     </option>
@@ -695,6 +699,29 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
             <span className="dialog-hint">
 版本取自本机（不追新）；只动远程 pi 包目录，凭据不过境；新开远程会话时生效。
             </span>
+          </div>
+
+          {/* 能力体检（ADR 0023）：回答「这个 agent 现在缺什么」。默认只列需要处理的
+              行；全部正常时只有一行摘要。低频诊断，所以从聊天头搬到这里。 */}
+          <div className={`dialog-section settings-panel${tab === "advanced" ? " active" : ""}`}>
+            <div className="dialog-action-row">
+              <div className="dialog-action-text">
+                <div className="dialog-action-title">能力体检</div>
+                <div className="dialog-hint">
+                  {activeTab
+                    ? "当前会话这个 agent 能做什么：运行时 / 工具面 / 技能 / 模型 / 联网。只列需要处理的项。"
+                    : "先打开一个会话：体检读的是那个会话所属运行环境的清单，没有会话就没有可体检的对象。"}
+                </div>
+              </div>
+              <button
+                className="btn"
+                disabled={!activeTab}
+                title={activeTab ? "打开能力体检" : "先打开一个会话"}
+                onClick={() => setCapOpen(true)}
+              >
+                打开
+              </button>
+            </div>
           </div>
 
           {/* 联网搜索（ADR 0018）：pi-web-access 随 app 确保安装，这里只负责默认
@@ -795,7 +822,7 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
               </label>
             </div>
             <label>
-              Base URL
+              Base URL <span className="dialog-hint">（OpenAI 兼容一般到 /v1；检索会同时试 /models 与 /v1/models）</span>
               <input className="dialog-input" value={modelBaseUrl} onChange={(e) => setModelBaseUrl(e.target.value)} placeholder="https://api.openai.com/v1" />
             </label>
             <div className="form-grid-2">
@@ -1121,6 +1148,9 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           >{editingModel ? "更新" : "保存"}</button>
         </div>
       </div>
+      {/* 能力体检是它自己的模态层：叠在设置之上。backdrop 点击落在它的遮罩上，
+          不会同时命中设置对话框的遮罩（target 不是 currentTarget）。 */}
+      {capOpen && activeTab && <CapabilitiesDialog tabId={activeTab} onClose={() => setCapOpen(false)} />}
     </div>
   );
 }

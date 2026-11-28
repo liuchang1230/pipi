@@ -485,7 +485,7 @@ const TabBar = memo(function TabBar({ visibleTabs, activeTab, onSelectTab, onClo
         </button>
       )}
       <button className="tab-remote" onClick={onShowModels} title="模型配置"><Icon name="robot" /></button>
-      <button className="tab-remote" onClick={onShowRemote} title="远程连接"><Icon name="globe" /></button>
+      <button className="tab-remote" onClick={onShowRemote} title="连接远程服务器（SSH）· 不是网络状态"><Icon name="globe" /></button>
     </div>
   );
 });

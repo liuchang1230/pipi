@@ -90,15 +90,49 @@ describe("session pages", () => {
     expect(page.bytesRead).toBe(covered);
   });
 
-  it("keeps a page inside its byte budget even while growing", async () => {
+  it("keeps a page inside its byte budget, and calls an entry unframeable only after a fresh page", async () => {
     const giant = JSON.stringify({ type: "message", id: "huge", parentId: "e0", message: { role: "toolResult", content: [{ type: "text", text: "z".repeat(80_000) }] } });
     const content = `${line({ type: "session", id: "s0" })}\n${line(msg(0))}\n${giant}\n${line(msg(2))}\n`;
-    const page = await createSessionPages(fakeSource(content)).tail("s.jsonl", { maxEntries: 10, maxBytes: 4_096, maxPageBytes: 20_000, hardMaxBytes: 400_000 });
+    const budget = { maxEntries: 10, maxBytes: 4_096, maxPageBytes: 20_000, hardMaxBytes: 400_000 };
+    const pages = createSessionPages(fakeSource(content));
+    const page = await pages.tail("s.jsonl", budget);
     // The budget is a transfer ceiling: at most the budget plus the one read that discovered
     // it was exhausted — never "budget plus a whole hardMaxBytes window".
     expect(page.bytesRead!).toBeLessThanOrEqual(20_000 + 4_096);
-    expect(page.degraded).toBe("window-too-large");
     expect(page.entries.length).toBeGreaterThan(0); // what was framed is kept
+    // Running out of PAGE bytes is not "unframeable": hand the cursor back so the next page
+    // (fresh budget) gets its own try. 80 KB > this page's 20 KB, so that try then says so.
+    expect(page.degraded).toBeUndefined();
+    expect(page.cursor).not.toBeNull();
+    const older = await pages.before("s.jsonl", page.cursor!, budget);
+    expect(older.degraded).toBe("window-too-large");
+    expect(older.cursor).toBeNull();
+  });
+
+  it("ends the page with a usable cursor when the next entry needs more than the page's own bytes", async () => {
+    // The real shape behind 「更早处无法继续分段读取」 on a 43MB session (docs/diagnosis/2026-11-03.md):
+    // page reads one window of small entries, the next window lands inside a single tool-result
+    // line, and growing to that line's start costs more than the page has left. That entry is
+    // far below hardMaxBytes and it frames fine on a FRESH page — so the page must end normally
+    // (cursor kept) instead of returning `window-too-large` + `cursor: null`, which disables
+    // 「加载更早」 for the rest of the session.
+    const giant = line({ type: "message", id: "big", parentId: "e7", message: { role: "toolResult", toolCallId: "call_00", toolName: "read", content: [{ type: "text", text: "z".repeat(3_000) }] } });
+    const before = Array.from({ length: 8 }, (_, i) => line(msg(i))).join("\n"); // ~680 B, older
+    const after = [line(msg(8)), line(msg(9))].join("\n"); // ~180 B, newer
+    const content = `${before}\n${giant}\n${after}\n`;
+    const budget = { maxEntries: 10, maxBytes: 1_000, maxPageBytes: 4_000, hardMaxBytes: 10_667 };
+    const pages = createSessionPages(fakeSource(content));
+
+    const page = await pages.tail("s.jsonl", budget);
+    expect(page.entries.map((e) => e.id)).toEqual(["e8", "e9"]);
+    expect(page.degraded).toBeUndefined();
+    expect(page.cursor!.byteOffset).toBe(Buffer.byteLength(`${before}\n${giant}\n`, "utf8"));
+    expect(page.eof).toBe(false);
+
+    // The next page reads the very entry the degraded page said was unreachable.
+    const older = await pages.before("s.jsonl", page.cursor!, budget);
+    expect(older.degraded).toBeUndefined();
+    expect(older.entries.map((e) => e.id)).toContain("big");
   });
 
   it("reads the whole file in one `all` call, uncapped and complete", async () => {
@@ -194,13 +228,20 @@ describe("session pages", () => {
     // dropping a valid page would show an empty tree with a "too large" note.
     const smalls = Array.from({ length: 10 }, (_, i) => line(msg(i))).join("\n");
     const huge = JSON.stringify({ type: "message", id: "huge", parentId: null, message: { role: "toolResult", content: [{ type: "text", text: "x".repeat(200_000) }] } });
-    const source = fakeSource(`${huge}\n${smalls}\n`);
-    const page = await createSessionPages(source).tail("s.jsonl", { maxEntries: 20, maxBytes: 4096, maxPageBytes: 8192, hardMaxBytes: 8192 });
+    const pages = createSessionPages(fakeSource(`${huge}\n${smalls}\n`));
+    const budget = { maxEntries: 20, maxBytes: 4096, maxPageBytes: 8192, hardMaxBytes: 8192 };
+    const page = await pages.tail("s.jsonl", budget);
     expect(page.entries.map((e) => e.id)).toEqual(["e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9"]);
-    expect(page.degraded).toBe("window-too-large");
-    // No cursor: paging stops here instead of offering a boundary it cannot compute.
-    expect(page.cursor).toBeNull();
     expect(page.eof).toBe(false);
+    // This page ran out of ITS bytes, so it hands back a boundary it really computed…
+    expect(page.degraded).toBeUndefined();
+    expect(page.cursor).not.toBeNull();
+    // …and the fresh page that tries that boundary finds 200 KB does not fit a page at all:
+    // no cursor, because repeating the request would loop and older bytes are unreachable.
+    const older = await pages.before("s.jsonl", page.cursor!, budget);
+    expect(older.degraded).toBe("window-too-large");
+    expect(older.cursor).toBeNull();
+    expect(older.eof).toBe(false);
   });
 
   it("stops instead of splicing across a short read (file rewritten under us)", async () => {

@@ -23,6 +23,9 @@ import { parseWslDistroList, type WslDistro } from "./wsl";
 import { wslInnerCommand } from "./wsl-shell";
 import { themeEnv } from "./theme-sync";
 import { TERMINAL_THEMES, type ThemeMode } from "../shared/terminal-theme";
+// TabSpawnOpts / RemoteOpts / WslOpts 住 shared/tab-spawn.ts（2026-11-28 上移：
+// 两个 tsconfig 都编译它，渲染层与 main 共享同一份形状）。
+import type { RemoteOpts, TabSpawnOpts, WslOpts } from "../shared/tab-spawn";
 
 /**
  * App-owned theme mode. The renderer reports it via `theme:set-mode`;
@@ -280,6 +283,23 @@ export function setTabTitle(id: string, title: string): boolean {
   // file watcher vs session-list sync) produced a title, and when.
   debugLog("title", `tab ${id} ${JSON.stringify(t.title)} -> ${JSON.stringify(title)}`);
   t.title = title;
+  emitTabsChanged();
+  return true;
+}
+
+/**
+ * The chat tab's pi switched to ANOTHER session file (fork / clone / new_session):
+ * follow it. `linkTabSession` deliberately never repoints a linked tab, which left
+ * the tab — and the sidebar's "this is the open session" highlight — on the OLD
+ * file after a fork (user 2026-11-11: 「fork 之后不知道哪个是新的，哪个是旧的」).
+ * Only the renderer's explicit "the session changed" path calls this.
+ */
+export function repointTabSession(id: string, sessionPath: string): boolean {
+  const t = tabs.get(id);
+  if (!t || !sessionPath || t.sessionPath === sessionPath) return false;
+  debugLog("tabs", `tab ${id} session repointed -> ${sessionPath}`);
+  t.sessionPath = sessionPath;
+  setSessionWatcher(t);
   emitTabsChanged();
   return true;
 }
@@ -685,10 +705,8 @@ export async function listWslDistros(): Promise<WslDistro[]> {
 }
 
 
-export interface WslOpts {
-  distro: string;
-  path?: string; // Linux path, default ~
-}
+// WslOpts 定义上移到 shared/tab-spawn.ts（2026-11-28）；这里从那里 import 并在
+// 下方原 RemoteOpts 处再导出，main 侧既有 import 不动。
 
 export interface TabInfo {
   id: string;
@@ -734,33 +752,29 @@ let nextId = 1;
 const tabs = new Map<string, TabInfo>();
 let activeId: string | null = null;
 
-export interface CreateTabOptions {
-  cwd: string;
-  sessionPath?: string; // resume a specific session file
-  continueRecent?: boolean; // when true, pi -c (continue most recent)
-  remote?: RemoteOpts; // SSH into a remote server instead of local pi
-  wsl?: WslOpts; // WSL distro direct connection (no SSH)
-  title?: string;
+/**
+ * 开 tab 的内部形状：wire 形状（`TabSpawnOpts`，`src/shared/tab-spawn.ts`）去掉
+ * `employeeId`（渲染层只报员工 id，main 在 tab:create 里解析成 agentDir 覆盖），
+ * 加上 main 内部才许传的字段。类型边界由 tab-spawn.test.ts 钉住。
+ */
+export type CreateTabOptions = Omit<TabSpawnOpts, "employeeId"> & {
   themeMode?: ThemeMode; // per-tab override; default = app theme mode
   /** Explicit tab id (RPC→pty fallback keeps its identity across the switch). */
   id?: string;
+  /** 员工会话（ADR 0033）：pi 用哪个 agentDir 跑。wire 形态——本机是宿主绝对
+   *  路径（走 spawn env），WSL/远程是已 sanitize 的 `~/.pi/agent/…`（走命令内
+   *  export）。由 tab:create 从员工实体解析，渲染层不传别的形态。 */
+  employeeAgentDirOverride?: string;
   /** Spawn size (default 80x24); used by in-place restarts to keep the pty
    *  aligned with the renderer without waiting for a resize event. */
   cols?: number;
   rows?: number;
-}
+};
 
-export interface RemoteOpts {
-  host: string;
-  user: string;
-  port?: number; // default 22
-  path?: string; // remote working dir (default: home)
-  password?: string;
-  startPi?: boolean;
-  /** Remote pi data dir override (default: ~/.pi/agent). Lets multiple
-   *  colleagues sharing one SSH account keep isolated sessions/models. */
-  agentDir?: string;
-}
+// RemoteOpts / WslOpts 定义上移到 shared/tab-spawn.ts（2026-11-28，渲染层不再手
+ // 抄）；这里再导出，main 侧既有 import（rpc-session / sdk-host / diff-session /
+ // target-fs …）不动。
+export type { RemoteOpts, WslOpts };
 
 /**
  * Validate a user-supplied remote agentDir. Only `~`-prefixed or absolute
@@ -796,9 +810,10 @@ export function remoteAgentDir(remote: Pick<RemoteOpts, "agentDir">, homeDir: st
   return posix.join(homeDir, ".pi", "agent");
 }
 
-export function buildRemoteKey(remote: Pick<RemoteOpts, "host" | "user" | "port" | "agentDir">): string {
-  return `${remote.user}@${remote.host}:${remote.port ?? 22}${remote.agentDir ? `[${remote.agentDir}]` : ""}`;
-}
+/** 远程身份键（可读形态）的唯一实现在 shared/remote-key.ts（2026-11-28，架构
+ *  评审候选 F）；main 侧既有 import 不动。 */
+import { buildRemoteKey } from "../shared/remote-key";
+export { buildRemoteKey };
 
 /** Pick a local interactive shell: pwsh → powershell → cmd. */
 function resolveShellBin(): { file: string; args: string[] } {
@@ -1079,6 +1094,9 @@ export function createTab(opts: CreateTabOptions): string {
       env: {
         ...process.env,
         ...piEnv(),
+        // 员工会话：agentDir 覆盖与 persona 同源（tab:create 解析），本机 pi 进程
+        // 经环境变量拿隔离目录（ADR 0033）。
+        ...(opts.employeeAgentDirOverride ? { PI_CODING_AGENT_DIR: opts.employeeAgentDirOverride } : {}),
         TERM: "xterm-256color",
         COLORTERM: "truecolor",
         ...themeEnv(mode),
@@ -1400,8 +1418,11 @@ function createWslTab(id: string, opts: CreateTabOptions): string {
   const mode = opts.themeMode ?? currentThemeMode;
   const modeEnv =
     `export TERM=xterm-256color COLORTERM=truecolor COLORFGBG="${TERMINAL_THEMES[mode].colorfgbg}";`;
-
-  // pi runs INSIDE the distro, so a session path must be a Linux path, not a
+  // 员工会话（ADR 0033）：agentDir 覆盖在 bash -ic 内 export，远程 .bashrc
+  // 压不掉它（与 agentDirEnv 同一先例）；目录已过 sanitize 白名单，内插安全。
+  const employeeDirEnv = opts.employeeAgentDirOverride
+    ? `export PI_CODING_AGENT_DIR=${opts.employeeAgentDirOverride}; `
+    : "";
   // \\wsl$\\ UNC path (the sidebar hands us UNC paths for WSL sessions).
   const linuxSessionPath = opts.sessionPath
     ? wslSessionToLinux(w.distro, opts.sessionPath)
@@ -1421,7 +1442,7 @@ function createWslTab(id: string, opts: CreateTabOptions): string {
   const wslArgs = [
     "-d", w.distro,
     "--exec", "/bin/bash", "-ic",
-    wslInnerCommand(`cd ${cdArg(wslPath)} && ${modeEnv} ${inner}`),
+    wslInnerCommand(`cd ${cdArg(wslPath)} && ${modeEnv}${employeeDirEnv} ${inner}`),
   ];
 
   const sessionBase = sessionLabelFor(opts, opts.sessionPath)

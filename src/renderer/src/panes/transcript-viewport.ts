@@ -219,6 +219,8 @@ export type ViewportEvent =
   | { type: "请求更早"; total: number }
   /** 滚轮/触摸板往上滚了一次（阈值由视口判断，JSX 不做布局读）。 */
   | { type: "读者上滚"; total: number }
+  /** 读者发了一条消息：明确要看最新（恢复跟随 + 跳底）。 */
+  | { type: "读者发送" }
   /** 滚动完成后检查是否回到实际底部；测量仍归 adapter 所有。 */
   | { type: "滚动已到" }
   /** 空闲切片到点（pane 的 requestIdleCallback 回调）。 */
@@ -353,6 +355,22 @@ export function step(state: ViewportState, event: ViewportEvent, adapter: Viewpo
       const mounted = clampMount(state.mount, event.total).mounted;
       if (event.total - mounted <= 0) return { state, effects: [] };
       return revealEarlier(state, m, event.total);
+    }
+
+    case "读者发送": {
+      // 发送 = 「我要看最新」的最强信号（ChatGPT / Claude / Slack 同一规矩）。
+      // 以前这里什么都不做：跟随一旦被暂停（哪怕只是贴底时触摸板往上蹭了 2px），
+      // 发出去的问题和流式回答都长在视口下方，读者停在旧内容上 —— 用户看到的是
+      // 「输入后页面跳回之前的对话位置」。真机日志（2026-11-05–11，89 次发送）里
+      // 20 次发送时跟随处于暂停，其中大多数暂停发生在离底 0–13px；之后用户得自己滚到底。
+      // 加载更早的锚点作废：读者已经不在历史里了。
+      const m = adapter.measure();
+      adapter.setScrollTop(m.scrollHeight);
+      return settled(
+        state,
+        { followPaused: false, jump: { owing: false }, reveal: { anchor: null, locked: false }, pinnedHeight: m.scrollHeight, repin: true },
+        state.repin ? [] : [{ type: "请求补钉" }],
+      );
     }
 
     case "空闲切片到点": {

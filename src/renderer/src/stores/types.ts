@@ -51,6 +51,8 @@ export interface SessionItem {
   messageCount: number;
   firstMessage: string;
   name: string | null;
+  /** fork / clone 出来的会话：来源会话文件路径（侧栏据此画「分支」角标）。 */
+  parentSession?: string;
 }
 
 export interface ProjectListItem {

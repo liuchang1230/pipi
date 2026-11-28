@@ -35,6 +35,10 @@ export interface DockSelection {
   canNavigate: boolean;
   editPath: string | null;
   canRollback: boolean;
+  /** 这个节点现有的标签（pi 的 label 条目）。 */
+  label?: string;
+  /** 节点 id（换行判据）。 */
+  id?: string;
 }
 
 export interface TreeDockProps {
@@ -49,6 +53,8 @@ export interface TreeDockProps {
   onNavigate: () => void;
   onRollback: () => void;
   onFork: () => void;
+  /** 保存标签；`undefined` = 清除。 */
+  onEditLabel: (label: string | undefined) => void;
   onChoose: (choice: SummaryChoice) => void;
   onCustomInstr: (text: string) => void;
   onBackToIdle: () => void;
@@ -145,8 +151,40 @@ function DockPrompt({ req, onAnswer }: { req: UiRequest; onAnswer: (payload: Rec
   return null;
 }
 
+/** 操作栏里的就地标签编辑（同 pi 终端 /tree 的 Shift+L）：Enter 保存、Esc 取消、留空保存 = 清除。 */
+function LabelEditor({ initial, onSave, onCancel }: { initial: string; onSave: (label: string | undefined) => void; onCancel: () => void }) {
+  const [text, setText] = useState(initial);
+  const commit = () => onSave(text.trim() || undefined);
+  return (
+    <div className="tree-dock-step tree-label-editor">
+      <input
+        className="dialog-input ui-input"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Enter") { e.preventDefault(); commit(); }
+          else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onCancel(); }
+        }}
+        placeholder="标签名，例如：方案A / 改动前 / 可用版本（留空保存 = 清除）"
+        maxLength={60}
+        autoFocus
+      />
+      <div className="tree-dock-actions">
+        <button className="btn btn-primary" onClick={commit}>保存标签</button>
+        {initial && <button className="btn" onClick={() => onSave(undefined)}>清除标签</button>}
+        <button className="btn" onClick={onCancel}>取消</button>
+      </div>
+    </div>
+  );
+}
+
 export function TreeDock(props: TreeDockProps) {
   const { phase, selection, navigating, prompt, customInstr, rollingBack } = props;
+  const [labelEditing, setLabelEditing] = useState(false);
+  // 换了一行就收起编辑器：标签属于「那一行」，不能带着草稿落到另一行上。
+  const selectionKey = selection?.id ?? "";
+  useEffect(() => setLabelEditing(false), [selectionKey]);
   const elapsed = useElapsedSeconds(phase === "navigating" && navigating ? navigating.startedAt : null);
 
   // 行操作在「等你选摘要 / 写提示词」这两相里让位（那一相的按钮才是问题本身）；
@@ -217,8 +255,20 @@ export function TreeDock(props: TreeDockProps) {
 
       {phase === "idle" && selection && (
         <div className="tree-dock-step tree-dock-preview">
+          {selection.label && <span className="tree-branch-tag tree-dock-label">[{selection.label}]</span>}
           <div className="tree-detail-text">{selection.text || "（无内容）"}</div>
         </div>
+      )}
+
+      {phase === "idle" && selection && labelEditing && (
+        <LabelEditor
+          initial={selection.label ?? ""}
+          onSave={(label) => {
+            setLabelEditing(false);
+            props.onEditLabel(label);
+          }}
+          onCancel={() => setLabelEditing(false)}
+        />
       )}
 
       {selection && showRowActions && (
@@ -236,8 +286,18 @@ export function TreeDock(props: TreeDockProps) {
             </button>
           )}
           {selection.isUserMsg && (
-            <button className="btn" onClick={props.onFork} disabled={!selection.canNavigate}>
-              从这里继续（新分支）
+            <button
+              className="btn"
+              onClick={props.onFork}
+              disabled={!selection.canNavigate}
+              title="复制这条消息之前的对话到一个新会话（原会话不变），并把这条消息放进输入框，改完再发"
+            >
+              从这里分支（新会话）
+            </button>
+          )}
+          {phase === "idle" && !labelEditing && (
+            <button className="btn" onClick={() => setLabelEditing(true)} title="给这个节点起个名字，之后可用顶部「标签」筛选快速找到（同终端 /tree 的 Shift+L）">
+              {selection.label ? "改标签" : "打标签"}
             </button>
           )}
         </div>

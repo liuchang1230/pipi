@@ -19,8 +19,44 @@ describe("decodePiEvent · 宽容解码", () => {
     expect(decodePiEvent({ type: "state_ready", thinkingLevel: null, model: { id: "m1" } })).toEqual({
       type: "state_ready",
       thinkingLevel: null,
+      // 模型对象读不出 compat/thinkingLevelMap ⇒ 不知道有没有真档位 ⇒ 保持旧行为（给菜单）。
+      thinkingSelectable: true,
       sessionName: null,
       model: { id: "m1" },
+    });
+  });
+
+  it("思考有没有真档位：只判两个确知的否定，其余一律 true（不猜）", () => {
+    const selectableOf = (model: Record<string, unknown>) => {
+      const ev = decodePiEvent({ type: "state_ready", model }) as { thinkingSelectable?: boolean } | null;
+      return ev?.thinkingSelectable;
+    };
+    // 不是推理模型 → 没有档位
+    expect(selectableOf({ id: "m", reasoning: false })).toBe(false);
+    // 端点只会开/关（deepseek 网关的实测形状）：两个档位发出去是同一个请求
+    expect(
+      selectableOf({
+        id: "m",
+        reasoning: true,
+        compat: { supportsReasoningEffort: false },
+        thinkingLevelMap: { off: null, low: null, high: "high", max: "max" },
+      }),
+    ).toBe(false);
+    // 能发 reasoning_effort → 真档位（哪怕 off 也是 null）
+    expect(
+      selectableOf({ id: "m", reasoning: true, compat: { supportsReasoningEffort: true }, thinkingLevelMap: { off: null, high: "high" } }),
+    ).toBe(true);
+    // 能关（off 有映射）→ 至少开/关是真的，档位交给菜单
+    expect(
+      selectableOf({ id: "m", reasoning: true, compat: { supportsReasoningEffort: false }, thinkingLevelMap: { off: "none" } }),
+    ).toBe(true);
+    // 字段缺失（老版本 pi / 别的 provider）→ 不知道 → 保持旧行为
+    expect(selectableOf({ id: "m" })).toBe(true);
+    expect(decodePiEvent({ type: "state_ready", thinkingLevel: null })).toEqual({
+      type: "state_ready",
+      thinkingLevel: null,
+      sessionName: null,
+      model: null,
     });
   });
 

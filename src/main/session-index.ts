@@ -32,18 +32,32 @@
  * different transport, not this seam.)
  */
 import { existsSync } from "node:fs";
-import { readdir, stat, readFile } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { encodeCwd, parseSessionTextAsync, type SessionEntry } from "./session-list";
+import {
+  createSessionParse,
+  encodeCwd,
+  feedSessionBytes,
+  sessionParseEntry,
+  type SessionEntry,
+  type SessionParse,
+} from "./session-list";
 
 const POLL_INTERVAL_MS = 4000;
+/** 增量读的切片：一次 `await` 覆盖 1MB（与 `parseSessionTextAsync` 的协作粒度同量级）。 */
+const INCREMENTAL_CHUNK_BYTES = 1 << 20;
 /** session:list / activation payload serve from cache when fresher than this. */
 const CACHE_TTL_MS = 8000;
 
 /** Which session "world" a cwd belongs to. WSL sessions are plain files under
  *  \\wsl$\<distro>\…, readable with the same fs calls as the local disk. */
-export type SessionTarget = { kind: "local" } | { kind: "wsl"; distro: string };
+export type SessionTarget = { kind: "local"; agentDir?: string } | { kind: "wsl"; distro: string; agentDir?: string };
+
+/** 一个隔离 agentDir 的本地会话世界（员工，ADR 0033）；agentDir 必须是绝对路径。 */
+export function localAgentDirTarget(agentDir: string): SessionTarget {
+  return { kind: "local", agentDir };
+}
 
 export function localTarget(): SessionTarget {
   return { kind: "local" };
@@ -53,10 +67,22 @@ export function wslTarget(distro: string): SessionTarget {
   return { kind: "wsl", distro };
 }
 
+/** 一个隔离 agentDir 的 WSL 会话世界（员工）：发行版内的绝对/~/ 路径。 */
+export function wslAgentDirTarget(distro: string, agentDir: string): SessionTarget {
+  return { kind: "wsl", distro, agentDir };
+}
+
 /** Stable cache key component for a target (root-aware, mirrors the lazy
  *  tree's `${root}\u0000${relDir}` key so two distros never collide). */
 export function targetKey(target: SessionTarget): string {
-  return target.kind === "local" ? "local" : `wsl\u0000${target.distro}`;
+  if (target.kind === "wsl") {
+    return target.agentDir
+      ? `wsl\u0000${target.distro}\u0000${target.agentDir}`
+      : `wsl\u0000${target.distro}`;
+  }
+  // 员工 agentDir 的世界用独立前缀：不受宿主 agentDir 迁移（setAgentDir）影响，
+  // 也永不与宿主的 "local\u0000" 键相撞。
+  return target.agentDir ? `agentdir\u0000${target.agentDir}` : "local";
 }
 
 const LOCAL_KEY_PREFIX = "local\u0000";
@@ -89,6 +115,8 @@ export class SessionIndex {
   private listeners = new Map<string, Set<SessionListener>>();
   private anyListeners = new Set<AnyChangeListener>();
   private inflight = new Map<string, Promise<SessionEntry[]>>();
+  /** 每个会话文件的追加解析状态（键＝文件路径）。见 `parseIncrementally`。 */
+  private parses = new Map<string, SessionParse>();
   private pollTimer: NodeJS.Timeout | null = null;
   private polledCwd: string | null = null;
   private polledTarget: SessionTarget = { kind: "local" };
@@ -101,6 +129,9 @@ export class SessionIndex {
   setAgentDir(agentDir: string): void {
     if (this.agentDir === agentDir) return;
     this.agentDir = agentDir;
+    // Parse states are keyed by FILE path, so every one of them is suspect when the
+    // agent dir moves (the old files are no longer the ones we list). Startup-only call.
+    this.parses.clear();
     // Only local snapshots depend on agentDir; WSL caches are per-distro.
     for (const key of [...this.snapshots.keys()]) {
       if (!key.startsWith(LOCAL_KEY_PREFIX)) continue;
@@ -207,13 +238,7 @@ export class SessionIndex {
         next.push(cachedEntry);
         continue;
       }
-      let parsed: SessionEntry | null = null;
-      try {
-        const content = await readFile(f.path, "utf8");
-        parsed = await parseSessionTextAsync(content, f.path, { mtime: f.mtime, size: f.size });
-      } catch {
-        parsed = null;
-      }
+      const parsed = await this.parseIncrementally(f);
       // Parse failure (file transiently locked mid-write): keep the previous
       // entry instead of dropping the session from the sidebar for one poll.
       next.push(parsed ?? cachedEntry ?? {
@@ -225,6 +250,13 @@ export class SessionIndex {
         firstMessage: "",
         name: null,
       });
+    }
+    // 这份目录里已经不在的快照不复存在：它们的解析状态一并丢掉（否则换项目/删会话时
+    // 这条 Map 会随浏览过的目录数量一直长下去）。只清本目录下的，别的 cwd 的状态留着——
+    // 交替刷新两个项目时不该各自付一次整份读。
+    const alive = new Set(snap.map((x) => x.path));
+    for (const path of [...this.parses.keys()]) {
+      if (path.startsWith(dir) && !alive.has(path)) this.parses.delete(path);
     }
     next.sort((a, b) => b.mtime - a.mtime);
     const oldList = this.lists.get(key);
@@ -243,42 +275,54 @@ export class SessionIndex {
     this.listeners.delete(key);
   }
 
-  /** Forget a session FILE's cache so the next session:list re-scans
-   *  (deleted/renamed sessions must not resurrect from the cache). Accepts
-   *  both local paths and \wsl$ UNC paths - the owning target is derived
-   *  from the path prefix; the owning cwd is found by matching the encoded
-   *  dir segment ("sessions/<enc>") against cached keys via encodeCwd.
-   *  (Decoding the segment would be lossy: Windows drive-letter decoding is
-   *  not an inverse of encodeCwd.) */
-  invalidateFile(filePath: string): void {
-    const normalized = filePath.replace(/\\/g, "/");
-    const segments = normalized.split("/");
-    const sessionsIdx = segments.lastIndexOf("sessions");
-    if (sessionsIdx < 0 || sessionsIdx + 1 >= segments.length) return;
-    const encoded = segments[sessionsIdx + 1];
-    const wslMatch = normalized.match(/^\/\/wsl\$\/([^/]+)/i);
+  /** Remove ONE deleted file from the caches; every other session in that
+   *  directory stays warm.
+   *
+   *  铁律是「已删的会话不得从缓存里复活」，而旧实现用整目录丢弃来实现它 —— 删一行
+   *  的代价是让该 cwd 的整份列表与解析状态作废（远程更贵：会话集合一变，main 把
+   *  `hydratedCount` 归零，于是所有行重新水合）。
+   *
+   *  归属靠**目录**判断，不靠解析缓存键：缓存里那一行自己的路径说明了它属于哪个目录
+   *  （本地 `D:/…/sessions/<enc>/`、WSL `\wsl$\<distro>\…`、测试里的假根），
+   *  所以 `dirname(entry) === dirname(file)` 是唯一需要的比较。这也顺手避开了
+   *  「从 enc 反推 cwd 有损」那个坑（前实现在这里绕了一大圈）。
+   */
+  dropFile(filePath: string): void {
+    /** 三种写法都出现过（反斜杠 / 正斜杠 / UNC），比较前统一。 */
+    const norm = (p: string) => p.replace(/\\/g, "/");
+    const target = norm(filePath);
+    const cut = target.lastIndexOf("/");
+    if (cut <= 0) return;
+    const dir = target.slice(0, cut);
     for (const key of [...this.lists.keys()]) {
-      const parsed = this.parseKey(key);
-      if (!parsed) continue;
-      if (wslMatch) {
-        if (parsed.target.kind !== "wsl" || parsed.target.distro !== wslMatch[1]) continue;
-      } else if (parsed.target.kind !== "local") {
-        continue;
-      }
-      if (encodeCwd(parsed.cwd) !== encoded) continue;
-      this.remove(parsed.target, parsed.cwd);
+      const list = this.lists.get(key) ?? [];
+      const snap = this.snapshots.get(key) ?? [];
+      // 目录归属以**缓存里那份快照**为准：列表可能在别处已经被清空过。
+      const owns = [...list, ...snap].some((e) => norm(e.path).startsWith(`${dir}/`));
+      if (!owns) continue;
+      this.lists.set(key, list.filter((e) => norm(e.path) !== target));
+      this.snapshots.set(key, snap.filter((e) => norm(e.path) !== target));
     }
+    this.parses.delete(filePath);
   }
 
   /** Split a cache key back into its target + cwd (the inverse of keyFor;
    *  \u0000 never occurs in distro names or cwds). */
   private parseKey(key: string): { target: SessionTarget; cwd: string } | null {
     if (key.startsWith("local\u0000")) return { target: localTarget(), cwd: key.slice(6) };
-    if (key.startsWith("wsl\u0000")) {
-      const rest = key.slice(4);
+    if (key.startsWith("agentdir\u0000")) {
+      const rest = key.slice("agentdir\u0000".length);
       const i = rest.indexOf("\u0000");
       if (i < 0) return null;
-      return { target: wslTarget(rest.slice(0, i)), cwd: rest.slice(i + 1) };
+      return { target: localAgentDirTarget(rest.slice(0, i)), cwd: rest.slice(i + 1) };
+    }
+    if (key.startsWith("wsl\u0000")) {
+      const parts = key.slice(4).split("\u0000");
+      if (parts.length < 2) return null;
+      const [distro, second, ...restParts] = parts;
+      // 无 agentDir 的键是 (distro, cwd)；带 agentDir 的键是 (distro, agentDir, cwd)。
+      if (restParts.length === 0) return { target: wslTarget(distro!), cwd: second! };
+      return { target: wslAgentDirTarget(distro!, second!), cwd: restParts.join("\u0000") };
     }
     return null;
   }
@@ -329,6 +373,60 @@ export class SessionIndex {
     return { target: this.polledTarget, cwd: this.polledCwd };
   }
 
+  /**
+   * 一个「变了」的文件：只读上次停下之后新追加的字节。
+   *
+   * 改前这里每 4s 做一次 `readFile(整份)` + `parseSessionTextAsync(整份)`：实测 8.2ms/MB
+   * （13.8MB 会话 112.8ms/次，63MB 约 500ms/次），而正在跑的会话文件**每 4s 变一次** ——
+   * 这是一条常开的、随会话长度线性增长的账，落在同时服务终端流与全部 IPC 的主进程上。
+   * 会话 JSONL 是 append-only，所以新事实只在那几行里。
+   *
+   * **权威性不变**：状态读过这个文件的每一个字节、按顺序读过一次（见 `SessionParse`），
+   * 它不是窗口读者。三条兜底都不隐悔：
+   *  - 没有状态（第一次看到这个文件 / 状态被 prune）→ 从头读（与改前等价）；
+   *  - `size < consumedBytes`（文件变短：截断或被替换）→ 从头读；
+   *  - `broken`（一行超过 `MAX_PENDING_LINE_BYTES`）→ 从头读。
+   *
+   * 短读（读到一半文件没了/被替换）时：entry 照旧返回（它是已读前缀的诚实结论），
+   * 但状态丢掉 —— 否则下一次会从「我们其实没读过」的偏移继续。
+   */
+  private async parseIncrementally(f: DirSnapshotEntry): Promise<SessionEntry | null> {
+    let state = this.parses.get(f.path);
+    if (!state || state.broken || f.size < state.consumedBytes) {
+      state = createSessionParse();
+    }
+    try {
+      if (state.consumedBytes < f.size) {
+        const fh = await open(f.path, "r");
+        try {
+          let pos = state.consumedBytes;
+          while (pos < f.size) {
+            const want = Math.min(INCREMENTAL_CHUNK_BYTES, f.size - pos);
+            const buf = Buffer.allocUnsafe(want);
+            const { bytesRead } = await fh.read(buf, 0, want, pos);
+            if (bytesRead <= 0) break;
+            feedSessionBytes(state, buf.subarray(0, bytesRead));
+            pos += bytesRead;
+            // 协作式让出，只在**还有下一块**时让：一次读完之后再等一个
+            // `setImmediate` 是纯延迟（而且 fake-timer 的测试会因此挂住 —— 改前的
+            // `parseSessionTextAsync` 也是「小于 400 行不 yield」，同一性质）。
+            if (pos < f.size) await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+        } finally {
+          await fh.close();
+        }
+      }
+      const entry = sessionParseEntry(state, f.path, { mtime: f.mtime, size: f.size });
+      if (state.consumedBytes === f.size) this.parses.set(f.path, state);
+      else this.parses.delete(f.path);
+      return entry;
+    } catch {
+      // 读失败（文件名瞬时锁住 / 被删）：丢掉状态，返回 null 让调用方保留上一条目。
+      this.parses.delete(f.path);
+      return null;
+    }
+  }
+
   private keyFor(target: SessionTarget, cwd: string): string {
     return `${targetKey(target)}\u0000${cwd}`;
   }
@@ -338,12 +436,19 @@ export class SessionIndex {
    *  (UNC in production; a plain dir in tests via the injected mapper). */
   private async dirFor(target: SessionTarget, cwd: string): Promise<string> {
     if (target.kind === "local") {
-      return join(this.agentDir, "sessions", encodeCwd(cwd));
+      // 员工变体用 target 自带的 agentDir（与宿主的 this.agentDir 无关）。
+      return join(target.agentDir ?? this.agentDir, "sessions", encodeCwd(cwd));
     }
     const home = await this.resolveWslHome(target.distro);
     const resolvedCwd = resolveWslPathCompat(home, cwd);
-    const root = this.mapWslPaths(target.distro, home);
-    return join(root, ".pi", "agent", "sessions", encodeCwd(resolvedCwd));
+    // 会话根的 Linux 基座：员工变体 = target 自带 agentDir（发行版内的 ~ 或
+    // 绝对路径）；宿主变体 = <home>/.pi/agent。mapper 只负责 Linux → Windows
+    // 的世界映射（UNC / 测试假根），`.pi/agent/sessions` 的层次关系由这里表达。
+    const baseLinux = target.agentDir
+      ? resolveWslPathCompat(home, target.agentDir.replace(/\/+$/, ""))
+      : `${home.replace(/\/+$/, "")}/.pi/agent`;
+    const root = this.mapWslPaths(target.distro, baseLinux);
+    return join(root, "sessions", encodeCwd(resolvedCwd));
   }
 
   private emitIfChanged(target: SessionTarget, cwd: string, prev: SessionEntry[] | undefined, next: SessionEntry[]): void {

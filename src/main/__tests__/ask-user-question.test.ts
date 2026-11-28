@@ -505,8 +505,12 @@ describe("shipped artifact", () => {
   it("the schema's required description is enforced by pi (and again by our normalize)", () => {
     // 双层防线的一致性：pi 拒绝缺 description（schema required），即使将来
     // pi 层松了，normalizeParams 仍在。两侧都要断言，防的是「只改一侧」。
+    //
+    // 1.5.0 起工具参数校验换成 @earendil-works/pi-schema，报错形状从 TypeBox 的
+    // `must have required properties description` 变成 `- path: message`
+    // （`questions.0.options.0.description: missing`）。断言的仍是同一件事。
     const args = { questions: [{ question: "Q?", options: [{ label: "A" }, { label: "B" }] }] };
-    expect(() => piValidate(args)).toThrow(/must have required properties description/);
+    expect(() => piValidate(args)).toThrow(/questions\.0\.options\.0\.description: missing/);
     expect(() => normalizeParams(args)).toThrow(/description must be a non-empty string/);
   });
 });

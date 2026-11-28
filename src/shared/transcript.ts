@@ -12,7 +12,8 @@
  *
  * This MIRRORS pi's own resolution rather than inventing one:
  *   buildSessionContext().messages === sessionEntryToContextMessages(entry)
- *     over buildContextEntries(entries, leafId)
+ *     over buildContextEntries(entries, leafId), with each target entry's latest
+ *     `context_edit` applied (null omits it; an object replaces its content)
  * i.e. the root→leaf path, with the LATEST compaction applied (the summary
  * entry replaces everything before `firstKeptEntryId`). Mirroring is deliberate
  * — pi's counter-example is `session-list.ts`, which parses the JSONL itself
@@ -25,6 +26,11 @@
  * Two intentional hardenings over pi (which assumes well-formed files and would
  * throw / spin on bad input): a message entry with no body is skipped, and a
  * cyclic parent chain terminates. Both only ever differ on malformed input.
+ *
+ * A windowed reader (transcript-from-file.ts) can only apply edits that are
+ * inside its window, the same way it can only apply the latest compaction it
+ * saw. The tail window is where both live, so this only bites a page read far
+ * before an edit entry that targets it.
  *
  * Pure and environment-agnostic (no node/electron/pi imports).
  */
@@ -63,6 +69,20 @@ export function isInternalProbeId(id: unknown): boolean {
  * （`transcript-tail.test.ts` 有一条「请求大于默认值必须被尊重」钉住）。
  */
 export const TRANSCRIPT_WINDOW_MESSAGES = 120;
+
+/**
+ * 一次打开**至少**要看多少条 —— 主进程读取预算（`main/read-budget.ts`）的下限。
+ *
+ * 它必须等于渲染层的 `AUTO_CEILING`（`panes/transcript-mount.ts` 的「首屏自动填充量」），
+ * 理由是一条渲染契约：读者贴底时聊天会自动铺到 60 条，所以**窗口里少于 60 条**就等于
+ * 「自动铺不满」，而那看起来像消息丢了。反过来，窗口只要够 60 条，剩下的历史由「加载更早」
+ * 负责 —— 那一次读取是读者的显式动作，不受这条下限约束，也不受读取预算约束。
+ *
+ * 数字为什么写在 shared 里而不是各写一份：`TRANSCRIPT_WINDOW_MESSAGES` 上面的注释记着
+ * 同一个教训（两个进程各写一份同值常量，靠一句注释对齐，结果一边改了另一边静默少给）。
+ * 相等性由 `panes/__tests__/transcript-mount.test.ts` 钉住（那里同时看得见两边）。
+ */
+export const TRANSCRIPT_READ_FLOOR_MESSAGES = 60;
 
 export interface TranscriptEntry {
   type: string;
@@ -249,6 +269,48 @@ export function compactionClosesContext(entries: readonly TranscriptEntry[], lea
 }
 
 /**
+ * pi `projectContextEntry`: `context_edit.replacement === null` omits the target
+ * from model context; an object replaces only its content (assistant/toolResult
+ * string content becomes one text block). State-only messages are left as-is.
+ */
+type ContextEdit = { replacement: { content: unknown } | null };
+
+function projectMessages(messages: unknown[], edit: ContextEdit | undefined): unknown[] {
+  if (!edit) return messages;
+  if (edit.replacement === null) return [];
+  const replacement = edit.replacement.content;
+  return messages.map((message) => {
+    const m = message as { role?: string; content?: unknown };
+    if (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult" && m.role !== "custom") {
+      return message;
+    }
+    const content =
+      (m.role === "assistant" || m.role === "toolResult") && typeof replacement === "string"
+        ? [{ type: "text", text: replacement }]
+        : replacement;
+    return { ...m, content };
+  });
+}
+
+/** The latest context edit per target, mirroring pi's `buildSessionProjection`:
+ *  edits are collected from the compaction-filtered entries, so an edit outside
+ *  the surviving context does not apply. The last edit for a target wins.
+ *  Malformed `replacement` values are ignored (the file is parsed, not validated). */
+function contextEdits(entries: readonly TranscriptEntry[]): Map<string, ContextEdit> {
+  const edits = new Map<string, ContextEdit>();
+  for (const entry of entries) {
+    if (entry.type !== "context_edit" || typeof entry.targetId !== "string") continue;
+    const raw = entry.replacement;
+    if (raw === null) {
+      edits.set(entry.targetId, { replacement: null });
+    } else if (raw && typeof raw === "object" && "content" in raw) {
+      edits.set(entry.targetId, { replacement: { content: (raw as { content: unknown }).content } });
+    }
+  }
+  return edits;
+}
+
+/**
  * The `messages` array pi's `get_messages` returns for this session file.
  *
  * Leaf resolution mirrors pi's `buildSessionPath`: `null` means "no leaf" ([]),
@@ -263,5 +325,9 @@ export function sessionContextMessages(
   if (leafId === null) return [];
   const path = leafPath(entries, indexById(entries), leafId);
   if (path.length === 0) return [];
-  return contextEntries(path).flatMap(entryToMessages);
+  const context = contextEntries(path);
+  const edits = contextEdits(context);
+  return context.flatMap((entry) =>
+    projectMessages(entryToMessages(entry), entry.id ? edits.get(entry.id) : undefined),
+  );
 }

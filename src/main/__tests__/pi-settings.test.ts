@@ -6,6 +6,10 @@
 // `subagents.agentOverrides.<role>.model`), a file we never clobber when it is
 // unreadable, and a remote clause that cannot fail the sync that carries it.
 //
+// The 「精简子代理工具面」 switch is the exception: pi-subagents only reads
+// `extensions/subagent/config.json`, so that key is written there (ADR 0019 决策 3
+// 补记), and the inert settings.json key older builds wrote is migrated away.
+//
 // The pin is also the replacement for the retired env mechanism: PI_MODEL /
 // PI_PROVIDER fed only the hand-written delegation engine, so what the app writes
 // here is the whole feature now — including "clearing it puts the roles back to
@@ -22,7 +26,7 @@ import {
   ensureOfficialPackages,
   ensureSubagentModel,
   ensureSubagentToolSurface,
-  mergeSubagentDisabledFeatures,
+  mergeSubagentToolSurface,
   installOfficialPackagesViaExec,
   interactiveShellCommand,
   mergePackageSources,
@@ -309,55 +313,106 @@ describe("ensureSubagentModel", () => {
   });
 });
 
-describe("mergeSubagentDisabledFeatures (子代理工具面开关，ADR 0019 决策 3)", () => {
-  it("writes our feature list when the key is absent, and is idempotent", () => {
-    const first = mergeSubagentDisabledFeatures({ theme: "dark" }, true);
+describe("mergeSubagentToolSurface (子代理工具面开关，ADR 0019 决策 3)", () => {
+  const readConfig = (home: string): Record<string, unknown> =>
+    JSON.parse(readFileSync(join(home, "extensions", "subagent", "config.json"), "utf8")) as Record<string, unknown>;
+
+  it("writes our feature list + scheduledRuns.enabled=false when the keys are absent", () => {
+    const first = mergeSubagentToolSurface({}, true);
     expect(first.changed).toBe(true);
-    expect(first.settings).toEqual({ theme: "dark", subagents: { disabledFeatures: [...OWN_SUBAGENT_DISABLED_FEATURES] } });
-    expect(mergeSubagentDisabledFeatures(first.settings, true).changed).toBe(false);
+    expect(first.config).toEqual({
+      disabledFeatures: [...OWN_SUBAGENT_DISABLED_FEATURES],
+      scheduledRuns: { enabled: false },
+    });
+    expect(mergeSubagentToolSurface(first.config, true).changed).toBe(false);
+  });
+
+  it("never writes schedules into disabledFeatures (pi-subagents rejects it outright)", () => {
+    // The package's own message: `config.disabledFeatures does not accept
+    // "schedules"; set config.scheduledRuns.enabled to false instead` — and the
+    // rejection happens at config load, so the WHOLE extension would not load.
+    expect(OWN_SUBAGENT_DISABLED_FEATURES as readonly string[]).not.toContain("schedules");
+    const { config } = mergeSubagentToolSurface({}, true);
+    expect(config.scheduledRuns).toEqual({ enabled: false });
   });
 
   it("never touches a disabledFeatures list the user wrote themselves", () => {
     // Even a superset of ours is theirs: adding `watchdog` means they thought
     // about it, and silently rewriting it would be us removing a safety feature.
-    const mine = { subagents: { disabledFeatures: ["panes", "watchdog"] } };
-    expect(mergeSubagentDisabledFeatures(mine, true)).toEqual({ settings: mine, changed: false });
-    expect(mergeSubagentDisabledFeatures(mine, false)).toEqual({ settings: mine, changed: false });
+    const mine = { disabledFeatures: ["panes", "watchdog"] };
+    expect(mergeSubagentToolSurface(mine, true)).toEqual({ config: mine, changed: false });
+    expect(mergeSubagentToolSurface(mine, false)).toEqual({ config: mine, changed: false });
   });
 
-  it("clearing removes only our own key and prunes the empty container", () => {
-    const on = mergeSubagentDisabledFeatures({}, true).settings;
-    const off = mergeSubagentDisabledFeatures(on, false);
+  it("keeps an explicit scheduledRuns.enabled=true while still trimming panes/lane-metadata", () => {
+    const user = { scheduledRuns: { enabled: true, maxPending: 5 } };
+    const { config, changed } = mergeSubagentToolSurface(user, true);
+    expect(changed).toBe(true);
+    expect(config.disabledFeatures).toEqual([...OWN_SUBAGENT_DISABLED_FEATURES]);
+    expect(config.scheduledRuns).toEqual({ enabled: true, maxPending: 5 });
+  });
+
+  it("clearing removes only our keys and preserves the user's other scheduledRuns keys", () => {
+    const on = { disabledFeatures: [...OWN_SUBAGENT_DISABLED_FEATURES], scheduledRuns: { enabled: false, maxPending: 20 } };
+    const off = mergeSubagentToolSurface(on, false);
     expect(off.changed).toBe(true);
-    expect(off.settings).toEqual({});
+    expect(off.config).toEqual({ scheduledRuns: { maxPending: 20 } });
     // Clearing when there is nothing of ours to clear is a no-op.
-    expect(mergeSubagentDisabledFeatures({ subagents: { defaultModel: "x" } }, false).changed).toBe(false);
+    expect(mergeSubagentToolSurface({ toolDescriptionMode: "full" }, false)).toEqual({
+      config: { toolDescriptionMode: "full" },
+      changed: false,
+    });
   });
 
-  it("preserves every other subagents key — the model pin lives in the same object", () => {
-    const settings = {
-      subagents: {
-        defaultModel: "provider/model",
-        agentOverrides: { oracle: { model: "x" } },
-        disabledFeatures: ["panes"],
-      },
-    };
-    const next = mergeSubagentDisabledFeatures(settings, true).settings;
-    expect((next.subagents as Record<string, unknown>).defaultModel).toBe("provider/model");
-    expect((next.subagents as Record<string, unknown>).agentOverrides).toEqual({ oracle: { model: "x" } });
+  it("normalizes the legacy list (which still contained schedules) on the next enable", () => {
+    const legacy = { disabledFeatures: ["panes", "schedules", "lane-metadata"] };
+    const { config } = mergeSubagentToolSurface(legacy, true);
+    expect(config.disabledFeatures).toEqual([...OWN_SUBAGENT_DISABLED_FEATURES]);
+    expect(config.scheduledRuns).toEqual({ enabled: false });
   });
 
-  it("does not fight a non-object subagents value", () => {
-    const odd = { subagents: "nope" };
-    expect(mergeSubagentDisabledFeatures(odd, true)).toEqual({ settings: odd, changed: false });
+  it("does not fight a non-object config", () => {
+    const odd = [] as unknown as Record<string, unknown>;
+    expect(mergeSubagentToolSurface(odd, true)).toEqual({ config: odd, changed: false });
   });
 
-  it("is a file-level no-op when it is already in the desired state", () => {
+  it("writes config.json (not settings.json) and migrates the old inert settings key", () => {
     const home = tempHome();
+    mkdirSync(home, { recursive: true });
+    // A build before this change wrote the key into pi settings, which
+    // pi-subagents never reads. The migration must remove OUR key only.
+    writeFileSync(
+      join(home, "settings.json"),
+      JSON.stringify({ subagents: { defaultModel: "x", disabledFeatures: ["panes", "schedules", "lane-metadata"] } }),
+      "utf8",
+    );
+
     expect(ensureSubagentToolSurface(true, home)).toBe(true);
-    expect(readSettings(home)).toMatchObject({ subagents: { disabledFeatures: [...OWN_SUBAGENT_DISABLED_FEATURES] } });
+    expect(readSettings(home)).toEqual({ subagents: { defaultModel: "x" } });
+    expect(readConfig(home)).toEqual({
+      disabledFeatures: [...OWN_SUBAGENT_DISABLED_FEATURES],
+      scheduledRuns: { enabled: false },
+    });
     expect(ensureSubagentToolSurface(true, home)).toBe(false);
+
+    // Off: our keys go away and an otherwise-empty file is removed.
     expect(ensureSubagentToolSurface(false, home)).toBe(true);
-    expect(readSettings(home)).toEqual({});
+    expect(existsSync(join(home, "extensions", "subagent", "config.json"))).toBe(false);
+    expect(readSettings(home)).toEqual({ subagents: { defaultModel: "x" } });
+  });
+
+  it("does not overwrite a config.json it cannot parse", () => {
+    const home = tempHome();
+    const file = join(home, "extensions", "subagent", "config.json");
+    mkdirSync(join(home, "extensions", "subagent"), { recursive: true });
+    writeFileSync(file, "{ not json", "utf8");
+    expect(ensureSubagentToolSurface(true, home)).toBe(false);
+    // json-store moves the unreadable bytes aside and blocks the write; we must
+    // not race it with a fresh config (the user may want them back).
+    expect(existsSync(file)).toBe(false);
+    const dir = join(home, "extensions", "subagent");
+    const backup = readdirSync(dir).find((name) => name.startsWith("config.json.corrupt-"));
+    expect(backup).toBeDefined();
+    expect(readFileSync(join(dir, backup!), "utf8")).toBe("{ not json");
   });
 });

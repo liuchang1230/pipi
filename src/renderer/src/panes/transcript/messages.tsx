@@ -12,8 +12,10 @@
  */
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown from "../../Markdown";
-import { DiffView, editsToDiff, isDiffish, parseEditArgs } from "../../components/DiffView";
-import { fmtDuration, summarizeTool, type ToolSummary } from "../../components/tool-summary";
+import { DiffView, isDiffish } from "../../components/DiffView";
+import { CopyButton } from "../../components/CopyButton";
+import { fmtDuration, type ToolSummary } from "../../components/tool-summary";
+import { projectToolCall } from "../../components/tool-call";
 import type { ChatBlock, ChatMessage } from "../../stores/chatStore";
 import { partitionBlocks, runStartsCollapsed, toolRunSummary, type RunItem } from "./group-blocks";
 import { paceAdvance, splitStablePrefix } from "./stream-pace";
@@ -123,78 +125,33 @@ function ToolBlock({ block }: { block: Extract<ChatBlock, { kind: "tool" }> }) {
   const running = block.status === "streaming";
   const resultText = block.resultText ?? "";
   const isDiff = isDiffish(resultText);
-  const summary = useMemo(
-    () => summarizeTool(block.name, block.argsText, resultText, block.isError),
-    [block.name, block.argsText, resultText, block.isError],
+  // 一次调用 = 一次投影（`components/tool-call.ts`）：解析、路径归一、改动、预览、摘要
+  // 全在一个 interface 后面。改前这里是五个 `useMemo` 各解析一次 argsText，再加
+  // summarizeTool 自己一次 —— 一条流式工具卡每帧重算五遍。
+  const projection = useMemo(
+    () =>
+      projectToolCall({
+        name: block.name,
+        argsText: block.argsText,
+        resultText: block.resultText,
+        isError: block.isError,
+      }),
+    [block.name, block.argsText, block.resultText, block.isError],
   );
-  // edit tool: render a real diff from args (oldText→newText) even before
-  // the result arrives — args-only JSON is unreadable.
-  const editDiff = useMemo(() => {
-    if (block.name !== "edit") return null;
-    try {
-      const { path, edits } = parseEditArgs(JSON.parse(block.argsText || "{}"));
-      return edits.length ? editsToDiff(path, edits) : null;
-    } catch {
-      return null;
-    }
-  }, [block.name, block.argsText]);
-  // bash tool: render the command as a shell snippet rather than exposing its
-  // transport JSON (`{ command, cwd, timeout… }`) to the user.
-  const bashPreview = useMemo(() => {
-    if (block.name !== "bash") return null;
-    try {
-      const args = JSON.parse(block.argsText || "{}") as { command?: unknown; cwd?: unknown; timeout?: unknown };
-      if (typeof args.command !== "string") return null;
-      return {
-        command: args.command,
-        cwd: typeof args.cwd === "string" ? args.cwd : undefined,
-        timeout: typeof args.timeout === "number" ? args.timeout : undefined,
-      };
-    } catch {
-      return null;
-    }
-  }, [block.name, block.argsText]);
-  // write tool: show path + content preview instead of JSON args.
-  const writePreview = useMemo(() => {
-    if (block.name !== "write_file" && block.name !== "write") return null;
-    try {
-      const args = JSON.parse(block.argsText || "{}") as { path?: string; content?: string };
-      if (typeof args.content !== "string" && typeof args.path !== "string") return null;
-      return { path: args.path ?? "", content: args.content ?? "" };
-    } catch {
-      return null;
-    }
-  }, [block.name, block.argsText]);
-  // apply_patch: the patch argument is already a unified diff → render it.
-  const patchDiff = useMemo(() => {
-    if (block.name !== "apply_patch" && block.name !== "patch") return null;
-    try {
-      const args = JSON.parse(block.argsText || "{}") as { patch?: unknown };
-      if (typeof args.patch === "string" && isDiffish(args.patch)) return args.patch;
-    } catch {
-      /* partial args */
-    }
-    return null;
-  }, [block.name, block.argsText]);
-  // JSON result texts get pretty-printed instead of raw single-line dumps.
-  const prettyResult = useMemo(() => {
-    const t = resultText.trim();
-    if (!t.startsWith("{") && !t.startsWith("[")) return null;
-    try {
-      return JSON.stringify(JSON.parse(t), null, 2);
-    } catch {
-      return null;
-    }
-  }, [resultText]);
-  // Edit diff defaults to collapsed: the head row shows a +N −N diffstat and
-  // the full diff renders only when the row is expanded. Not force-opened on
-  // failure — a failed edit did NOT apply, so showing its would-be diff
-  // misleads; the auto-expanded error result explains what went wrong instead.
-  const hasDiffDetail = !!editDiff && !isDiff;
+  const summary = projection.summary;
+  const preview = projection.preview;
+  const prettyResult = projection.prettyResult;
+  // 参数区的 diff（edit / patch）默认收起：head 行已给 +N −N，展开才画全文 —— 改前
+  // 同一份 edit diff 会被画两遍（「编辑参数」与「编辑预览」两个块条件同时成立）。
+  // 也不在失败时强开：失败的 edit 并没有落盘，画它的「将要发生的 diff」会误导；
+  // 自动展开的错误结果才是该看的东西。
   return (
     <div className={`chat-tool${block.isError ? " error" : ""}`}>
       <div
         className="chat-tool-head"
+        // 工具原名进 title：摘要已经说清「做了什么 · 哪个文件 · +N −N」，一个裸 `bash`
+        // 不回答读者的任何问题，只占宽度（要认工具的人悬停一次就有）。
+        title={block.name ?? "tool"}
         onClick={() => setShowArgs((v) => !v)}
         role="button"
         tabIndex={0}
@@ -207,44 +164,40 @@ function ToolBlock({ block }: { block: Extract<ChatBlock, { kind: "tool" }> }) {
         }}
       >
         <span className={`chat-tool-dot${running ? " running" : ""}`} />
-        <span className="chat-tool-name">{block.name ?? "tool"}</span>
-        <ToolSummaryView summary={summary} running={running} />
+        <ToolSummaryView summary={summary} running={running} name={block.name} />
         <span className="chat-tool-toggle">{showArgs ? "▾" : "▸"}</span>
       </div>
       {block.lane && block.lane.length > 0 && <SubagentLanes lanes={block.lane} />}
-      {showArgs && bashPreview && (
+      {showArgs && preview?.kind === "shell" && (
         <div className="chat-tool-command">
-          {bashPreview.cwd && <div className="chat-tool-command-meta">$ cd {bashPreview.cwd}</div>}
-          <pre><code>{bashPreview.command}</code></pre>
-          {bashPreview.timeout !== undefined && <div className="chat-tool-command-meta">超时：{bashPreview.timeout} ms</div>}
+          {preview.cwd && <div className="chat-tool-command-meta">$ cd {preview.cwd}</div>}
+          <pre><code>{preview.command}</code></pre>
+          {/* 超时值只有在这条命令没有正常结束时才回答问题。 */}
+          {preview.timeout !== undefined && block.isError && <div className="chat-tool-command-meta">超时：{preview.timeout} ms</div>}
         </div>
       )}
-      {showArgs && !bashPreview && !writePreview && (editDiff ? (
+      {showArgs && preview?.kind === "edit-diff" && (
         <div className="chat-tool-editdiff">
           <div className="chat-tool-result-head">编辑参数（diff 视图）</div>
-          <DiffView diffText={editDiff} />
+          <DiffView diffText={preview.diff} />
         </div>
-      ) : patchDiff ? (
+      )}
+      {showArgs && preview?.kind === "patch-diff" && (
         <div className="chat-tool-editdiff">
           <div className="chat-tool-result-head">补丁内容（diff 视图）</div>
-          <DiffView diffText={patchDiff} />
+          <DiffView diffText={preview.diff} />
         </div>
-      ) : (
+      )}
+      {showArgs && preview?.kind === "write" && (
+        <div className="chat-tool-editdiff">
+          <div className="chat-tool-result-head">写入 {preview.path || "（未知路径）"}</div>
+          <pre className="chat-tool-write-preview">{preview.content || "（空内容）"}</pre>
+        </div>
+      )}
+      {showArgs && !preview && (
         <pre className="chat-tool-args">
           {block.argsText || (running ? "(参数生成中…)" : "")}
         </pre>
-      ))}
-      {showArgs && writePreview && (
-        <div className="chat-tool-editdiff">
-          <div className="chat-tool-result-head">写入 {writePreview.path || "（未知路径）"}</div>
-          <pre className="chat-tool-write-preview">{writePreview.content || "（空内容）"}</pre>
-        </div>
-      )}
-      {hasDiffDetail && showArgs && (
-        <div className="chat-tool-editdiff">
-          <div className="chat-tool-result-head">编辑预览</div>
-          <DiffView diffText={editDiff!} />
-        </div>
       )}
       {(block.resultDone || running) && (
         <div
@@ -285,11 +238,33 @@ function ToolBlock({ block }: { block: Extract<ChatBlock, { kind: "tool" }> }) {
 const ToolSummaryView = memo(function ToolSummaryView({
   summary,
   running,
+  name,
 }: {
   summary: ToolSummary | null;
   running: boolean;
+  name?: string;
 }) {
-  if (!summary || running) return <span className="chat-tool-summary" />;
+  /**
+   * 运行中也要给出「跑的是什么」。
+   *
+   * 改前这里写的是 `if (!summary || running) return <span/>` —— 于是工具执行期间头部
+   * 只剩一个闪烁的圆点，读者要等结果回来才知道跑的是 `git status` 还是 `rm -rf`。
+   * 而参数在 `tool_execution_start` 就到了（chatStore 把 `event.args` 写进 argsText），
+   * 根本没有理由压着。
+   *
+   * 运行中**不显示**结果类字段（行数 / 耗时 / 退出码 / ✓✗）：那时它们本来就不存在，
+   * 画出来只能是 0 或猜测。没有可识别对象时退回工具名 —— 运行中的卡片至少得说
+   * 「我在跑什么」。
+   */
+  if (!summary) {
+    return running && name ? (
+      <span className="chat-tool-summary">
+        <span className="chat-tool-object">{name}</span>
+      </span>
+    ) : (
+      <span className="chat-tool-summary" />
+    );
+  }
   return (
     <span className="chat-tool-summary">
       {summary.object && (
@@ -304,12 +279,13 @@ const ToolSummaryView = memo(function ToolSummaryView({
           <span className="diffstat-add">+{summary.stat.adds}</span> <span className="diffstat-del">−{summary.stat.dels}</span>
         </span>
       )}
-      {summary.durationMs !== undefined && <span className="chat-tool-chip">{fmtDuration(summary.durationMs)}</span>}
-      {summary.lines !== undefined && <span className="chat-tool-chip">{summary.lines} 行</span>}
-      {summary.exitCode !== undefined && summary.exitCode !== 0 && (
+      {/* 结果类字段只在结束后才有意义（运行中它们要么没有、要么是空的）。 */}
+      {!running && summary.durationMs !== undefined && <span className="chat-tool-chip">{fmtDuration(summary.durationMs)}</span>}
+      {!running && summary.lines !== undefined && <span className="chat-tool-chip">{summary.lines} 行</span>}
+      {!running && summary.exitCode !== undefined && summary.exitCode !== 0 && (
         <span className="chat-tool-chip chip-fail">exit {summary.exitCode}</span>
       )}
-      <span className={`chat-tool-status${summary.alert ? " fail" : ""}`}>{summary.alert ? "✗" : "✓"}</span>
+      {!running && <span className={`chat-tool-status${summary.alert ? " fail" : ""}`}>{summary.alert ? "✗" : "✓"}</span>}
     </span>
   );
 });
@@ -611,6 +587,15 @@ const TurnFooter = memo(function TurnFooter({ message }: { message: ChatMessage 
   );
 });
 
+/** 助手消息里可复制的正文：只取 text 块（不含思考、工具参数/结果），段间空一行。 */
+export function assistantCopyText(blocks: ChatBlock[]): string {
+  return blocks
+    .filter((b): b is Extract<ChatBlock, { kind: "text" }> => b.kind === "text")
+    .map((b) => b.text)
+    .join("\n\n")
+    .trim();
+}
+
 export const MessageView = memo(function MessageView({ message, onLayoutChange, turnActive }: { message: ChatMessage; onLayoutChange?: () => void; turnActive?: boolean }) {
   if (message.role === "summary") {
     // pi's compaction summary is a CONTEXT artifact: it was never typed by the
@@ -636,12 +621,23 @@ export const MessageView = memo(function MessageView({ message, onLayoutChange, 
     const text = message.blocks[0]?.kind === "text" ? message.blocks[0].text : "";
     return (
       <div className="chat-msg user">
+        {text && (
+          <div className="chat-msg-actions">
+            <CopyButton getText={() => text} />
+          </div>
+        )}
         <div className="chat-bubble user">{text}</div>
       </div>
     );
   }
+  const canCopy = message.status === "done" && message.blocks.some((b) => b.kind === "text" && b.text.trim());
   return (
     <div className="chat-msg assistant">
+      {canCopy && (
+        <div className="chat-msg-actions">
+          <CopyButton getText={() => assistantCopyText(message.blocks)} />
+        </div>
+      )}
       <div className="chat-bubble assistant">
         <AssistantBlocks blocks={message.blocks} onLayoutChange={onLayoutChange} turnActive={turnActive} />
         {message.status === "done" && message.role === "assistant" && <TurnFooter message={message} />}

@@ -27,6 +27,7 @@ import { ModelConfigDialog } from "./dialogs/ModelConfigDialog";
 import { PiInstallDialog } from "./dialogs/PiInstallDialog";
 import { OnboardingDialog } from "./dialogs/OnboardingDialog";
 import { RemoteDialog } from "./dialogs/RemoteDialog";
+import { EmployeeDialog } from "./dialogs/EmployeeDialog";
 import { RemoteDirPicker } from "./dialogs/RemoteDirPicker";
 import { RemotePasswordDialog } from "./dialogs/RemotePasswordDialog";
 import { serverProfile, type RemoteProfileTarget, type TargetRef } from "./stores/remote-target";
@@ -38,6 +39,7 @@ import { useSessionsStore } from "./stores/sessionsStore";
 import { useTreeStore } from "./stores/treeStore";
 import { useViewerStore } from "./stores/viewerStore";
 import { useUiStore } from "./stores/uiStore";
+import { useFailureStore } from "./stores/failureStore";
 import {
   actionVerb,
   packageDriftActionTitle,
@@ -51,7 +53,9 @@ import {
 } from "./pi-drift-text";
 import { isPiDriftActionable, piDriftAction } from "../../shared/pi-drift";
 import { FailureCenter } from "./components/FailureCenter";
+import { ConfirmHost } from "./components/ConfirmHost";
 import { useLayoutStore } from "./stores/layoutStore";
+import { LEFT_MIN, RIGHT_MIN, leftWidthLimit, resolvedRightWidth, resolvedSidebarWidth, rightWidthLimit, sidebarIsRail } from "./panes/layout-columns";
 import type { RemoteServerGroup, SessionItem, RemoteHistoryItem } from "./stores/types";
 
 /** Renders the app-wide toast from uiStore (transient, 3s auto-dismiss). */
@@ -102,6 +106,38 @@ function ViewerExpandButton() {
     >
       ❮
     </button>
+  );
+}
+
+/** 左分隔条：侧栏收成图标轨时不画（拿它拖一根已经不在的列没有意义）。 */
+function LeftPaneResizer({ onMouseDown }: { onMouseDown: (e: React.MouseEvent) => void }) {
+  const rail = useLayoutStore(sidebarIsRail);
+  if (rail) return null;
+  return <div className="pane-resizer" onMouseDown={onMouseDown} />;
+}
+
+/**
+ * 右分隔条 + 折叠后的展开把手。
+ * 全屏预览时整条不画（覆盖层自己接管）；窗口放不下预览时也不画——
+ * 一个点了没反应的展开按钮比没有更糟。
+ */
+function RightPaneResizer({ onMouseDown }: { onMouseDown: (e: React.MouseEvent) => void }) {
+  const fullscreen = useLayoutStore((s) => s.viewerFullscreen);
+  const collapsed = useLayoutStore((s) => s.viewerCollapsed);
+  const width = useLayoutStore(resolvedRightWidth);
+  if (fullscreen || (!collapsed && width === 0)) return null;
+  return (
+    <div
+      className="pane-resizer right-resizer"
+      onMouseDown={onMouseDown}
+      onClick={() => {
+        // Clicking the (now empty) edge brings the collapsed viewer back.
+        const s = useLayoutStore.getState();
+        if (s.viewerCollapsed) s.toggleViewer();
+      }}
+    >
+      <ViewerExpandButton />
+    </div>
   );
 }
 
@@ -274,6 +310,15 @@ export default function App() {
   const activeCwdRef = useRef<string | null>(null);
   const remoteDirRef = useRef<string | null>(null);
 
+  // 视口宽度：窄屏自动收侧栏、右栏 70% 上限都按它算。这里只写 store，
+  // 不订阅它（App 本体仍不进入任何面板的重渲染路径）。
+  useEffect(() => {
+    const sync = () => useLayoutStore.getState().setViewport(window.innerWidth);
+    sync();
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, []);
+
   // --- Activation + initial load (the orchestration hub) ------------------
   useEffect(() => {
     // Initial catalog load: the sidebar project list and the remote-history
@@ -323,6 +368,15 @@ export default function App() {
       for (const r of problems) reportConfigProblem(r);
     }).catch(() => undefined);
     const offConfigCorrupt = window.api.config.onCorrupt(reportConfigProblem);
+
+    // 员工定时轮次连败升级 → 失败中心（反馈闭环：失败必须被看见）。
+    const offRunFailed = window.api.onEmployeeRunFailed((payload) => {
+      useFailureStore.getState().report({
+        error: new Error(payload.error),
+        title: `员工「${payload.name}」定时轮次连续失败（${payload.consecutiveFailures} 次）`,
+        cause: "检查员工辖区是否可达；连续失败会一直重试到成功。",
+      });
+    });
     // Main-process lag: surface it with the operation it is waiting on, instead
     // of leaving the user with a UI that is simply slow for no stated reason.
     const offBusy = window.api.onAppBusy((ev) => {
@@ -450,6 +504,7 @@ export default function App() {
       offRemoteStatus();
       offBusy();
       offConfigCorrupt();
+      offRunFailed();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -493,10 +548,11 @@ export default function App() {
           break;
         }
         case "view:toggle-viewer": useLayoutStore.getState().toggleViewer(); break;
+        case "view:toggle-sidebar": useLayoutStore.getState().toggleSidebar(); break;
         case "view:toggle-theme": setTheme((t) => t === "dark" ? "light" : "dark"); break;
         case "models:configure": setShowModelConfig(true); break;
         case "help:shortcuts":
-          useUiStore.getState().showToast("快捷键：Ctrl+O 打开项目 · Ctrl+N 新建会话 · Ctrl+W 关闭会话 · Ctrl+Shift+P 显示/隐藏预览 · Ctrl+Shift+L 切换主题", "ok");
+          useUiStore.getState().showToast("快捷键：Ctrl+B 展开/收起侧栏 · Ctrl+O 打开项目 · Ctrl+N 新建会话 · Ctrl+W 关闭会话 · Ctrl+Shift+P 显示/隐藏预览 · Ctrl+Shift+L 切换主题 · 输入框为空时 ↑/↓ 回溯历史提问", "ok");
           break;
       }
     });
@@ -703,9 +759,17 @@ export default function App() {
         endDrag();
         return;
       }
-      if (leftPaneDragRef.current) pendingPaneWidthsRef.current.left = Math.max(190, Math.min(520, e.clientX));
+      if (leftPaneDragRef.current) {
+        // 左栏也要守中栏保底；上界随右栏当前有效宽度走。
+        const s = useLayoutStore.getState();
+        const limit = leftWidthLimit(window.innerWidth, resolvedRightWidth(s));
+        pendingPaneWidthsRef.current.left = Math.max(LEFT_MIN, Math.min(limit, e.clientX));
+      }
       if (rightPaneDragRef.current && !useLayoutStore.getState().viewerCollapsed) {
-        pendingPaneWidthsRef.current.right = Math.max(320, Math.min(900, window.innerWidth - e.clientX));
+        // 拖拽也要守中栏保底：先按指针算，再夹到 rightWidthLimit 内。
+        const s = useLayoutStore.getState();
+        const limit = rightWidthLimit(window.innerWidth, resolvedSidebarWidth(s));
+        pendingPaneWidthsRef.current.right = Math.max(RIGHT_MIN, Math.min(limit, window.innerWidth - e.clientX));
       }
       // Pointer events can arrive far more often than the display refresh.
       // One layout-store update per frame prevents a resize drag from causing
@@ -740,22 +804,12 @@ export default function App() {
         onAddWslProject={(distro) => void addWslProject(distro)}
       />
 
-      <div className="pane-resizer" onMouseDown={onLeftPaneResizerDown} />
+      <LeftPaneResizer onMouseDown={onLeftPaneResizerDown} />
 
       {/* Middle: tabs + terminal */}
       <TerminalPane theme={theme} onShowRemote={() => setShowRemote(true)} onShowModels={() => setShowModelConfig(true)} />
 
-      <div
-        className="pane-resizer right-resizer"
-        onMouseDown={onRightPaneResizerDown}
-        onClick={() => {
-          // Clicking the (now empty) edge brings the collapsed viewer back.
-          const s = useLayoutStore.getState();
-          if (s.viewerCollapsed) s.toggleViewer();
-        }}
-      >
-        <ViewerExpandButton />
-      </div>
+      <RightPaneResizer onMouseDown={onRightPaneResizerDown} />
 
       <ViewerPane />
 
@@ -768,6 +822,7 @@ export default function App() {
         onComplete={completeOnboarding}
       />
       {modelConfigOpen && <ModelConfigDialog onClose={closeModelConfig} />}
+      <EmployeeDialog />
       {/* pi agent auto-install progress — main-driven, self-contained. */}
       <PiInstallDialog />
       {showRemote && <RemoteDialog onClose={() => setShowRemote(false)} />}
@@ -781,6 +836,7 @@ export default function App() {
       {/* Toast notification */}
       <RemoteLoginDialogHost />
       <ToastHost />
+      <ConfirmHost />
       <FailureCenter />
       <BusyPill />
       <UpdateBanner />

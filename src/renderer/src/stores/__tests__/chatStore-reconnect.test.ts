@@ -131,3 +131,21 @@ describe("wiring", () => {
     expect(policy).toContain("attempt: this.reconnectAttempt");
   });
 });
+
+describe("rpc_reconnecting after an in-place pi upgrade", () => {
+  it("says 'pi updated' instead of 'connection lost'", () => {
+    const st = () => useChatStore.getState().states[T]!;
+    useChatStore.getState().applyEvent(T, {
+      type: "rpc_reconnecting",
+      reason: "upgrade",
+      attempt: 1,
+      maxAttempts: 5,
+      delayMs: 1000,
+      detail: "远程 pi 已升级，旧进程已失效",
+    });
+    expect(st().turn.phase).toBe("reconnecting");
+    expect(st().turn.detail).toContain("远程 pi 已在磁盘上更新");
+    expect(st().turn.detail).not.toContain("连接已断开");
+    expect(st().exited).toBe(false);
+  });
+});

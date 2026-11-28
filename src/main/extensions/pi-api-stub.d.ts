@@ -6,7 +6,7 @@
  *
  * This file is the inventory of the pi surface we admit to depending on:
  * every member here must match the real package (checked against pi
- * 1.3.0's dist/core/extensions/types.d.ts), and a member that is no longer
+ * 1.5.0's dist/core/extensions/types.d.ts), and a member that is no longer
  * used by any shipped extension should be removed, not kept "just in case".
  *
  * 这份声明是**权威**的：扩展只看到这里写的东西，`node_modules` 里真包的
@@ -21,7 +21,13 @@
  * `durationMs`/`outputPad`、`ToolDefinition.reachesTools`、namespace `aliases`、
  * `agent_settled.aborted`、toolResult `nestedCalls`、assistant `thinkingLevel`。
  * 同一版把 `before_agent_start` 拆成 union（`messageType: "user" | "custom"`）——
- * 我们六个扩展没有一个挂这个事件，所以 stub 里也不声明它。
+ * 我们七个扩展没有一个挂这个事件，所以 stub 里也不声明它。
+ *
+ * 1.4.0 → 1.5.0 同样是加法：`ctx.ui.custom({ blocked })`、渲染上下文注入的
+ * `keyText`/`keyHint`（`KeybindingHints`）、`MessageRenderOptions.messageId`/
+ * `timestamp`，以及 `@earendil-works/pi-schema` 接管工具参数校验。我们的扩展一个都
+ * 没用到这些新增成员；`pipi-ask-user-question` 的纯 JSON Schema 在 pi-schema 下
+ * 仍会被强转与校验（2026-11-03 实测）。
  *
  * Members we deliberately do NOT honour are marked **降级成员** and listed in
  * `DEGRADED_UI_MEMBERS` (src/shared/extension-ui.ts) + docs/adr/0006; the full
@@ -269,6 +275,9 @@ declare module "@earendil-works/pi-coding-agent" {
     getActiveTools(): string[];
     setActiveTools(toolNames: string[]): void;
     appendEntry(customType: string, data?: unknown): void;
+    /** Session-tree label (pi 1.5.0 types.d.ts:1301). `undefined` clears.
+     *  Used by pipi-tree-nav's `/pipi-tree-label`. */
+    setLabel(entryId: string, label: string | undefined): void;
     sendMessage(
       message: { customType: string; content: string; display: boolean },
       options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" }

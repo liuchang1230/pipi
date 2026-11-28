@@ -33,7 +33,7 @@ const clip = (value: unknown, max: number): string | undefined => {
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
 };
 
-/** pi 的真实返回形状（已对照 1.3.0 的 dist/core/extensions/types.d.ts）：
+/** pi 的真实返回形状（已对照 1.5.0 的 dist/core/extensions/types.d.ts）：
  *  `getAllTools(): ToolInfo[]`（含 `sourceInfo`），`getCommands(): SlashCommandInfo[]`。
  *  这里只读报表需要的字段，其余类型不进本仓库。 */
 export interface InventoryPi {

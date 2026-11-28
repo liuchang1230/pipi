@@ -21,8 +21,10 @@ import type {
   SessionListItem,
   TabSummary,
   TargetPayload,
+  TabSpawnOpts,
   WslTarget,
 } from "../shared/api";
+import type { EmployeeListItem, NewEmployee, EmployeePatch, EmployeeReportEntry, EmployeeRunFailurePayload } from "../shared/employees";
 
 /** Normalize a target ref into the object shape main's handlers read. */
 const targetPayload = (target?: TargetRef): TargetPayload =>
@@ -31,8 +33,7 @@ const targetPayload = (target?: TargetRef): TargetPayload =>
 const api: AppApi = {
   // --- Tabs / terminal ---
   tab: {
-    create: (opts: { cwd: string; sessionPath?: string; continueRecent?: boolean; title?: string; remote?: { host: string; user: string; port?: number; path?: string; password?: string; startPi?: boolean; agentDir?: string }; wsl?: { distro: string; path?: string } }): Promise<string> =>
-      ipcRenderer.invoke("tab:create", opts),
+    create: (opts: TabSpawnOpts): Promise<string> => ipcRenderer.invoke("tab:create", opts),
     close: (id: string): Promise<boolean> => ipcRenderer.invoke("tab:close", id),
     activate: (id: string): Promise<boolean> => ipcRenderer.invoke("tab:activate", id),
     write: (id: string, data: string): Promise<boolean> => ipcRenderer.invoke("tab:write", id, data),
@@ -42,6 +43,9 @@ const api: AppApi = {
       ipcRenderer.invoke("tab:resize", id, cols, rows),
     alive: (id: string): Promise<boolean> => ipcRenderer.invoke("tab:alive", id),
     list: (): Promise<TabSummary[]> => ipcRenderer.invoke("tab:list"),
+    /** pi switched this chat tab to another session file (fork/clone/new): repoint the tab. */
+    sessionSwitched: (id: string, sessionPath: string): Promise<boolean> =>
+      ipcRenderer.invoke("tab:session-switched", id, sessionPath),
     /** Send a JSON command to a tab's RPC pi session (prompt/steer/abort/…). */
     rpcSend: (id: string, cmd: Record<string, unknown>): Promise<boolean> =>
       ipcRenderer.invoke("tab:rpc-send", id, cmd),
@@ -249,8 +253,8 @@ const api: AppApi = {
   clipboard: {
     writeText: (text: string): Promise<boolean> => ipcRenderer.invoke("clipboard:write", text),
   },
-  onWorkbenchCommand: (callback: (command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => void): (() => void) => {
-    const handler = (_e: Electron.IpcRendererEvent, command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => callback(command);
+  onWorkbenchCommand: (callback: (command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-sidebar" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, command: "project:open" | "remote:connect" | "session:new" | "session:close" | "view:toggle-viewer" | "view:toggle-sidebar" | "view:toggle-theme" | "models:configure" | "help:shortcuts") => callback(command);
     ipcRenderer.on("workbench:command", handler);
     return () => ipcRenderer.removeListener("workbench:command", handler);
   },
@@ -265,6 +269,11 @@ const api: AppApi = {
     const handler = (_e: Electron.IpcRendererEvent, ev: { busy: boolean; p95Ms?: number; maxMs?: number; ops?: string }) => callback(ev);
     ipcRenderer.on("app:busy", handler);
     return () => ipcRenderer.removeListener("app:busy", handler);
+  },
+  onEmployeeRunFailed: (callback: (payload: EmployeeRunFailurePayload) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, payload: EmployeeRunFailurePayload) => callback(payload);
+    ipcRenderer.on("employee:run-failed", handler);
+    return () => ipcRenderer.removeListener("employee:run-failed", handler);
   },
   onActiveTab: (callback: (payload: { id: string | null; cwd: string; isRemote?: boolean; sessions?: SessionListItem[] }) => void): (() => void) => {
     const handler = (_e: Electron.IpcRendererEvent, payload: { id: string; cwd: string; isRemote?: boolean; sessions?: SessionListItem[] }) =>
@@ -356,6 +365,15 @@ const api: AppApi = {
       ipcRenderer.invoke("project:add-remote", remote),
     delete: (id: string): Promise<boolean> => ipcRenderer.invoke("project:delete", id),
     addWsl: (distro: string, path: string): Promise<any> => ipcRenderer.invoke("project:add-wsl", distro, path),
+  },
+  employee: {
+    list: (): Promise<EmployeeListItem[]> => ipcRenderer.invoke("employee:list"),
+    add: (input: NewEmployee): Promise<EmployeeListItem> => ipcRenderer.invoke("employee:add", input),
+    update: (id: string, patch: EmployeePatch): Promise<EmployeeListItem | undefined> => ipcRenderer.invoke("employee:update", id, patch),
+    delete: (id: string): Promise<boolean> => ipcRenderer.invoke("employee:delete", id),
+    sessions: (id: string): Promise<SessionListItem[]> => ipcRenderer.invoke("employee:sessions", id),
+    reports: (id: string): Promise<EmployeeReportEntry[]> => ipcRenderer.invoke("employee:reports", id),
+    sendReportFeedback: (id: string, reportName: string, verdict: "useful" | "false-positive" | "handled"): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke("employee:feedback", id, reportName, verdict),
   },
 
   model: {

@@ -49,11 +49,38 @@ export const PROGRAM_STATUS_ENV = "PI_PROGRAM_STATUS";
 
 /** Spread into a directly spawned pi child's env.
  *  NEVER into the app's own `process.env` — that would leak into unrelated children. */
+/**
+ * 下一个 spawn 的一次性 env 覆盖（员工无人值守轮次专用；2026-11-07）。
+ *
+ * 为什么不是参数：piEnv/piShellPrefix 是所有 spawn 点的合流出口（审批闸
+ * 完备性测试盯着），加参数就要改全部调用点并逐点传「这是不是员工轮次」。
+ * 模块级覆盖让调度器在 spawn 前设一次、spawn 后即清。**必须一次性**：忘记
+ * 清掉会让下一个普通会话继承只读档——take() 语义（取出即清）是唯一安全形状。
+ */
+let unattendedOverride: Record<string, string> | null = null;
+
+/** 调度器在 spawn 一个无人值守轮次前调用；下一个 piEnv/piShellPrefix 消费它。 */
+export function setUnattendedEnvOverride(override: Record<string, string>): void {
+  unattendedOverride = { ...override };
+}
+
+/** 消费一次性覆盖（取出即清）。 */
+export function takeUnattendedEnvOverride(): Record<string, string> | null {
+  const o = unattendedOverride;
+  unattendedOverride = null;
+  return o;
+}
+
 export function piEnv(): Record<string, string> {
-  return { ...approvalEnv(), [CLIPBOARD_OSC52_ENV]: "1", [PROGRAM_STATUS_ENV]: "1" };
+  const override = takeUnattendedEnvOverride();
+  return { ...approvalEnv(), [CLIPBOARD_OSC52_ENV]: "1", [PROGRAM_STATUS_ENV]: "1", ...(override ?? {}) };
 }
 
 /** Prefix a WSL/SSH command string so the far-side pi sees the same values. */
 export function piShellPrefix(): string {
-  return `${approvalShellPrefix()}export ${CLIPBOARD_OSC52_ENV}=1; export ${PROGRAM_STATUS_ENV}=1; `;
+  const override = takeUnattendedEnvOverride();
+  const overridePrefix = Object.entries(override ?? {})
+    .map(([key, value]) => `export ${key}=${value}; `)
+    .join("");
+  return `${approvalShellPrefix()}${overridePrefix}export ${CLIPBOARD_OSC52_ENV}=1; export ${PROGRAM_STATUS_ENV}=1; `;
 }

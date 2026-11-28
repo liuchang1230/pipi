@@ -37,6 +37,7 @@
  * `pi` invocation here goes through an INTERACTIVE shell, because that is where
  * nvm/asdf put pi and where the app's own session spawn already looks.
  */
+import { existsSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { isWriteBlocked, readJsonRecoverable, writeJsonAtomic } from "./json-store";
@@ -222,59 +223,158 @@ export function interactiveShellCommand(command: string): string {
   return `bash -ic '${command}'`;
 }
 
-/**
- * 用户显式打开「精简子代理工具面」时我们写进 `subagents.disabledFeatures` 的功能族
- * （ADR 0019 决策 3）。
+/** pi-subagents 真正读取配置的路径（包里的 `getConfigPath()`）：
+ *  `<agentHome>/extensions/subagent/config.json`。
  *
- * 为什么是这三个：`panes`（pi 的 TUI 分屏，app 不是 TUI）、`schedules`
- * （定时启动的 run）、`lane-metadata`（workflow lane 的元数据显示）在 app 里都没有
- * 消费者，而 `watchdog` / `gates` / `preflight` 是审查与安全检查——省 schema 不能拿
- * 它们换；`missions` 留着，因为它承载 run 的可恢复状态（用户终端里可能在用）。
- *
- * 诚实边界：**没有实测这三个族具体省多少字符**（全关的上限是 18,239 → 10,263）。
- * 这条清单只承诺「不碰语义」，不承诺某个数字。
- */
-export const OWN_SUBAGENT_DISABLED_FEATURES = ["panes", "schedules", "lane-metadata"] as const;
-
-/** 只有「缺席」或「完全落在我们自己写过的集合里」才认为那个键是我们的。
- *  用户手写过别的组合（哪怕只是加了 `watchdog`）→ 一律不动。 */
-export function isOwnDisabledFeatures(value: unknown): boolean {
-  if (!Array.isArray(value)) return false;
-  return value.every((v) => typeof v === "string" && (OWN_SUBAGENT_DISABLED_FEATURES as readonly string[]).includes(v));
+ *  为什么不能写 settings.json：`pi-subagents` 的 `subagents.*` 设置只解析
+ *  `defaultModel` / `agentOverrides` / `modelScope` 等，**不解析** `disabledFeatures`
+ *  与 `scheduledRuns`（0.78.0 与 0.84.0 的 `src/extension/config.js` 都只读这个
+ *  config.json）。旧版本写错文件的后果不是报错，而是「开关看着打开了、实际零效果」。 */
+export function subagentConfigPath(agentHome: string): string {
+  return join(agentHome, "extensions", "subagent", "config.json");
 }
 
 /**
- * Pure: project the app's 「精简子代理工具面」 switch onto
- * `subagents.disabledFeatures`, preserving every other key under `subagents`
- * (the model pin, the user's `defaultModel`, other overrides) exactly as
- * mergeSubagentOverrides does. Only our own value is ever rewritten or removed.
+ * 用户显式打开「精简子代理工具面」时我们写进 `disabledFeatures` 的功能族
+ * （ADR 0019 决策 3）。
+ *
+ * 为什么是这两个：`panes`（pi 的 TUI 分屏，app 不是 TUI）与 `lane-metadata`
+ * （workflow lane 的元数据显示）在 app 里都没有消费者，而 `watchdog` / `gates` /
+ * `preflight` 是审查与安全检查——省 schema 不能拿它们换；`missions` 留着，因为它
+ * 承载 run 的可恢复状态（用户终端里可能在用）。
+ *
+ * 为什么 `schedules` 不在这个数组里：pi-subagents 明确拒绝它
+ * （`config.disabledFeatures does not accept "schedules"; set
+ * config.scheduledRuns.enabled to false instead`），照写会让**整个扩展加载失败**。
+ * 定时 run 由 `scheduledRuns.enabled: false` 关掉（见 mergeSubagentToolSurface）。
+ *
+ * 诚实边界：0.84.0 起模型面 schema 已是「13 个顶层参数 + 开放 `options`」（~2k 字符），
+ * 这两个族不再能省出老版本那种量级；开关保留的语义是「运行时拒绝 + 描述/guide 文本」。
+ * 这条清单只承诺「不碰语义」，不承诺某个数字。
  */
-export function mergeSubagentDisabledFeatures(
-  settings: Record<string, unknown>,
+export const OWN_SUBAGENT_DISABLED_FEATURES = ["panes", "lane-metadata"] as const;
+
+/** 旧版本曾把 `schedules` 写进清单；清理时必须仍认得它，否则迁移会把它当用户值。 */
+const OWN_SUBAGENT_FEATURE_NAMES = ["panes", "schedules", "lane-metadata"] as const;
+
+/** 只有「缺席」或「完全落在我们写过的集合里」才认为那个键是我们的。
+ *  用户手写过别的组合（哪怕只是加了 `watchdog`）→ 一律不动。 */
+export function isOwnDisabledFeatures(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return value.every((v) => typeof v === "string" && (OWN_SUBAGENT_FEATURE_NAMES as readonly string[]).includes(v));
+}
+
+function sameFeatureList(value: unknown, expected: readonly string[]): boolean {
+  return Array.isArray(value) && value.length === expected.length && value.every((v, i) => v === expected[i]);
+}
+
+/**
+ * Pure: project the app's 「精简子代理工具面」 switch onto pi-subagents'
+ * **config.json**, preserving every key we do not own (`toolDescriptionMode`, the
+ * user's `disabledFeatures`, `scheduledRuns.maxPending`, …).
+ *
+ * Owned values (anything else backs off untouched):
+ *   - `disabledFeatures`: absent, or a subset of the three names we ever wrote;
+ *   - `scheduledRuns.enabled`: absent or `false`. An explicit `true` is the user
+ *     asking for scheduled runs — we keep panes/lane-metadata trimmed but leave
+ *     schedules alone rather than overrule them.
+ */
+export function mergeSubagentToolSurface(
+  config: Record<string, unknown>,
   enabled: boolean,
-): { settings: Record<string, unknown>; changed: boolean } {
-  if (!isPlainObject(settings.subagents) && settings.subagents !== undefined) return { settings, changed: false };
-  const subagents: Record<string, unknown> = { ...(settings.subagents as Record<string, unknown> | undefined) };
-  const current = subagents.disabledFeatures;
-  if (current !== undefined && !isOwnDisabledFeatures(current)) return { settings, changed: false };
+): { config: Record<string, unknown>; changed: boolean } {
+  if (!isPlainObject(config)) return { config, changed: false };
+  const current = config.disabledFeatures;
+  if (current !== undefined && !isOwnDisabledFeatures(current)) return { config, changed: false };
+
+  const next: Record<string, unknown> = { ...config };
+  let changed = false;
+  const scheduled = config.scheduledRuns;
+  const scheduledIsOurs =
+    scheduled === undefined ||
+    (isPlainObject(scheduled) && (scheduled.enabled === undefined || scheduled.enabled === false));
 
   if (enabled) {
-    if (isOwnDisabledFeatures(current)) return { settings, changed: false };
-    subagents.disabledFeatures = [...OWN_SUBAGENT_DISABLED_FEATURES];
+    if (!sameFeatureList(current, OWN_SUBAGENT_DISABLED_FEATURES)) {
+      next.disabledFeatures = [...OWN_SUBAGENT_DISABLED_FEATURES];
+      changed = true;
+    }
+    if (scheduledIsOurs && !(isPlainObject(scheduled) && scheduled.enabled === false)) {
+      next.scheduledRuns = { ...(isPlainObject(scheduled) ? scheduled : {}), enabled: false };
+      changed = true;
+    }
   } else {
-    if (current === undefined) return { settings, changed: false };
-    delete subagents.disabledFeatures;
+    if (current !== undefined) {
+      delete next.disabledFeatures;
+      changed = true;
+    }
+    if (isPlainObject(scheduled) && scheduled.enabled === false) {
+      const pruned: Record<string, unknown> = { ...scheduled };
+      delete pruned.enabled;
+      if (Object.keys(pruned).length === 0) delete next.scheduledRuns;
+      else next.scheduledRuns = pruned;
+      changed = true;
+    }
   }
+  return { config: next, changed };
+}
+
+/**
+ * 旧版本把 `disabledFeatures` 写在 pi 的 settings.json（pi-subagents 从不读那里）。
+ * 只删我们自己写过的那个键，其他 `subagents.*`（含模型 pin）原样保留；迁移是一次性的。
+ */
+export function stripLegacySubagentDisabledFeatures(
+  settings: Record<string, unknown>,
+): { settings: Record<string, unknown>; changed: boolean } {
+  if (!isPlainObject(settings.subagents)) return { settings, changed: false };
+  const subagents: Record<string, unknown> = { ...settings.subagents };
+  if (subagents.disabledFeatures === undefined || !isOwnDisabledFeatures(subagents.disabledFeatures)) {
+    return { settings, changed: false };
+  }
+  delete subagents.disabledFeatures;
   const next: Record<string, unknown> = { ...settings };
   if (Object.keys(subagents).length === 0) delete next.subagents;
   else next.subagents = subagents;
   return { settings: next, changed: true };
 }
 
-/** Best-effort: write (or clear) the disabledFeatures key. Returns whether the
- *  file changed. */
+/** Read pi-subagents' config.json, mutate a copy, write it back atomically when
+ *  it changed. An unparseable file is never overwritten (json-store blocks the
+ *  write). An empty result deletes the file: absent config = the extension's
+ *  defaults, and it is a file we created only when the switch was on. */
+function updateSubagentConfig(
+  agentHome: string,
+  mutate: (config: Record<string, unknown>) => { config: Record<string, unknown>; changed: boolean },
+): boolean {
+  const file = subagentConfigPath(agentHome);
+  try {
+    const { value } = readJsonRecoverable<Record<string, unknown>>(file, {});
+    if (!isPlainObject(value)) return false; // 不是对象：用户/扩展的文件，不碰
+    const { config, changed } = mutate(value);
+    if (!changed) return false;
+    if (isWriteBlocked(file)) return false;
+    if (Object.keys(config).length === 0) {
+      if (existsSync(file)) rmSync(file);
+      return true;
+    }
+    writeJsonAtomic(file, config);
+    return true;
+  } catch (error) {
+    console.error(
+      `[pi-settings] could not update ${file}:`,
+      error instanceof Error ? error.message : String(error),
+    );
+    return false;
+  }
+}
+
+/** Best-effort: apply the 「精简子代理工具面」 switch to pi-subagents' own
+ *  config.json, and migrate the old (inert) settings.json key away.
+ *  Returns whether any file changed. */
 export function ensureSubagentToolSurface(enabled: boolean, agentHome = agentHomeDir()): boolean {
-  return updatePiSettings(agentHome, (settings) => mergeSubagentDisabledFeatures(settings, enabled));
+  const migrated = updatePiSettings(agentHome, stripLegacySubagentDisabledFeatures);
+  const updated = updateSubagentConfig(agentHome, (config) => mergeSubagentToolSurface(config, enabled));
+  return migrated || updated;
 }
 
 /**

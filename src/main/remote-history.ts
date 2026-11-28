@@ -79,3 +79,12 @@ export function saveRemoteHistory(entry: { host: string; user: string; port?: nu
   writeHistory(list);
   return item;
 }
+
+/** 按「host+user+port+agentDir」精确匹配的已保存密码（employee-persona 同款判据）。
+ *  找不到或不匹配返回 undefined——**绝不猜**：密码只来自用户显式保存的那一条。 */
+export function findSavedPassword(target: { host: string; user: string; port?: number; agentDir?: string }): string | undefined {
+  const port = target.port ?? 22;
+  return listRemoteHistory().find(
+    (h) => h.host === target.host && h.user === target.user && (h.port ?? 22) === port && (h.agentDir ?? "") === (target.agentDir ?? ""),
+  )?.password;
+}

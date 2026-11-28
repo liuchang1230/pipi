@@ -531,6 +531,34 @@ describe("the gate itself (pi.on tool_call)", () => {
     expect(parts.detail).toContain("git clean -fdx");
   });
 
+  describe("readonly policy (员工无人值守轮次的机械只读档)", () => {
+  it("readPolicy accepts it; it is not a user-selectable global", () => {
+    expect(gate.readPolicy({ [gate.POLICY_ENV]: "readonly" })).toBe("readonly");
+    expect(shared.USER_SELECTABLE_POLICIES).not.toContain("readonly");
+  });
+
+  it("blocks bash outright without any dialog", async () => {
+    const harness = setup("readonly");
+    const ctx: Ctx = { cwd: "/p", ui: { confirm: async () => { throw new Error("must not ask"); } } };
+    const result = (await harness.call({ toolName: "bash", input: { command: "ls -la" } }, ctx)) as { block: boolean; reason: string };
+    expect(result.block).toBe(true);
+    expect(result.reason).toContain("只读");
+  });
+
+  it("blocks writes into the territory but allows the employee's own agentDir", async () => {
+    const harness = setup("readonly");
+    const ctx: Ctx = { cwd: "/p", ui: { confirm: async () => { throw new Error("must not ask"); } } };
+    // 辖区内的写 → 拒
+    const denied = (await harness.call({ toolName: "write", input: { path: "/p/src/auth.ts", content: "x" } }, ctx)) as { block: boolean; reason: string };
+    expect(denied.block).toBe(true);
+    // 员工自己的 agentDir（记忆/报告）→ 放行
+    const allowed = await harness.call({ toolName: "write", input: { path: "/home/u/.pi/agent/employees/e-1/reports/2026-11-07.md", content: "报告" } }, ctx);
+    expect(allowed).toBeUndefined();
+    // read/grep 根本不过门
+    expect(await harness.call({ toolName: "read", input: { path: "/p/x.ts" } }, ctx)).toBeUndefined();
+  });
+});
+
   it("refuses rather than allowing when it cannot ask at all", async () => {
     const harness = setup("destructive");
     const result = (await harness.call(dangerous, { cwd: "/p", ui: {} })) as { block: boolean; reason: string };

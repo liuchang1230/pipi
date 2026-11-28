@@ -1,15 +1,15 @@
 // SessionIndex tests — the interface is the test surface.
 //
 // Both backend adapters (local fs, WSL distro) are exercised through the same
-// seam: cached / refresh / startPolling / onAnyChange / invalidateFile. The
+// seam: cached / refresh / startPolling / onAnyChange / dropFile. The
 // WSL adapter is tested with an injected home resolver + path mapper (a temp
 // dir), so no wsl.exe spawn and no \\wsl$ UNC is involved.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from "node:fs";
+import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionIndex, localTarget, wslTarget, targetKey } from "../session-index";
-import { encodeCwd } from "../session-list";
+import { encodeCwd, parseSessionFile } from "../session-list";
 import { sameSessionPaths } from "../../shared/session-paths";
 
 let root: string;
@@ -36,7 +36,7 @@ function seedSession(dir: string, name: string, opts: { messages?: number; first
 
 /** The distro's per-cwd session dir inside the fake WSL root. Mirrors the
  *  module's layout: mapper(distro, home) + .pi/agent/sessions/<enc>. */
-const wslDirFor = (linuxCwd: string) => join(wslRoot, "home-tester", ".pi", "agent", "sessions", encodeCwd(linuxCwd));
+const wslDirFor = (linuxCwd: string) => join(wslRoot, "home", "tester", ".pi", "agent", "sessions", encodeCwd(linuxCwd));
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "session-index-"));
@@ -53,7 +53,9 @@ function makeIndex(): SessionIndex {
   const idx = new SessionIndex();
   idx.setAgentDir(agentDir);
   idx.setWslHomeResolver(async () => "/home/tester");
-  idx.setWslPathMapperForTests((_distro, home) => join(wslRoot, home.replace(/^\//, "").replace(/\//g, "-")));
+  // 新契约（员工 agentDir 变体）：mapper 收到的是「会话根」的 Linux 路径
+  // （宿主 = <home>/.pi/agent，员工 = agentDir），做忠实的 POSIX→Windows 映射。
+  idx.setWslPathMapperForTests((_distro, home) => join(wslRoot, ...home.replace(/^\//, "").split("/")));
   return idx;
 }
 
@@ -131,21 +133,90 @@ describe("local target", () => {
     expect(second[0]).toBe(before); // same reference → reused from cache
   });
 
-  it("invalidateFile drops the owning cwd cache so deleted files don't resurrect", async () => {
+  it("一次追加只读新那段：计数与名字都跟上（不是整份重读）", async () => {
+    const NL = String.fromCharCode(10);
     const idx = makeIndex();
     const cwd = "D:/work/proj";
     const dir = join(agentDir, "sessions", encodeCwd(cwd));
-    seedSession(dir, "a");
-    await idx.refresh(localTarget(), cwd);
-    expect(idx.cached(localTarget(), cwd)).toHaveLength(1);
-    idx.invalidateFile(join(dir, "a.jsonl"));
-    expect(idx.cached(localTarget(), cwd)).toBeUndefined();
+    const file = seedSession(dir, "a", { messages: 2, first: "第一问" });
+    const before = (await idx.refresh(localTarget(), cwd))[0]!;
+    expect(before.messageCount).toBe(2);
+    expect(before.name).toBeNull();
+
+    // pi 追加两条 + 一条改名（append-only，真实形状）。
+    appendFileSync(
+      file,
+      [
+        sessionLine("message", { message: { role: "assistant", content: "答" } }),
+        sessionLine("session_info", { name: "改名之后" }),
+        sessionLine("message", { message: { role: "user", content: "第三问" } }),
+      ].join(NL) + NL,
+      "utf8",
+    );
+    const after = (await idx.refresh(localTarget(), cwd))[0]!;
+    expect(after.messageCount).toBe(4);
+    expect(after.name).toBe("改名之后");
+    expect(after.firstMessage).toBe(before.firstMessage);
+    // 与「整份解析这份文件」的结论一致 —— 增量不得引入第二个真相。
+    const whole = parseSessionFile(file)!;
+    expect({ ...after, mtime: 0, size: 0 }).toEqual({ ...whole, mtime: 0, size: 0 });
   });
 
-  it("invalidateFile ignores paths without a sessions segment", () => {
+  it("文件被截断/替换时从头重来（不把旧计数带过来）", async () => {
+    const NL = String.fromCharCode(10);
+    const idx = makeIndex();
+    const cwd = "D:/work/proj";
+    const dir = join(agentDir, "sessions", encodeCwd(cwd));
+    const file = seedSession(dir, "a", { messages: 5, first: "旧的" });
+    expect((await idx.refresh(localTarget(), cwd))[0]!.messageCount).toBe(5);
+
+    // 换成一份更短的文件（写进同一个路径）：size < 已解析字节 → 必须整份重来。
+    writeFileSync(
+      file,
+      [
+        sessionLine("session", { id: "sess-a" }),
+        sessionLine("message", { message: { role: "user", content: "新的" } }),
+      ].join(NL) + NL,
+      "utf8",
+    );
+    const after = (await idx.refresh(localTarget(), cwd))[0]!;
+    expect(after.messageCount).toBe(1);
+    expect(after.firstMessage).toBe("新的");
+    expect(parseSessionFile(file)!.messageCount).toBe(1);
+  });
+
+  it("dropFile 只剔那一行：删一个会话不该让整份列表作废", async () => {
+    // 契约（2026-11-05 修）：删一行只改一行 —— 同目录其他会话的缓存与解析状态都留着。
+    // 旧实现（invalidateFile）整目录丢弃，远程侧还会把 hydratedCount 归零，于是删一个
+    // 会话 = 所有会话重新水合。
+    const idx = makeIndex();
+    const cwd = "D:/work/proj";
+    const dir = join(agentDir, "sessions", encodeCwd(cwd));
+    seedSession(dir, "a", { messages: 2 });
+    seedSession(dir, "b", { messages: 3 });
+    seedSession(dir, "c", { messages: 4 });
+    const before = await idx.refresh(localTarget(), cwd);
+    const keepB = before.find((e) => e.path.endsWith("b.jsonl"))!;
+    const keepC = before.find((e) => e.path.endsWith("c.jsonl"))!;
+
+    rmSync(join(dir, "a.jsonl"));
+    idx.dropFile(join(dir, "a.jsonl"));
+
+    const after = idx.cached(localTarget(), cwd);
+    expect(after).toHaveLength(2);
+    // 被删的那行不复活，其余行**还是同一个对象**（没有重新解析）。
+    expect(after?.find((e) => e.path.endsWith("a.jsonl"))).toBeUndefined();
+    expect(after?.find((e) => e.path.endsWith("b.jsonl"))).toBe(keepB);
+    expect(after?.find((e) => e.path.endsWith("c.jsonl"))).toBe(keepC);
+    // 下一次 refresh 也不会把它带回来（文件确实没了）。
+    const again = await idx.refresh(localTarget(), cwd);
+    expect(again).toHaveLength(2);
+  });
+
+  it("dropFile ignores paths without a sessions segment", () => {
     const idx = makeIndex();
     // Must not throw and must not disturb other caches.
-    idx.invalidateFile("D:/some/random/path/file.jsonl");
+    idx.dropFile("D:/some/random/path/file.jsonl");
   });
 
   it("setAgentDir clears only local caches", async () => {
@@ -193,10 +264,10 @@ describe("wsl target", () => {
     const otherRoot = join(root, "wsl-home-2");
     idx.setWslPathMapperForTests((distro, home) =>
       distro === "u"
-        ? join(wslRoot, home.replace(/^\//, "").replace(/\//g, "-"))
-        : join(otherRoot, home.replace(/^\//, "").replace(/\//g, "-")),
+        ? join(wslRoot, ...home.replace(/^\//, "").split("/"))
+        : join(otherRoot, ...home.replace(/^\//, "").split("/")),
     );
-    seedSession(join(otherRoot, "home-tester", ".pi", "agent", "sessions", encodeCwd(cwd)), "from-deb", { first: "distro deb" });
+    seedSession(join(otherRoot, "home", "tester", ".pi", "agent", "sessions", encodeCwd(cwd)), "from-deb", { first: "distro deb" });
 
     const u = await idx.refresh(wslTarget("u"), cwd);
     const deb = await idx.refresh(wslTarget("debian"), cwd);
@@ -206,28 +277,36 @@ describe("wsl target", () => {
     expect(targetKey(wslTarget("u"))).not.toBe(targetKey(wslTarget("debian")));
   });
 
-  it("invalidateFile handles UNC-style paths (forward-slash normalized)", async () => {
+  it("dropFile 接受正斜杠形状的路径（缓存里是反斜杠也认）", async () => {
     const idx = makeIndex();
     const cwd = "/home/tester/proj";
     seedSession(wslDirFor(cwd), "a");
+    seedSession(wslDirFor(cwd), "b");
     await idx.refresh(wslTarget("ubuntu"), cwd);
-    expect(idx.cached(wslTarget("ubuntu"), cwd)).toHaveLength(1);
-    // UNC path as the app hands it around:
-    // \\wsl$\ubuntu\home\tester\.pi\agent\sessions\<enc>\a.jsonl
-    const unc = "\\\\wsl$\\ubuntu\\home\\tester\\.pi\\agent\\sessions\\" + encodeCwd(cwd) + "\\a.jsonl";
-    idx.invalidateFile(unc);
-    expect(idx.cached(wslTarget("ubuntu"), cwd)).toBeUndefined();
+    expect(idx.cached(wslTarget("ubuntu"), cwd)).toHaveLength(2);
+    // 生产里 WSL / UNC 路径的写法出现过三种（反斜杠、正斜杠、UNC）：比较前统一。
+    const real = join(wslDirFor(cwd), "a.jsonl");
+    idx.dropFile(real.replace(/\\/g, "/"));
+    const left = idx.cached(wslTarget("ubuntu"), cwd) ?? [];
+    expect(left).toHaveLength(1);
+    expect(left[0]!.path.endsWith("b.jsonl")).toBe(true);
   });
 
-  it("invalidateFile on one distro leaves the other distro's cache intact", async () => {
+  it("dropFile 不误伤另一个目标里同名编码的目录", async () => {
+    // 归属靠**目录**（缓存那一行自己的路径），不靠从 enc 反推 cwd —— 于是两个目标
+    // 即使编码出同一个段名，也各管各的。
     const idx = makeIndex();
     const cwd = "/home/tester/proj";
-    seedSession(wslDirFor(cwd), "a");
+    const wslDir = wslDirFor(cwd);
+    const localDir = join(agentDir, "sessions", encodeCwd(cwd));
+    seedSession(wslDir, "a");
+    seedSession(localDir, "a");
     await idx.refresh(wslTarget("ubuntu"), cwd);
-    await idx.refresh(wslTarget("debian"), cwd); // mapper roots differ by distro? No — same fake root; cache keys differ
-    idx.invalidateFile("\\\\wsl$\\ubuntu\\home\\tester\\.pi\\agent\\sessions\\" + encodeCwd(cwd) + "\\a.jsonl");
-    expect(idx.cached(wslTarget("ubuntu"), cwd)).toBeUndefined();
-    expect(idx.cached(wslTarget("debian"), cwd)).toHaveLength(1);
+    await idx.refresh(localTarget(), cwd);
+
+    idx.dropFile(join(localDir, "a.jsonl"));
+    expect(idx.cached(localTarget(), cwd)).toEqual([]);
+    expect(idx.cached(wslTarget("ubuntu"), cwd)).toHaveLength(1);
   });
 
   it("unresolvable home keeps the previous list", async () => {

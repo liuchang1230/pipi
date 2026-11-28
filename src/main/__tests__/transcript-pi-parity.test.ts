@@ -90,3 +90,62 @@ describe("sessionContextMessages mirrors pi", () => {
     expect(sessionContextMessages(entries as TranscriptEntry[], null)).toEqual([]);
   });
 });
+
+// `context_edit` is append-only model-context surgery (`/tree` delete / replace).
+// It was introduced upstream at 0.85.0 and this mirror missed it until 2026-11-03:
+// the chat view showed messages pi's model context no longer contained. Both
+// shapes are pinned here against pi itself:
+//   replacement: null            → the target is OMITTED from the message list
+//   replacement: { content: ... } → only its content is replaced
+// The edit belongs to the compaction-filtered context, so the oracle is still
+// buildSessionContext over the whole file.
+describe("sessionContextMessages mirrors pi's context edits", () => {
+  const withEdits = (edit: Record<string, unknown>): string =>
+    [
+      { type: "session", id: "s0", parentId: null, version: 3 },
+      { type: "message", id: "u1", parentId: "s0", message: { role: "user", content: [{ type: "text", text: "delete me" }] } },
+      { type: "message", id: "a1", parentId: "u1", message: { role: "assistant", content: [{ type: "text", text: "keep" }] } },
+      { type: "context_edit", id: "ce1", parentId: "a1", timestamp: "2026-01-01T00:00:00.000Z", ...edit },
+      { type: "message", id: "a2", parentId: "ce1", message: { role: "assistant", content: [{ type: "text", text: "done" }] } },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join("\n") + "\n";
+
+  it("drops a target whose replacement is null, exactly like pi", async () => {
+    const content = withEdits({ targetId: "u1", replacement: null });
+    const oracleMessages = buildSessionContext(parseSessionEntries(content)).messages;
+    expect((oracleMessages as Array<{ role: string }>).map((m) => m.role)).toEqual(["assistant", "assistant"]);
+
+    const { entries, leafId } = parseTreeEntries(content);
+    expect(sessionContextMessages(entries as TranscriptEntry[], leafId)).toEqual(oracleMessages);
+    expect(await transcriptFromContent(content)).toEqual(oracleMessages);
+  });
+
+  it("replaces only the target's content, exactly like pi", async () => {
+    const content = withEdits({ targetId: "a1", replacement: { content: "rewritten" } });
+    const oracleMessages = buildSessionContext(parseSessionEntries(content)).messages;
+    expect(oracleMessages[1]).toMatchObject({ role: "assistant", content: [{ type: "text", text: "rewritten" }] });
+
+    const { entries, leafId } = parseTreeEntries(content);
+    expect(sessionContextMessages(entries as TranscriptEntry[], leafId)).toEqual(oracleMessages);
+    expect(await transcriptFromContent(content)).toEqual(oracleMessages);
+    // u1 is untouched: a replacement only applies to its own target.
+    expect((oracleMessages as Array<{ role: string }>).map((m) => m.role)).toEqual(["user", "assistant", "assistant"]);
+  });
+
+  it("the last edit for a target wins", () => {
+    const content =
+      [
+        { type: "session", id: "s0", parentId: null, version: 3 },
+        { type: "message", id: "u1", parentId: "s0", message: { role: "user", content: [{ type: "text", text: "original" }] } },
+        { type: "context_edit", id: "ce1", parentId: "u1", targetId: "u1", replacement: null },
+        { type: "context_edit", id: "ce2", parentId: "ce1", targetId: "u1", replacement: { content: "restored" } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n";
+    const oracleMessages = buildSessionContext(parseSessionEntries(content)).messages;
+    const { entries, leafId } = parseTreeEntries(content);
+    expect(sessionContextMessages(entries as TranscriptEntry[], leafId)).toEqual(oracleMessages);
+    expect(oracleMessages[0]).toMatchObject({ role: "user", content: "restored" });
+  });
+});

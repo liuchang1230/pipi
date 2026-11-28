@@ -12,6 +12,7 @@ import { compactionSummaryOf } from "../../../shared/transcript";
 import { useFailureStore } from "./failureStore";
 import { projectSubagentLanes, type SubagentLane } from "../../../shared/subagent-lane";
 import { decodePiEvent, streamKeyOf } from "../../../shared/pi-events";
+import { isStalePiBundleError } from "../../../shared/stale-pi";
 /**
  * 回合级失败留痕：模型/上游把这一轮打断时，红色横幅只活在当前 tab 的 store 里
  * （换 tab、重连、重渲染就没了），用户回头问「刚才那次为什么失败」无从回答。
@@ -97,6 +98,16 @@ export interface ExitBanner {
 export function exitBannerText(code: number | undefined, detail: string | null | undefined): ExitBanner {
   if (code === 0) return { kind: "clean", headline: "Pi 已正常退出，会话已保存在服务器上", detail: null };
   const cause = detail && !SHELL_NOISE.test(detail) ? detail.slice(0, 160) : null;
+  if (cause && isStalePiBundleError(detail)) {
+    // The tab was running the pre-upgrade bundle; its lazy provider chunk is
+    // gone after the in-place install. The session is intact — a fresh tab (and
+    // the one-shot auto-restart in main) is the fix, not a bug report.
+    return {
+      kind: "crash",
+      headline: "远程 pi 在本次升级前就已启动，旧进程已失效",
+      detail: "关闭并重开这个标签即可继续（会话保存在服务器上，不会丢）。若重开仍报同样的错，请在服务器上重装 pi。",
+    };
+  }
   if (cause && CONNECTION_LOSS.test(cause)) {
     return { kind: "connection", headline: "与服务器的连接已断开（远端 Pi 已随会话结束）", detail: cause };
   }
@@ -207,6 +218,8 @@ export interface ChatTabState {
   modelId?: string;
   modelProvider?: string;
   thinkingLevel?: string;
+  /** 这个模型的「思考」是否有真档位（`false`＝只有开/关，给菜单就是假选择）。 */
+  thinkingSelectable?: boolean;
   sessionName?: string | null;
   booted: boolean;
   exited: boolean;
@@ -219,6 +232,15 @@ export interface ChatTabState {
   bootStage?: "connecting" | "starting" | "ready";
   /** History has been fetched at least once (guards ready-signal re-ask). */
   historyLoaded?: boolean;
+  /**
+   * 这条会话**上下文**一共多少条消息（main 报的 `total`）—— 与 `messages.length`（这次窗口
+   * 读到了多少）是两件事。两者之差就是「更早的 N 条这次没读到」，聊天顶部那句「更早的在
+   * 会话树里」用的就是它。窗口覆盖整个上下文时两者相等（差为 0，什么都不显示）。
+   *
+   * 2026-11-03 之前 `total` 只被 `initMessages` 用来算 `keepCount`（保留屏上旧行），
+   * 冷开时旧行是空的，于是「知道会话还有 180 条却什么都不说」——`docs/diagnosis/2026-11-03-chat-oldest-unreachable.md`。
+   */
+  historyTotal?: number;
   lastError?: string;
   pendingUserText?: string;
   /** Command id of the prompt awaiting pi's response frame (the optimistic
@@ -334,10 +356,30 @@ interface ChatStore {
    * Omit `tailOf` for a full snapshot (first open, fork/navigation).
    */
   initMessages: (tabId: string, messages: unknown[], tailOf?: { total: number }, opts?: { afterCompaction?: boolean }) => void;
+  /** 早期填充模型（会话文件的 `model_change`，见 shared/session-model.ts）。
+   *  **只在还没有值时写**：`state_ready` 是「现在」的权威，晚到的文件结论不许盖掉它。 */
+  setSessionModel: (tabId: string, model: { provider?: string; modelId: string }) => void;
+  /** 会话级行为的乐观补丁（切档位/排队模式/自动压缩、set_model 成功回执）。
+   *  内部走 `state_ready`（缺席即清空），所以补丁未携带的字段由 store 负责携带当前值
+   *  ——组件自己拼三元组会把这份隐性知识手抳在调用点（历史教训：ChatPane 曾四处手抳）。
+   *  真正的 `get_state` 回执永远是权威，随后盖掉这里的一切。 */
+  patchSessionState: (
+    tabId: string,
+    patch: {
+      model?: { name?: string; id?: string; provider?: string } | null;
+      thinkingLevel?: string | null;
+      steeringMode?: string;
+      followUpMode?: string;
+      autoCompactionEnabled?: boolean;
+    },
+  ) => void;
   markHistoryLoading: (tabId: string) => void;
   /** displayText is kept in the chat bubble; message is the private expanded
    * payload sent to Pi (for example @file contents). */
   sendPrompt: (tabId: string, message: string, images?: Array<{ type: "image"; data: string; mimeType: string }>, displayText?: string) => Promise<void>;
+  /** 清掉输入框上方那条错误浮层（用户点了「知道了」）。不写造假的成功状态：
+   *  `turn` 仍是 failed，真相留在转录里那一行。 */
+  clearLastError: (tabId: string) => void;
   /** Read-and-clear the composer restore request (see ChatTabState.restoreInput). */
   consumeRestoreInput: (tabId: string) => string | undefined;
   /** The app is about to send pi a `/compact` RPC: mark the next compaction as
@@ -902,6 +944,57 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     }));
   },
 
+  setSessionModel: (tabId, model) => {
+    const st = get().states[tabId];
+    if (!st) return;
+    // 已经有值（state_ready 先到了，或用户刚切过模型）→ 不动。文件给的是「上次运行时」，
+    // 它只配填空，不配纠正。
+    if (st.modelId || st.modelProvider) return;
+    set((s) => {
+      const cur = s.states[tabId];
+      if (!cur || cur.modelId || cur.modelProvider) return {};
+      return {
+        states: {
+          ...s.states,
+          [tabId]: {
+            ...cur,
+            modelProvider: model.provider,
+            modelId: model.modelId,
+            // 名字留空：芯片按 id 显示（`modelLabel` 认 id 优先），tooltip 里有 provider/id。
+            modelName: model.modelId,
+          },
+        },
+      };
+    });
+  },
+  patchSessionState: (tabId, patch) => {
+    const st = get().states[tabId];
+    if (!st) return;
+    get().applyEvent(tabId, {
+      type: "state_ready",
+      // 未携带 model/thinkingLevel 时携带当前值：state_ready 对缺席字段的态度是
+      // 「清空」，不带就等于抹掉用户正在看的模型/档位。
+      model:
+        patch.model !== undefined
+          ? patch.model
+          : st.modelId
+            ? { id: st.modelId, name: st.modelName, provider: st.modelProvider }
+            : null,
+      sessionName: st.sessionName ?? null,
+      thinkingLevel: patch.thinkingLevel !== undefined ? patch.thinkingLevel : (st.thinkingLevel ?? null),
+      // 模式字段只在补丁明说时才写：applyEvent 对缺席的处理本来就是「沿用」，
+      // false 是合法值（自动压缩可以关），不能用真值判断吞掉。
+      ...(patch.steeringMode !== undefined ? { steeringMode: patch.steeringMode } : {}),
+      ...(patch.followUpMode !== undefined ? { followUpMode: patch.followUpMode } : {}),
+      ...(patch.autoCompactionEnabled !== undefined ? { autoCompactionEnabled: patch.autoCompactionEnabled } : {}),
+    });
+  },
+  clearLastError: (tabId) =>
+    set((s) => {
+      const cur = s.states[tabId];
+      if (!cur?.lastError) return {};
+      return { states: { ...s.states, [tabId]: { ...cur, lastError: undefined } } };
+    }),
   initMessages: (tabId, messages, tailOf, opts) => {
     get().ensure(tabId);
     // A tail snapshot keeps the history the user is already looking at: the
@@ -988,6 +1081,10 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
           messages: merged,
           booted: true,
           historyLoaded: true,
+          historyTotal: Math.max(tailOf?.total ?? 0, merged.length),
+          // 会话真实条数：`tailOf.total` 是 main 报的上下文长度（窗口没闭合时就是 pi 的
+          // messageCount），缝合可能让手上条数更多（压缩后重建 / 尾部刷新保留了旧行），
+          // 取大者才是「这条会话说得出多少条」。
           // The 「压缩完成」 notice is TRANSIENT: it exists only until a fresh
           // snapshot arrives (mount / switch back from the terminal view / `/new`
           // / fork / navigation). From then on the snapshot is authoritative —
@@ -1060,6 +1157,9 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       const maxAttempts = event.maxAttempts ?? 5;
       const seconds = Math.max(1, Math.round((event.delayMs ?? 0) / 1000));
       const cause = typeof event.detail === "string" && event.detail.trim() ? `（${event.detail.trim().slice(0, 80)}）` : "";
+      // A stale-bundle reseat (shared/stale-pi.ts) is not a dropped connection:
+      // the server is fine, the old pi process is just out of date.
+      const upgrade = event.reason === "upgrade";
       patch({
         isStreaming: false,
         lastError: undefined,
@@ -1071,7 +1171,9 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
         turn: {
           phase: "reconnecting",
           lastActivityAt: Date.now(),
-          detail: `与服务器的连接已断开${cause}，正在自动重连（第 ${attempt}/${maxAttempts} 次，${seconds}s 后）`,
+          detail: upgrade
+            ? `远程 pi 已在磁盘上更新，正在用新版本重开此会话（第 ${attempt}/${maxAttempts} 次，${seconds}s 后）`
+            : `与服务器的连接已断开${cause}，正在自动重连（第 ${attempt}/${maxAttempts} 次，${seconds}s 后）`,
         },
       });
       return;
@@ -1090,6 +1192,8 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
         modelId: model?.id,
         modelProvider: model?.provider,
         thinkingLevel: (event.thinkingLevel as string | null | undefined) ?? undefined,
+        // 乐观更新（切档位）不带这个字段 → 沿用上一次的判定。
+        thinkingSelectable: (event.thinkingSelectable as boolean | undefined) ?? st.thinkingSelectable,
         sessionName: (event.sessionName as string | null) ?? undefined,
         steeringMode: (event.steeringMode as string | undefined) ?? st.steeringMode,
         followUpMode: (event.followUpMode as string | undefined) ?? st.followUpMode,
@@ -1704,6 +1808,28 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
         }
         return msgs;
       });
+      // 工具返回后模型还要想一会儿才出下一个事件。改前这里**不更新** turn，于是状态行
+      // 一直停在「正在执行 bash」，直到下一个 text/thinking delta 才跳（实测能停十几秒），
+      // 读者会以为命令还在跑。并发工具时报告仍在跑的那一条，否则说「等模型」。
+      if (type === "tool_execution_end") {
+        let runningName: string | undefined;
+        for (const message of useChatStore.getState().states[tabId]?.messages ?? []) {
+          for (const b of message.blocks) {
+            if (b.kind === "tool" && b.status === "streaming") {
+              runningName = b.name ?? runningName;
+              break;
+            }
+          }
+          if (runningName) break;
+        }
+        patch({
+          turn: {
+            phase: "tool",
+            lastActivityAt: Date.now(),
+            detail: runningName ? `正在执行 ${runningName}` : "工具已返回，等待模型…",
+          },
+        });
+      }
       return;
     }
     if (type === "extension_error") {

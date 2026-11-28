@@ -27,9 +27,12 @@
  * that lands inside such a line has no complete entry, and a fixed window would then
  * either skip the line or loop forever. Growing finds the line boundary; past the hard
  * cap the page says `window-too-large` and paging stops — bounded and honest, never a
- * loop. The same flag covers "this region cannot be framed at all" (a short read from a
- * file rewritten under us): what was framed is still returned, and paging stops instead
- * of splicing across a hole.
+ * loop. A page that only ran out of its OWN byte budget ends normally instead (cursor
+ * kept), because the same window frames on a fresh page: "this page is full" and "this
+ * region cannot be framed" are different facts and must not share a verdict
+ * (docs/diagnosis/2026-11-03.md). The same flag covers "this region cannot be framed at
+ * all" (a short read from a file rewritten under us): what was framed is still returned,
+ * and paging stops instead of splicing across a hole.
  */
 import { PAGE_BUDGET, projectedCodec, type EntryCodec, type SessionPage, type SessionPageBudget, type SessionPageCursor, type SessionPageDegradation } from "../shared/session-page";
 import type { TreeEntry } from "../shared/tree-build";
@@ -151,10 +154,11 @@ export function createSessionPages<T extends { id: string }>(source: ByteSource,
     }
 
     if (degraded === "window-too-large") {
-      // A single entry is bigger than the hard cap, or the region cannot be framed at all
-      // (the file was rewritten mid-read). Keep whatever WAS framed — one huge OLD line
-      // must not blank the recent conversation — and stop: no cursor, so the UI cannot
-      // click its way into a loop, and nothing is silently skipped.
+      // A single entry is bigger than what ANY page can hold (`hardMaxBytes` / `maxPageBytes`),
+      // or the region cannot be framed at all (the file was rewritten mid-read). Keep whatever
+      // WAS framed — one huge OLD line must not blank the recent conversation — and stop: no
+      // cursor, so the UI cannot click its way into a loop, and nothing is silently skipped.
+      // A page that merely ran out of its OWN bytes never gets here: see `fillOneWindow`.
       return { entries: newestFirst.slice().reverse(), cursor: null, eof: false, degraded, bytesRead, fileSize: size };
     }
     const eof = boundary <= 0;
@@ -196,10 +200,22 @@ export function createSessionPages<T extends { id: string }>(source: ByteSource,
           return true;
         }
         const next = Math.min(span * 4, budget.hardMaxBytes, boundary);
-        if (span >= budget.hardMaxBytes || span >= boundary || bytesRead + (next - span) > budget.maxPageBytes) {
+        // Growth has TWO ceilings and they mean different things:
+        //  - `hardMaxBytes` (or the file start): this region cannot be framed at all → degrade;
+        //  - `maxPageBytes`: THIS PAGE has spent its bytes. That is not the same sentence:
+        //    the same window frames fine on a fresh page (measured: a 2.6MB image tool result
+        //    was reported `window-too-large` only because the page had already used 3MB of its
+        //    6MB, and the dialog then disabled 「加载更早」 forever because the cursor went null —
+        //    docs/diagnosis/2026-11-03.md). So end the page NORMALLY and keep the cursor it has.
+        // Zero entries framed means the cursor would not move: an entry bigger than a whole
+        // PAGE really cannot be framed, and repeating the request would loop, so degrade.
+        const hardStop = span >= budget.hardMaxBytes || span >= boundary;
+        const budgetStop = !hardStop && bytesRead + (next - span) > budget.maxPageBytes;
+        if (hardStop || (budgetStop && newestFirst.length === 0)) {
           degraded = "window-too-large";
           return false;
         }
+        if (budgetStop) return false; // page-full: `boundary` is a real line start → cursor
         // Prepend only the newly needed prefix; the bytes already held stay held.
         const grow = next - span;
         const more = await readAt(start - grow, grow);

@@ -16,10 +16,12 @@
  * 两段：
  *   A 贴底发一条：判据 = 结束后离底 ≤ 60px（跟随活着），中途离底 > 400px 且 1.5s
  *     后没回底 → FAIL「上跳后停住」。
- *   B **上滚读历史（跟随已停）后发一条**：读者已经不在底部，所以正确的行为是
- *     「他读的那一行不许动」。判据 = 视口顶行在容器里的位移 ≤ 6px（内容在他眼皮
- *     底下移位 = 上跳），且挂载窗口的首行不许换人（尾部窗口滑动会把最旧一行抽走，
- *     没有锚定补偿时读者就被顶走）。
+ *   B **上滚读历史（跟随已停）后发一条**：发送 = 「我要看最新」（ChatGPT / Claude /
+ *     Slack 同一规矩）。判据 = 结束时离底 ≤ 60px（回到底部、跟随活着）。
+ *     2026-11-11 改判据：旧判据是「他读的那一行不许动」，于是发出去的问题和回答都长在
+ *     视口下方，用户报告「输入一个对话后，页面会突然跳转到之前的对话位置」。
+ *   C **贴底时触摸板往上蹭了几像素后发一条**（真机日志里最常见的形状：跟随在离底
+ *     0–13px 处被暂停）：判据同 B。
  *
  * 用法：node scripts/diagnose-send-jump.mjs [--keep] [--phase=a|b|both]
  *   --keep  保留 profile / 种子会话目录，便于手动查看
@@ -329,11 +331,36 @@ try {
     if (readB.errorBanner) console.log("  错误横幅:", readB.errorBanner);
     const drift = after?.found && before?.offset !== null && after?.offset !== null ? after.offset - before.offset : null;
     console.log(`  B: 锚点位移 ${drift === null ? "（锚行消失了）" : `${drift}px`} · 窗口首行 ${before?.windowTop === after?.windowTop ? "未换人" : `«${before?.windowTop}» → «${after?.windowTop}»`}`);
-    if (drift === null) problems.push("B 锚定行在发送后消失/被替换（内容被重排或窗口把它抽走了）");
-    else if (Math.abs(drift) > 6) problems.push(`B 读者读的那一行在眼皮底下移位 ${drift}px（=上跳）`);
-    if (before?.windowTop && after?.windowTop && before.windowTop !== after.windowTop) {
-      problems.push(`B 挂载窗口滑动，首行从「${before.windowTop}」换成「${after.windowTop}」而读者没有滚动`);
-    }
+    const endB = readB.dist[readB.dist.length - 1] ?? after?.dist ?? 0;
+    console.log(`  B: 结束离底 ${endB}px`);
+    if (endB > 60) problems.push(`B 上滚后发送，结束时离底 ${endB}px（新问题与回答在视口外，读者停在旧位置）`);
+  }
+
+  if (PHASE === "c" || PHASE === "both") {
+    // ---- C：贴底时轻微上蹭（跟随被暂停）后发一条 --------------------------
+    console.log("\n--- C：贴底轻蹭几像素后发一条 ---");
+    console.log("  上一回合结束:", await waitSettled());
+    const pre = await evaluate(
+      ws,
+      `(async () => {
+        const sc = document.querySelector(".chat-scroll");
+        sc.scrollTop = sc.scrollHeight;
+        await new Promise((r) => setTimeout(r, 300));
+        sc.dispatchEvent(new WheelEvent("wheel", { deltaY: -4, bubbles: true, cancelable: true }));
+        sc.scrollBy(0, -4);
+        await new Promise((r) => setTimeout(r, 300));
+        return Math.round(sc.scrollHeight - sc.scrollTop - sc.clientHeight);
+      })()`,
+      true,
+    );
+    console.log("  轻蹭后离底:", pre);
+    await sendPrompt("只回一个字：嗯。不要用工具。");
+    await sleep(6000);
+    const readC = await evaluate(ws, READER);
+    console.log("  C 离底(px):", readC.dist.filter((_, i) => i % 5 === 0).join(" → "));
+    const endC = readC.dist[readC.dist.length - 1] ?? 0;
+    console.log(`  C: 结束离底 ${endC}px`);
+    if (endC > 60) problems.push(`C 贴底轻蹭后发送，结束时离底 ${endC}px（回答长在视口外）`);
   }
 
   if (consoleErrors.length) console.log("renderer exceptions:", consoleErrors.slice(0, 3));
@@ -341,7 +368,7 @@ try {
     console.log(`\nFAIL: ${problems.join("; ")}`);
     process.exitCode = 1;
   } else {
-    console.log("\nPASS: 发送不移动读者");
+    console.log("\nPASS: 发送后回到底部并跟随");
   }
   await evaluate(ws, `window.api.tab.close(${JSON.stringify(tabId)})`).catch(() => {});
 } catch (e) {

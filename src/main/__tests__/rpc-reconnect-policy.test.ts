@@ -10,7 +10,7 @@ vi.mock("electron", () => ({
   BrowserWindow: { getAllWindows: () => [] },
 }));
 
-import { RECONNECT_DELAYS_MS, RECONNECT_MAX_ATTEMPTS, reconnectDelayMs, shouldAutoReconnect } from "../rpc-session";
+import { RECONNECT_DELAYS_MS, RECONNECT_MAX_ATTEMPTS, reconnectDelayMs, shouldAutoReconnect, shouldRestartAfterUpgrade } from "../rpc-session";
 
 const remoteOk = { remote: true, authFailed: false, exited: false, attempt: 0 };
 
@@ -58,5 +58,40 @@ describe("reconnectDelayMs", () => {
     // The whole budget stays short enough to feel automatic.
     const total = RECONNECT_DELAYS_MS.reduce((a, b) => a + b, 0);
     expect(total).toBeLessThan(90_000);
+  });
+});
+
+// A pi upgraded IN PLACE (npm -g / pi update) deletes the old bundle's lazy
+// chunks; a process that was already running dies on its next provider import.
+// One fresh spawn fixes it — but only for the ORIGINAL process, so a genuinely
+// broken install cannot loop.
+describe("shouldRestartAfterUpgrade", () => {
+  const stale = {
+    remote: true,
+    authFailed: false,
+    exited: false,
+    reconnectAttempt: 0,
+    stderr:
+      "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/home/u/.nvm/versions/node/v22/lib/node_modules/" +
+      "@earendil-works/pi-coding-agent/dist/bundle/chunks/openai-completions-BGCEXFAB.js' imported from " +
+      "/home/u/.nvm/versions/node/v22/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks/chunk-66G7ITPS.js",
+  };
+
+  it("reseats the original process once", () => {
+    expect(shouldRestartAfterUpgrade(stale)).toBe(true);
+  });
+
+  it("never loops on a broken install", () => {
+    // The reconnect creates a new process with attempt=1; if it dies the same
+    // way the error must surface instead of burning the whole retry budget.
+    expect(shouldRestartAfterUpgrade({ ...stale, reconnectAttempt: 1 })).toBe(false);
+  });
+
+  it("only applies to remote sessions and real stale-chunk errors", () => {
+    expect(shouldRestartAfterUpgrade({ ...stale, remote: false })).toBe(false);
+    expect(shouldRestartAfterUpgrade({ ...stale, authFailed: true })).toBe(false);
+    expect(shouldRestartAfterUpgrade({ ...stale, exited: true })).toBe(false);
+    expect(shouldRestartAfterUpgrade({ ...stale, stderr: "Cannot find module 'electron'" })).toBe(false);
+    expect(shouldRestartAfterUpgrade({ ...stale, stderr: "TypeError: boom" })).toBe(false);
   });
 });

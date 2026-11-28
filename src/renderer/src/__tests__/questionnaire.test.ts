@@ -9,6 +9,7 @@ import { describe, it, expect } from "vitest";
 import {
   buildFlushResponse,
   buildFlushSteps,
+  composeOptionWithNote,
   extractSentinelLabel,
   parseQuestionsFromArgs,
   questionnaireKeyAction,
@@ -265,5 +266,20 @@ describe("extractSentinelLabel", () => {
     expect(extractSentinelLabel(undefined)).toBe("Type something.");
     expect(extractSentinelLabel([])).toBe("Type something.");
     expect(extractSentinelLabel(["no index"])).toBe("Type something.");
+  });
+});
+
+describe("composeOptionWithNote", () => {
+  it("combines the chosen option label with a note", () => {
+    expect(composeOptionWithNote("CSS containment", "只在消息上加，别动滚动容器")).toBe(
+      "CSS containment — 只在消息上加，别动滚动容器",
+    );
+  });
+  it("no note → null (pure option answer, clean label in the envelope)", () => {
+    expect(composeOptionWithNote("选项", undefined)).toBeNull();
+    expect(composeOptionWithNote("选项", "   ")).toBeNull();
+  });
+  it("trims the note but keeps the label verbatim", () => {
+    expect(composeOptionWithNote("label", " 前后空格 ")).toBe("label — 前后空格");
   });
 });

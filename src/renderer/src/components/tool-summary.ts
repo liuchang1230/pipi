@@ -113,7 +113,19 @@ export function summarizeTool(
   resultText: string,
   isError: boolean | undefined,
 ): ToolSummary | null {
-  const args = safeArgs(argsText);
+  return summarizeParsedTool(name, safeArgs(argsText), resultText, isError);
+}
+
+/**
+ * 同一个 summary，但**参数已经解析过**：`projectToolCall` 只解析一次 argsText，
+ * 这里再解析一次等于把「一次调用解析五遍」留在这个 module 的门口。
+ */
+export function summarizeParsedTool(
+  name: string | undefined,
+  args: Record<string, unknown>,
+  resultText: string,
+  isError: boolean | undefined,
+): ToolSummary | null {
   const hasResult = resultText.trim().length > 0;
 
   if (name === "bash") {

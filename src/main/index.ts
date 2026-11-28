@@ -1,8 +1,8 @@
-import { app, BrowserWindow, ipcMain, dialog, powerMonitor, Menu, shell, clipboard, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, powerMonitor, Menu, shell, clipboard, screen, Notification, type MenuItemConstructorOptions } from "electron";
 import { spawn } from "node:child_process";
 import { isAbsolute, relative, sep, join, posix as posixPath, win32 as win32Path } from "node:path";
 import { unlinkSync, readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "node:fs";
-import { readFile, writeFile, mkdir, readdir, stat } from "node:fs/promises";
+import { open, readFile, writeFile, mkdir, readdir, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import SftpClient from "ssh2-sftp-client";
 import { Client as SshClient } from "ssh2";
@@ -16,7 +16,7 @@ import {
   resizeTab, writeTab, subscribeTab, getActiveTab, findSshBin, findWslBin,
   getRemoteBrowsePath, setRemoteBrowsePath, buildRemoteKey, setThemeMode,
   startGlobalPiInstall, classifyInstallStage, installGlobalPiFromBundled,
-  onTabsChanged, setTabTitle, linkTabSession, listWslDistros, sanitizeRemoteAgentDir, remoteAgentDir,
+  onTabsChanged, setTabTitle, linkTabSession, repointTabSession, listWslDistros, sanitizeRemoteAgentDir, remoteAgentDir,
   setSessionLabelProvider, restartTab, isPtyTabAlive,
   type TabInfo, type RemoteOpts, type WslOpts,
 } from "./pty";
@@ -25,25 +25,32 @@ import {
 import * as localPi from "./local-pi";
 import { ensureLocalSettingsTheme, ensureLocalThemeFiles, syncThemesViaSftp, agentDir, type RemoteThemeSyncResult } from "./theme-sync";
 import type { ThemeMode } from "../shared/terminal-theme";
+import type { TabSpawnOpts } from "../shared/tab-spawn";
 import type { ModelEditorSpec, PiApi, ProviderEditorConfig } from "../shared/model-config-types";
 import { encodeCwd, listLocalProjects, parseSessionTextAsync, type SessionEntry } from "./session-list";
+import type { SessionListItem } from "../shared/api";
 import { parseTreeFileAsync } from "./tree-from-file";
 import { createSessionPages, targetFsByteSource } from "./session-pages";
 import { coversAppendBoundary, mergeDelta, pageForDialog, planTail, TreePageCache, treePageCache, type CachedTail } from "./tree-page-cache";
 import type { TreeEntry } from "../shared/tree-build";
 import { PAGE_BUDGET, type TreePageRequest } from "../shared/session-page";
-import { requestedMinMessages, resolveTranscriptAttempt, transcriptFromContent, transcriptTailFromSource, type RawTranscriptEntry, type TranscriptTip } from "./transcript-from-file";
+import { requestedMinMessages, resolveTranscriptAttempt, transcriptFromContent, transcriptTailFromSource, type RawTranscriptEntry, type TranscriptTip, type TranscriptWindow } from "./transcript-from-file";
+import { describeReadBudget, planRead, recordRead } from "./read-budget";
 import { parseRawEntry, rawCodec } from "../shared/session-page";
 import { sameSessionPaths } from "../shared/session-paths";
+import { hydratedCountOf, needsHydration, nextHydrationBatch } from "../shared/session-hydration";
+import { entryFromScan, parseSessionScan, sessionScanCommand, type ScanRecord } from "./remote-session-scan";
+import { sessionModelFromTailText, sessionModelOf, type SessionModelInfo } from "../shared/session-model";
+import { applyCachedLabels, loadHydrationCache, pruneLabels, rememberLabels, saveHydrationCache, touchDir, type HydrationCacheFile } from "./remote-hydration-cache";
 import { sessionLabelOf } from "../shared/session-label";
 import { decideSessionLabel } from "./session-label-source";
 import { pickWslEventTab } from "./wsl-event-tab";
 import { wslToWinPath, parseWslDistroList } from "./wsl";
-import { SessionIndex, localTarget, wslTarget, type SessionTarget } from "./session-index";import { appendSessionNameOnDisk, resolveRenameAnchor, sanitizeSessionName } from "./session-rename";
+import { SessionIndex, localTarget, localAgentDirTarget, wslTarget, wslAgentDirTarget, type SessionTarget } from "./session-index";import { appendSessionNameOnDisk, resolveRenameAnchor, sanitizeSessionName } from "./session-rename";
 import { connectionOf, execOnConnection, parseSessionNameLookup, sessionNameLookupCommand, type SessionNameInfo } from "./session-name-lookup";
 import { ensureShippedAgentHome, syncAgentHomeViaSsh, syncExtensionsViaSftp, SHIPPED_EXTENSION_FILES, SHIPPED_AGENT_FILES, SHIPPED_GLOBAL_FILES, SHADOWED_CONTEXT_FILES, buildSshCatCommand } from "./extension-sync";
-import { ensureOfficialPackages, ensureSubagentModel, installOfficialPackagesViaExec } from "./pi-settings";
-import { runSsh2Command } from "./ssh2-exec";
+import { ensureOfficialPackages, ensureSubagentModel, ensureSubagentToolSurface, installOfficialPackagesViaExec } from "./pi-settings";
+import { runSsh2Command, runSsh2CommandWithAuth, type Ssh2AuthMaterial } from "./ssh2-exec";
 import { runWslCommand } from "./wsl-exec";
 import { inspectCapabilities } from "./capability-report";
 import { buildCapabilityReport, type CapabilityReport } from "../shared/capabilities";
@@ -99,8 +106,11 @@ import { startsNewSessionIdentity } from "../shared/extension-ui";
 import { clearUiSurface, forgetUiSurface, getUiSurface, observeUiRequest } from "./extension-ui";
 import { isSftpMissingPathError } from "./sftp-errors";
 import { describeConnectFailure, isSftpPathError, isSshAuthError } from "./sftp-failure";
+import { keyAuthAttempts, shouldShortCircuit, authShapeOf, type AuthAttempt, type AuthShape, type BreakerFailure } from "./sftp-auth";
+import { setUnattendedEnvOverride } from "./pi-env";
+import { APPROVAL_POLICY_ENV } from "../shared/approval";
 import {
-  closeAllRpcSessions, closeRpcTab, createRpcTab, emitTabNotice, getRpcSession, listRpcSessions,
+  closeAllRpcSessions, closeRpcTab, createRpcTab, emitTabNotice, getRpcSession, listRpcSessions, restartRpcSessionsForTarget,
   setUiRequestHandler, switchRpcToTerminal, switchTerminalToRpc,
   type ExtensionUiRequest,
 } from "./rpc-session";
@@ -115,14 +125,22 @@ import { getFileDiff, listFileChanges, getFileHistory, diffTextOf, rollbackFileC
 import { FileTreeIndex } from "./file-tree-index";
 import { startWatching, stopWatching, onFilePath, onStatus } from "./session-watcher";
 import { getSettings, getSubagentModelSetting, getSubagentToolsSetting, updateSettings, type AppSettings } from "./settings";
+import { fitWindowState, loadWindowState, saveWindowState } from "./window-state";
+import { installTray } from "./tray";
 import { addLocalProject, addRemoteProject, addWslProject, addModel, updateModel, deleteModel, deleteProject, listModels, listProjects, syncModelToPi, checkPiModelSync,
   verifyConfigFiles,
 } from "./projects";
 
-interface RemoteModelListResponse {
-  data?: Array<{ id?: string }>;
-}
-import { listRemoteHistory, saveRemoteHistory, deleteRemoteHistory } from "./remote-history";
+import { listRemoteHistory, saveRemoteHistory, deleteRemoteHistory, findSavedPassword } from "./remote-history";
+import { listEmployees, addEmployee, updateEmployee, deleteEmployee, getEmployee, employeeAgentDir } from "./employees";
+import { employeeAgentDirOverride, prepareEmployeeHomeForTab, listEmployeeReports, appendEmployeeFeedback } from "./employee-persona";
+import { startEmployeeScheduler, notifyTabClosed as notifySchedulerTabClosed, activeEmployeeRuns } from "./employee-scheduler";
+import { onTabEvent as onTabEventObserved } from "./tab-events";
+import {
+  buildCurlProbe, buildPythonProbe, describeProbeAttempts, httpProbeOutcome,
+  modelListCandidates, modelListHeaders, parseModelList, splitCurlProbeOutput,
+  squeezeText, type ModelProbeAttempt,
+} from "./model-discover";
 
 let mainWindow: BrowserWindow | null = null;
 /** Timestamp of the last automatic reload after a renderer crash (0 = never).
@@ -133,6 +151,63 @@ let crashReloadedAt = 0;
 let appQuitting = false;
 /** Event-loop lag monitor (started on ready) so "卡顿" leaves a number behind. */
 let lagMonitor: LagMonitor | null = null;
+/** 托盘必须被主进程持有一份引用（局部变量会被 GC，图标随之消失）。 */
+let appTray: ReturnType<typeof installTray> = null;
+/** 「关窗后还在跑」只说一次（每个进程一次），免得每次关窗都弹通知。 */
+let trayHintShown = false;
+
+/** 把窗口叫回来（托盘、第二实例、macOS activate 共用）。 */
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+/** 第一次把窗口藏进托盘时解释一下：否则「点了 × 没退出」看起来像 bug。 */
+function notifyTrayHintOnce(): void {
+  if (trayHintShown) return;
+  trayHintShown = true;
+  if (!Notification.isSupported()) return;
+  try {
+    new Notification({
+      title: "pipi 仍在后台运行",
+      body: "远程任务会继续跑。右键托盘图标可显示窗口或退出。",
+    }).show();
+  } catch {
+    // 通知失败不影响隐藏窗口。
+  }
+}
+
+/** 托盘：关闭窗口 = 隐藏（设置可改回退出）。图标缺失时返回 null，保持旧行为。 */
+function installAppTray(): void {
+  appTray = installTray({
+    iconPath: join(__dirname, `../../resources/icon.${process.platform === "win32" ? "ico" : "png"}`),
+    show: showMainWindow,
+    quit: () => {
+      appQuitting = true;
+      app.quit();
+    },
+    getCloseToTray: () => {
+      try {
+        return getSettings().closeToTray;
+      } catch {
+        return true;
+      }
+    },
+    setCloseToTray: (value) => {
+      try {
+        updateSettings({ closeToTray: value });
+      } catch (error) {
+        debugLogWarn("settings", `无法保存 closeToTray: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+  });
+  debugLog("tray", appTray ? "installed" : "unavailable (icon missing) — 关窗仍会退出");
+}
 
 /**
  * Attribute event-loop stalls to the IPC call they happen under.
@@ -205,6 +280,7 @@ function installWorkbenchMenu(): void {
     {
       label: "视图",
       submenu: [
+        { label: "显示/隐藏侧栏", accelerator: "Ctrl+B", click: () => sendWorkbenchCommand("view:toggle-sidebar") },
         { label: "显示/隐藏文件面板", accelerator: "Ctrl+Shift+P", click: () => sendWorkbenchCommand("view:toggle-viewer") },
         { label: "切换深色/浅色主题", accelerator: "Ctrl+Shift+L", click: () => sendWorkbenchCommand("view:toggle-theme") },
         { label: "模型配置…", accelerator: "Ctrl+,", click: () => sendWorkbenchCommand("models:configure") },
@@ -239,10 +315,15 @@ type RemoteSessionCacheEntry = {
   expiresAt: number;
   sessions: SessionEntry[];
   hydrating: boolean;
+  /** 派生的「已水合行数」——只给日志/进度用，**不是**调度判据（2026-11-05）。
+   *  调度判据是 `needsHydration`：集合怎么增删都不会冲掉别人的进度。 */
   hydratedCount: number;
   hydrationPaused: boolean;
   priority: number;
   lastRequestedAt: number;
+  /** 本次缓存生命周期里水合失败过的路径：失败行三样都空着，不排除就会变成热循环。
+   *  随条目过期一起消失（瞬断自愈、坏行不烧链路）。 */
+  attempted: Set<string>;
 };
 
 type SftpLease = {
@@ -295,7 +376,8 @@ const REMOTE_SESSION_HEAD_HYDRATE_LIMIT = 5;
 // batches only cut the per-batch bookkeeping (lease round-trip, IPC emit,
 // renderer map churn), not the wire time. 50 sessions ≈ 6 passes instead of
 // 12. The 2-global-concurrent cap still bounds total in-flight reads.
-const REMOTE_SESSION_HYDRATE_BATCH_SIZE = 8;
+/** 一次 exec 扫描整批带走（成本与批大小无关）：真正的上限只剩 4 MB 的输出截断。 */
+const REMOTE_SESSION_HYDRATE_BATCH_SIZE = 400;
 const REMOTE_SESSION_MAX_CONCURRENT_HYDRATIONS = 2;
 const REMOTE_SESSION_READ_BYTE_LIMIT = 128 * 1024;
 /** Tail window for oversize session files: pi appends session_info (rename)
@@ -306,6 +388,50 @@ const REMOTE_SESSION_READ_BYTE_LIMIT = 128 * 1024;
  *  `session-name-lookup.ts`. This window only runs when that exec is refused. */
 const REMOTE_SESSION_TAIL_READ_BYTES = 64 * 1024;
 const remoteSessionCache = new Map<string, RemoteSessionCacheEntry>();
+/** 盘上的标签缓存（按 (path, size) 复用）：一次冷启水合之后，重启不再重读内容。 */
+let hydrationLabelCache: HydrationCacheFile | null = null;
+let hydrationSaveTimer: NodeJS.Timeout | null = null;
+function hydrationCacheFile(): string {
+  return join(app.getPath("userData"), "remote-hydration-cache.json");
+}
+function labelsFor(dirKey: string): HydrationCacheFile["dirs"][string] | undefined {
+  hydrationLabelCache ??= loadHydrationCache(hydrationCacheFile());
+  return hydrationLabelCache.dirs[dirKey];
+}
+/** 记住一批刚水合的行，并（节流）落盘：一次冷启 9 批只写一两次。 */
+function rememberHydrationLabels(dirKey: string, rows: SessionEntry[]): void {
+  hydrationLabelCache ??= loadHydrationCache(hydrationCacheFile());
+  hydrationLabelCache = touchDir(hydrationLabelCache, dirKey);
+  hydrationLabelCache.dirs[dirKey] = rememberLabels(hydrationLabelCache.dirs[dirKey], rows);
+  scheduleHydrationCacheSave();
+}
+/** 节流落盘：一次冷启 9 批只写一两次（写不进去只是下次多读一遍，不影响正确性）。 */
+function scheduleHydrationCacheSave(): void {
+  if (hydrationSaveTimer) clearTimeout(hydrationSaveTimer);
+  hydrationSaveTimer = setTimeout(() => {
+    hydrationSaveTimer = null;
+    if (!hydrationLabelCache) return;
+    try {
+      saveHydrationCache(hydrationCacheFile(), hydrationLabelCache);
+    } catch {
+      /* see above */
+    }
+  }, 300);
+  hydrationSaveTimer.unref?.();
+}
+/** 退出前把还没写的标签刷一次（节流窗口内关窗不该丢掉这次冷启的成果）。 */
+function flushHydrationCacheNow(): void {
+  if (!hydrationLabelCache) return;
+  if (hydrationSaveTimer) {
+    clearTimeout(hydrationSaveTimer);
+    hydrationSaveTimer = null;
+  }
+  try {
+    saveHydrationCache(hydrationCacheFile(), hydrationLabelCache);
+  } catch {
+    /* ignore */
+  }
+}
 const sftpLeases = new Map<string, SftpLease>();
 /** Latest connection profile seen per remoteKey. Background session
  *  hydration is keyed by remoteKey, so it needs the profile even when no tab
@@ -527,28 +653,43 @@ function getCachedRemoteSessions(key: string): RemoteSessionCacheEntry | null {
 function setCachedRemoteSessions(
   key: string,
   sessions: SessionEntry[],
-  hydrating = false,
-  hydratedCount = 0,
-  hydrationPaused = false,
-  priority = 0,
-  lastRequestedAt = Date.now(),
+  opts: {
+    hydrating?: boolean;
+    hydrationPaused?: boolean;
+    priority?: number;
+    lastRequestedAt?: number;
+    /** 失败行集合：写回水合结果时必须带上，否则失败行会被反复重试。 */
+    attempted?: Set<string>;
+  } = {},
 ): SessionEntry[] {
   remoteSessionCache.set(key, {
     expiresAt: Date.now() + REMOTE_SESSION_CACHE_TTL_MS,
     sessions,
-    hydrating,
-    hydratedCount,
-    hydrationPaused,
-    priority,
-    lastRequestedAt,
+    hydrating: opts.hydrating ?? false,
+    // 派生值：不为「水合到第几行」单独记状态（那正是集合一变就归零的水位线）。
+    hydratedCount: hydratedCountOf(sessions),
+    hydrationPaused: opts.hydrationPaused ?? false,
+    priority: opts.priority ?? 0,
+    lastRequestedAt: opts.lastRequestedAt ?? Date.now(),
+    attempted: opts.attempted ?? new Set<string>(),
   });
   return sessions;
 }
 
-function invalidateRemoteCaches(remote: RemoteOpts): void {
+/** Remove ONE deleted session from the remote caches, keeping every other row's
+ *  hydration.
+ *
+ *  水合进度是**按行**的（`needsHydration` 只看行自己的数据），所以这里删一行就完事：
+ *  既不需要搬水位，也不需要动 `attempted`。
+ */
+function dropRemoteSession(remote: RemoteOpts, path: string): void {
   const prefix = stableRemoteKey(remote);
-  for (const key of [...remoteSessionCache.keys()]) {
-    if (key.startsWith(prefix)) remoteSessionCache.delete(key);
+  for (const [key, entry] of remoteSessionCache.entries()) {
+    if (!key.startsWith(prefix)) continue;
+    if (!entry.sessions.some((s) => s.path === path)) continue;
+    entry.sessions = entry.sessions.filter((s) => s.path !== path);
+    entry.hydratedCount = hydratedCountOf(entry.sessions);
+    entry.attempted.delete(path);
   }
 }
 
@@ -628,7 +769,7 @@ function scheduleSftpLeaseCleanup(lease: SftpLease): void {
  *  tree poll — retried a dead server independently, each attempt paying a full
  *  TCP + auth round trip: a connect storm that made the whole machine crawl
  *  while the UI showed "正在加载…". */
-const sftpFailures = new Map<string, { at: number; error: string; auth: boolean }>();
+const sftpFailures = new Map<string, BreakerFailure>();
 const SFTP_FAILURE_COOLDOWN_MS = 20_000;
 /** Auth failures stay "known-bad" much longer: retrying cannot help until a
  *  credential changes, and the user must be asked for a password instead. */
@@ -671,16 +812,19 @@ async function defaultPrivateKeys(): Promise<Buffer[]> {
 /** SSH auth material for a profile. The probe and the SFTP lease MUST use the
  *  same material: when the probe could authenticate but SFTP could not, the
  *  sidebar went green while every session/file read failed auth — the
- *  "connected but 正在加载会话信息 forever" bug. Password first (what the user
- *  typed), otherwise ssh-agent + the usual ~/.ssh keys. */
+ *  "connected but 正在加载会话信息 forever" bug.
+ *
+ *  2026-11-13 真机修（49）：无密码 profile 的认证材料有两个实锤缺陷——
+ *  ① `agent` 默认挂 `\\.\pipe\openssh-ssh-agent`，Windows 的 ssh-agent 服务
+ *  停用（Stopped/Disabled 是常见默认）时 ssh2 直接抛 "Invalid cygwin unix
+ *  socket path"，连后面的密钥尝试都到不了；② `privateKey` 传 Buffer 数组
+ *  被 ssh2 静默拒绝（"All configured authentication methods failed"）——它只认
+ *  单值（探针实锤：单把 ed25519 PASS、[ed,rsa] 数组 FAIL）。现在：agent 只在
+ *  SSH_AUTH_SOCK 真的设置时挂；多密钥由 `sftp-auth.ts` 的候选列表**逐把尝试**。 */
 async function remoteAuthOptions(remote: RemoteOpts): Promise<Record<string, unknown>> {
   if (remote.password) return { password: remote.password };
-  const auth: Record<string, unknown> = {
-    agent: process.env.SSH_AUTH_SOCK || "\\\\.\\pipe\\openssh-ssh-agent",
-  };
   const keys = await defaultPrivateKeys();
-  if (keys.length) auth.privateKey = keys;
-  return auth;
+  return { keyAuthAttempts: keyAuthAttempts(process.env, keys) };
 }
 
 async function getSftpLease(remote: RemoteOpts): Promise<SftpLease> {
@@ -691,12 +835,16 @@ async function getSftpLease(remote: RemoteOpts): Promise<SftpLease> {
   const breakerKey = buildRemoteKey(remote);
   // Circuit breaker: a fresh failure short-circuits WITHOUT touching the
   // network, so a broken server cannot be hammered by every caller at once.
+  // 冷却按**凭据形状**判定（sftp-auth.ts）：无密码轮询的认证失败不把带密码的
+  // 合法调用一起挡住——否则用户输完密码后 file:list 仍被短路，登录框反复弹
+  // （2026-11-13 真机死循环的机制）。
+  const shape: AuthShape = remote.password ? "password" : "key";
   const failure = sftpFailures.get(breakerKey);
-  if (failure) {
-    const cooldown = failure.auth ? SFTP_AUTH_FAILURE_COOLDOWN_MS : SFTP_FAILURE_COOLDOWN_MS;
-    if (Date.now() - failure.at < cooldown) throw new Error(failure.error);
-    sftpFailures.delete(breakerKey);
+  const cooldown = failure?.auth ? SFTP_AUTH_FAILURE_COOLDOWN_MS : SFTP_FAILURE_COOLDOWN_MS;
+  if (shouldShortCircuit(failure, shape, Date.now(), cooldown)) {
+    throw new Error(failure!.error);
   }
+  sftpFailures.delete(breakerKey);
   const existing = sftpLeases.get(key);
   if (existing) {
     if (existing.connectPromise) return existing.connectPromise;
@@ -719,15 +867,36 @@ async function getSftpLease(remote: RemoteOpts): Promise<SftpLease> {
   sftpLeases.set(key, lease);
   lease.connectPromise = (async () => {
     try {
-      await lease.client.connect({
-        host: remote.host,
-        port: remote.port ?? 22,
-        username: remote.user,
-        // Same auth material as remote:probe — otherwise a key-auth server
-        // probes green and then fails every SFTP call.
-        ...(await remoteAuthOptions(remote)),
-        readyTimeout: 15000,
-      });
+      // Same auth material as remote:probe — otherwise a key-auth server
+      // probes green and then fails every SFTP call. 无密码 profile 逐把密钥
+      // 尝试（ssh2 单值限制 + agent 只在 SSH_AUTH_SOCK 存在时挂，见
+      // remoteAuthOptions 的 2026-11-13 补记）。
+      const auth = await remoteAuthOptions(remote);
+      const attempts: Array<Record<string, unknown>> = auth.password
+        ? [auth]
+        : (auth.keyAuthAttempts as AuthAttempt[]).length > 0
+          ? (auth.keyAuthAttempts as AuthAttempt[]).map((a) => a as unknown as Record<string, unknown>)
+          : [{}];
+      let lastError: unknown;
+      let connected = false;
+      for (const attempt of attempts) {
+        try {
+          await lease.client.connect({
+            host: remote.host,
+            port: remote.port ?? 22,
+            username: remote.user,
+            ...attempt,
+            readyTimeout: 15000,
+          });
+          connected = true;
+          break;
+        } catch (e) {
+          lastError = e;
+          // agent 不可用（服务停用）等连接层错误不算「试完」：下把密钥继续。
+          // 认证拒绝也继续（下一把密钥可能是对的）。
+        }
+      }
+      if (!connected) throw lastError ?? new Error("没有可用的 SSH 凭据（无密钥且无密码）");
       lease.homeDir = await lease.client.realPath(".");
       lease.lastUsedAt = Date.now();
       sftpFailures.delete(breakerKey);
@@ -740,7 +909,7 @@ async function getSftpLease(remote: RemoteOpts): Promise<SftpLease> {
       if (isSftpPathError(error)) throw error;
       const auth = isSshAuthError(error);
       const reason = describeConnectFailure(error);
-      sftpFailures.set(breakerKey, { at: Date.now(), error: reason, auth });
+      sftpFailures.set(breakerKey, { at: Date.now(), error: reason, auth, shape } satisfies BreakerFailure);
       console.error(`[remote] connect failed (${breakerKey}):`, reason, auth ? "[auth]" : "");
       emitRemoteStatus(remote, auth ? "disconnected" : "failed", { needPassword: auth, error: reason });
       throw error;
@@ -1027,14 +1196,17 @@ function syncKeyAuthExtensions(remote: RemoteOpts): void {
 
 function createWindow() {
   installWorkbenchMenu();
+  // 位置/尺寸跨重启恢复；落在屏幕外的坐标由 fitWindowState 丢掉（改居中）。
+  const restored = fitWindowState(loadWindowState(), screen.getAllDisplays().map((d) => d.workArea));
   mainWindow = new BrowserWindow({
     title: "pipi",
     // 用户提供的 图标.png 作为窗口图标（覆盖旧的 icon.ico/icon.png）。
     // 图标来自 图标1.png（scripts/make-icon.mjs 生成）：Windows 用多尺寸
     // ico（16-256px，任务栏/标题栏/大图标模式都清晰），其他平台用 256px png。
     icon: join(__dirname, `../../resources/icon.${process.platform === "win32" ? "ico" : "png"}`),
-    width: 1280,
-    height: 820,
+    width: restored.width,
+    height: restored.height,
+    ...(restored.x !== undefined && restored.y !== undefined ? { x: restored.x, y: restored.y } : {}),
     // Hidden until the renderer has painted → no white-flash on launch.
     show: false,
     webPreferences: {
@@ -1044,7 +1216,50 @@ function createWindow() {
       sandbox: false,
     },
   });
+  if (restored.maximized) mainWindow.maximize();
   mainWindow.once("ready-to-show", () => mainWindow?.show());
+
+  // 位置/尺寸：拖动期间节流保存，关闭前再落一次盘。
+  const win = mainWindow;
+  let saveBoundsTimer: NodeJS.Timeout | null = null;
+  const persistBounds = () => {
+    if (!win || win.isDestroyed()) return;
+    const bounds = win.isMaximized() || win.isFullScreen() ? win.getNormalBounds() : win.getBounds();
+    saveWindowState({ ...bounds, maximized: win.isMaximized() });
+  };
+  const scheduleBounds = () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(persistBounds, 500);
+    saveBoundsTimer.unref?.();
+  };
+  win.on("resize", scheduleBounds);
+  win.on("move", scheduleBounds);
+  win.on("maximize", scheduleBounds);
+  win.on("unmaximize", scheduleBounds);
+  win.on("close", () => {
+    if (saveBoundsTimer) {
+      clearTimeout(saveBoundsTimer);
+      saveBoundsTimer = null;
+    }
+    persistBounds();
+  });
+
+  // 关闭 = 隐藏到托盘（默认），除非用户关掉这个设置或 app 正在退出。
+  // 放在 createWindow 里而不是 app 级：托盘是窗口失踪时的唯一回去的路。
+  win.on("close", (event) => {
+    if (appQuitting) return;
+    let closeToTray = true;
+    try {
+      closeToTray = getSettings().closeToTray;
+    } catch {
+      closeToTray = true;
+    }
+    if (!closeToTray || !appTray) return;
+    event.preventDefault();
+    win.hide();
+    debugLog("tray", "close → hidden (closeToTray=true)");
+    notifyTrayHintOnce();
+  });
   if (process.platform !== "darwin") installWindowAccelerators(mainWindow);
   // If the renderer never paints (dev server down / broken build), show the
   // window anyway so the failure is visible instead of an invisible app.
@@ -1252,10 +1467,7 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    showMainWindow();
   });
 }
 
@@ -1291,6 +1503,35 @@ if (gotSingleInstanceLock) {
     },
   });
   const memTimer = setInterval(() => logMemory("tick"), 120_000);
+
+  // 员工定时调度器（ADR 0033 决策 6/7）：调度器住 app，app 开着才跑；启动后的
+  // 第一次 tick 自然完成「补跑一次」（判据 = 员工条目里的 lastRunAt）。运行单元
+  // 是真实的员工 tab（createTabInternal，与用户手开同一条路）；事件经 tab-events
+  // tap 回来，agent_settled = 一轮完成 → markEmployeeRan。
+  startEmployeeScheduler({
+    // 无人值守轮次 = 机械只读档：下一个 spawn 的审批策略被一次性覆盖为
+    // readonly（扩展直接 block bash/write/edit，见 pipi-approval-gate.ts）。
+    // take() 语义保证普通会话绝不继承；远程/WSL 走 piShellPrefix 的同一覆盖。
+    spawnTab: (o) => {
+      setUnattendedEnvOverride({ [APPROVAL_POLICY_ENV]: "readonly" });
+      return createTabInternal({ ...o, continueRecent: false });
+    },
+    onTabEvent: onTabEventObserved,
+    sendToTab: (tabId, cmd) => {
+      const sdk = getSdkTab(tabId);
+      if (sdk) return sdkSend(tabId, cmd);
+      const session = getRpcSession(tabId);
+      return session ? session.send(cmd as never) : false;
+    },
+    tabReady: (tabId) => getSdkTab(tabId) !== null || getRpcSession(tabId) !== null,
+    // 连败升级（≥2）：进失败中心（主进程直接推渲染层，与 config:corrupt 同模式）。
+    onRunFailed: (payload) => {
+      debugLogWarn("employee", `[employee] 升级：${payload.name} 连败 ${payload.consecutiveFailures} 次`);
+      for (const win of BrowserWindow.getAllWindows()) {
+        win.webContents.send("employee:run-failed", payload);
+      }
+    },
+  });
   memTimer.unref?.();
   // Ship app-internal pi content (extensions/ + agents/) BEFORE any tab can
   // spawn pi, so every pi process auto-discovers them. The returned lists of
@@ -1318,6 +1559,13 @@ if (gotSingleInstanceLock) {
   // `subagents.agentOverrides.<role>.model`, and never from PI_MODEL/PI_PROVIDER.
   if (ensureSubagentModel(getSubagentModelSetting())) {
     console.log("[packages] subagent model pin written to pi settings");
+  }
+  // The 「精简子代理工具面」 switch, in pi-subagents' OWN config file: the package
+  // only reads `extensions/subagent/config.json` (settings.json's `subagents.*`
+  // is for the model pin). This also migrates the inert settings.json key that
+  // older builds wrote. Idempotent.
+  if (ensureSubagentToolSurface(getSubagentToolsSetting().trimToolSurface)) {
+    console.log("[packages] subagent tool surface written to pi-subagents config");
   }
   // Same contract for the skills tree (see skill-sync.ts): they must exist
   // before any tab can spawn pi. Policy is 只读订阅 + 偏离保留 — a skill the
@@ -1507,7 +1755,11 @@ if (gotSingleInstanceLock) {
   }
 
   // --- Terminal / tabs ---
-  ipcMain.handle("tab:create", async (_e, opts: { cwd: string; sessionPath?: string; continueRecent?: boolean; remote?: { host: string; user: string; port?: number; path?: string; password?: string; startPi?: boolean; agentDir?: string }; wsl?: { distro: string; path?: string }; themeMode?: ThemeMode }) => {
+  /** tab:create 的实质（员工解析/人设/派发；调度器复用同一条路）。 */
+  /** tab:create 的实质（员工解析/人设/派发；调度器复用同一条路）。
+   *  wire 形状之上只收 main 内部才许传的两个字段（themeMode / 解析完的
+   *  employeeAgentDirOverride）；员工辖区→参数的展开就发生在这个函数里。 */
+  async function createTabInternal(opts: TabSpawnOpts & { themeMode?: ThemeMode; employeeAgentDirOverride?: string }): Promise<string> {
     // Default view is the TERMINAL (pty TUI) for all pi tabs — local, WSL,
     // and remote. The chat view is now opt-in (TabBar「聊天视图」): local
     // tabs switch to the in-process SDK backend, WSL/remote switch to
@@ -1535,6 +1787,48 @@ if (gotSingleInstanceLock) {
       const clean = sanitizeRemoteAgentDir(opts.remote.agentDir);
       opts.remote = { ...opts.remote, agentDir: clean ?? undefined };
     }
+    // 员工会话（ADR 0033）：从实体解析 agentDir 覆盖 + 落位人设/播种（带期限，
+    // 不把会话开启堵在慢链路上；失败只记日志——员工第一次对话可能在人设
+    // 未落位时就开，下一次会话补上）。cwd 以辖区为准。
+    if (opts.employeeId) {
+      const record = getEmployee(opts.employeeId);
+      if (!record) {
+        console.warn(`[employee] tab:create: unknown employee ${opts.employeeId}`);
+      } else {
+        if (record.territory.kind === "local") {
+          opts.cwd = record.territory.cwd;
+        } else if (record.territory.kind === "wsl") {
+          opts.wsl = { ...(opts.wsl ?? { path: "" }), distro: record.territory.distro, path: record.territory.cwd };
+          opts.cwd = process.cwd();
+        } else {
+          // 员工的 remote profile 必须携带凭据：文件通道（targetFromTab）按
+          // tab.remote.password 选 SFTP 或 key-auth 通道；不带密码的员工 tab
+          // 会选 key-auth——服务器没配密钥时每次文件操作都认证失败并弹登录框
+          // （2026-11-13 真机故障）。密码只从用户已保存的连接历史精确匹配
+          // （host+user+port+agentDir），绝不猜。RPC 通道同一份凭据。
+          const saved = findSavedPassword({
+            host: record.territory.host,
+            user: record.territory.user,
+            port: record.territory.port,
+            agentDir: record.territory.agentDir,
+          });
+          opts.remote = {
+            ...(opts.remote ?? { host: record.territory.host, user: record.territory.user, port: record.territory.port, path: record.territory.path }),
+            host: record.territory.host,
+            user: record.territory.user,
+            port: record.territory.port,
+            path: record.territory.path,
+            agentDir: record.territory.agentDir,
+            password: opts.remote?.password ?? saved,
+          };
+          opts.cwd = process.cwd();
+        }
+        const override = employeeAgentDirOverride(record);
+        const clean = sanitizeRemoteAgentDir(override);
+        if (clean) opts.employeeAgentDirOverride = clean;
+        prepareEmployeeHomeForTab(record);
+      }
+    }
     // Chat is the default for pi sessions: local tabs use the in-process SDK
     // when enabled; WSL/SSH use RPC inside their target OS. Plain SSH
     // connection tabs (startPi:false) remain real terminal shells. Low-level
@@ -1548,7 +1842,7 @@ if (gotSingleInstanceLock) {
     } else if (sdkBackendEnabled()) {
       // First use starts the worker (and warms the SDK/model runtime in it).
       ensureSdkWorkerStarted(agentDir());
-      id = openSdkSession({ ...opts, agentDir: agentDir() });
+      id = openSdkSession({ ...opts, agentDir: opts.employeeAgentDirOverride ?? agentDir() });
       logMemory("sdk-worker-start");
     } else {
       id = createRpcTab(opts);
@@ -1797,7 +2091,9 @@ if (gotSingleInstanceLock) {
     emitTabs();
     emitActive();
     return id;
-  });
+  }
+
+  ipcMain.handle("tab:create", (_e, opts: TabSpawnOpts) => createTabInternal(opts));
   // App-owned theme mode; the renderer reports its dark/light toggle so
   // every new pty (local + remote) renders with the app's choice. Live
   // switching of a RUNNING pi is driven by the renderer pushing pi's native
@@ -1825,6 +2121,8 @@ if (gotSingleInstanceLock) {
     // The tab is about to stop existing: forget its surface entirely (a reused
     // tabId must not inherit a stale snapshot).
     forgetUiSurface(id);
+    // 运行中的员工定时轮次被关 = 作废（不记账，下次到点再试）。
+    notifySchedulerTabClosed(id);
     if (getSdkTab(id)) {
       closeSdkTab(id);
     } else if (getRpcSession(id)) {
@@ -1833,7 +2131,9 @@ if (gotSingleInstanceLock) {
       closeTab(id);
     }
     if (remote) {
-      invalidateRemoteCaches(remote);
+      // 只关连接，**不**丢会话缓存：缓存里是服务器派生数据（路径/mtime/名字/首条），
+      // 关标签不会改变它们，而 TTL（12s）已经界定了陈旧。改前这一刀让「关个标签再展开」
+      // 变成一次冷启动重列 + 整份重新水合（真机 65 个会话 = 9 批 / 3.6s）。
       const lease = sftpLeases.get(stableRemoteKey(remote));
       if (lease && lease.refCount === 0) await destroySftpLease(lease);
     }
@@ -1887,6 +2187,8 @@ if (gotSingleInstanceLock) {
         remoteAgentDir: t?.remote?.agentDir,
         pi: true,
         mode: "rpc" as const,
+        // A renderer reload after pi exited missed the exit event: hand it over here.
+        exit: s.exitInfo ?? undefined,
       };
     }),
     ...listSdkTabs().map((s) => {
@@ -2036,17 +2338,16 @@ if (gotSingleInstanceLock) {
     try {
       let stdout = ""; let stderr = ""; let code: number | null = null;
       if (remote.password) {
-        await new Promise<void>((resolve, reject) => {
-          const conn = new SshClient();
-          conn.on("ready", () => conn.exec(remoteCommand, (err, stream) => {
-            if (err) { reject(err); return; }
-            stream.setEncoding("utf8"); stream.stderr?.setEncoding("utf8");
-            stream.on("data", (data: string) => { stdout += data; }); stream.stderr?.on("data", (data: string) => { stderr += data; });
-            stream.on("close", (exit: number | undefined) => { code = exit ?? 0; conn.end(); resolve(); });
-          }));
-          conn.on("error", reject);
-          conn.connect({ host: remote.host, port: remote.port ?? 22, username: remote.user, password: remote.password, readyTimeout: 10000 });
-        });
+        // 旧实现是一份手写 ssh2 客户端（ready→exec→流拼装）。传输与
+        // `runSsh2Command` 同源（conn.exec，命令字节一致），换绑定后多出两个
+        // 免费性质：输出有界（512KB 收集器）、命令挂死不再永久悬挂（30s 计时）。
+        // 连接/认证/执行失败依旧走 throw，由下面的 catch 拼进诊断报告。
+        const run = await runSsh2Command({ remote, command: remoteCommand, timeoutMs: 30_000, connectTimeoutMs: 10_000 });
+        // 流关闭却没带退出码：旧实现映射 exit ?? 0，保持同一口径（ok 但 code 为 null）。
+        if (run.code === null && !run.ok) throw new Error(run.error ?? "SSH 连接失败");
+        stdout = run.stdout;
+        stderr = run.stderr;
+        code = run.code ?? 0;
       } else {
         await new Promise<void>((resolve, reject) => {
           const child = spawn(findSshBin(), ["-p", String(remote.port ?? 22), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", `${remote.user}@${remote.host}`, remoteCommand]);
@@ -2374,6 +2675,13 @@ if (gotSingleInstanceLock) {
    *  renderer's password dialog. */
   async function probeRemote(remote: RemoteOpts): Promise<{ status: "ready" | "need-password" | "failed"; error?: string }> {
     const auth = await remoteAuthOptions(remote);
+    // 与 SFTP lease 同一契约：无密码 profile 逐把密钥尝试（agent 只在
+    // SSH_AUTH_SOCK 存在时挂；Buffer 数组的 privateKey 是 ssh2 不认的形状）。
+    const attempts: Array<Record<string, unknown>> = auth.password
+      ? [auth]
+      : (auth.keyAuthAttempts as AuthAttempt[]).length > 0
+        ? (auth.keyAuthAttempts as AuthAttempt[]).map((a) => a as unknown as Record<string, unknown>)
+        : [{}];
     return new Promise((resolve) => {
       const conn = new SshClient();
       let settled = false;
@@ -2389,9 +2697,10 @@ if (gotSingleInstanceLock) {
         resolve(result);
       };
       const timer = setTimeout(() => finish({ status: "failed", error: "连接超时（10s）" }), 12000);
-      conn.on("ready", () => {
-        // Auth passed — now prove the SFTP subsystem actually answers, so
-        // "green" implies the sidebar can list sessions and files.
+      // 认证通过后的共用收尾：验证 SFTP 子系统真的可用（"ready" 意味着数据
+      // 通道工作，而不只是 shell 能登入）。**在 connect 之前挂**（见下方逐把
+      // 尝试的注释）：ready 事件只能收到一次，connect 后再挂就错过了。
+      const onReady = (): void => {
         conn.sftp((sftpErr, sftp) => {
           if (sftpErr) {
             finish({ status: "failed", error: `已登录但 SFTP 不可用：${sftpErr.message}` });
@@ -2401,8 +2710,8 @@ if (gotSingleInstanceLock) {
             finish(pathErr ? { status: "failed", error: `已登录但 SFTP 不可用：${pathErr.message}` } : { status: "ready" });
           });
         });
-      });
-      conn.on("error", (err: Error & { level?: string }) => {
+      };
+      const onError = (err: Error & { level?: string }): void => {
         // With no saved password, ssh2 may report an unavailable Windows
         // agent instead of `client-authentication`. That still means the
         // profile has no usable credential and must open the password dialog.
@@ -2415,9 +2724,49 @@ if (gotSingleInstanceLock) {
           return;
         }
         finish({ status: "failed", error: err.message });
-      });
+      };
+      // 认证通过后的正式监听必须在 connect 之前挂（ready 事件只能收到一次；
+      // connect 之后再挂永远错过 —— 2026-11-20 探针「认证成功却报超时」的根因）。
+      conn.on("ready", onReady);
+      conn.on("error", onError);
       try {
-        conn.connect({ host: remote.host, port: remote.port ?? 22, username: remote.user, readyTimeout: 10000, ...auth });
+        // 逐把尝试：某一把的认证拒绝不是终局，下一把可能是对的；最后一把的
+        // 错误才分类上报。**正式的 onReady/onError 在 connect 之前挂**：ssh2 的 ready
+        // 在 connect 后异步发出、事件只能收到一次 —— 若等 once('ready') 触发后再
+        // conn.on('ready', onReady)，那个监听永远不会再触发（2026-11-20 回归：认证
+        // 成功却报「连接超时」，onReady 错过了已发出的 ready）。once('ready') 只负责
+        // 解除本次尝试的阻塞；onceError 被摘掉是为了下一次尝试不被这把的 error 干扰。
+        void (async () => {
+          let lastError: unknown;
+          for (const attempt of attempts) {
+            try {
+              await new Promise<void>((resolveAttempt, rejectAttempt) => {
+                const onceReady = (): void => {
+                  conn.removeListener("error", onceError);
+                  resolveAttempt();
+                };
+                const onceError = (e: Error): void => {
+                  conn.removeListener("ready", onceReady);
+                  rejectAttempt(e);
+                };
+                conn.once("ready", onceReady);
+                conn.once("error", onceError);
+                conn.connect({ host: remote.host, port: remote.port ?? 22, username: remote.user, readyTimeout: 10000, ...attempt });
+              });
+              return; // 这一把认证通过
+            } catch (e) {
+              lastError = e;
+              if (settled) return;
+            }
+          }
+          const err = lastError as Error & { level?: string };
+          const authFailure = err?.level === "client-authentication" || isSshAuthError(err);
+          if (authFailure) {
+            finish({ status: "need-password", error: remote.password ? "认证失败（密码可能已变更）" : "需要输入 SSH 密码" });
+          } else {
+            finish({ status: "failed", error: err instanceof Error ? err.message : String(lastError) });
+          }
+        })();
       } catch (err) {
         finish({ status: "failed", error: err instanceof Error ? err.message : String(err) });
       }
@@ -2525,6 +2874,13 @@ if (gotSingleInstanceLock) {
   });
 
   // --- RPC chat (local pi tabs) ---
+  // The renderer saw pi switch session files after a session-changing command
+  // (fork / clone / new_session) succeeded: repoint the tab record (sidebar
+  // highlight, title watcher, reopen). Validated: string args, known tab only.
+  ipcMain.handle("tab:session-switched", (_e, tabId: unknown, sessionPath: unknown) => {
+    if (typeof tabId !== "string" || typeof sessionPath !== "string" || !sessionPath.endsWith(".jsonl")) return false;
+    return repointTabSession(tabId, sessionPath);
+  });
   ipcMain.handle("tab:rpc-send", (_e, tabId: string, cmd: Record<string, unknown>) => {
     const sdk = getSdkTab(tabId);
     if (sdk) {
@@ -2810,7 +3166,13 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     async (_e, tabId: string, opts?: { tail?: number }) => {
     const tab = getTab(tabId);
     if (!tab) return { ok: false, reason: "tab gone" };
-    if (!tab.remote && !tab.wsl) return { ok: false, reason: "local tab" };
+    if (!tab.remote && !tab.wsl) {
+      // 本机聊天走 SDK worker（不是这条路），但它仍然能回答「这个会话上次用的哪个模型」——
+      // 模型芯片改前要等 get_state（真机 2.16s 的「模型 ▾」），而答案就在文件尾巴里（一次
+      // 64KB 本地读，~1ms）。按既有形状回来，调用方既拿到"这条路不通"，也拿到早期模型。
+      const model = tab.sessionPath ? await readLocalSessionModel(tab.sessionPath) : null;
+      return { ok: false as const, reason: "local tab", ...(model ? { model } : {}) };
+    }
     const session = getRpcSession(tabId);
     if (!session) return { ok: false, reason: "no rpc session" };
     // 覆盖「读文件」与「pi 启动」：标签是**带着 sessionPath** 创建的时候（「恢复一条会话」
@@ -2821,17 +3183,40 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     // 落盘落后由既有的 tip 探针（`get_entries {since}`）合并修复，与今天的时序无关。
     const target = targetFromTab(tab);
     const minMessages = requestedMinMessages(opts?.tail);
-    const readOpts = minMessages !== undefined ? { minMessages } : undefined;
+    // 「打开读多深」由 read-budget 决定（main/read-budget.ts，ADR 0012 补记）：深度按
+    // 实测吞吐换算成字节，页引擎只收到一组数字。渲染层显式请求的条数仍当下限（ADR 0012
+    // 的「请求为准」不许因预算而静默失效）。
+    const plan = target ? planRead(target, { floorMessages: minMessages }) : null;
+    if (plan && target) {
+      debugLog(
+        "transcript",
+        `tab ${tabId} read-budget channel=${plan.channel} latency=${plan.latencyTargetMs}ms` +
+          ` rate=${plan.bytesPerMs}B/ms density=${plan.bytesPerMessage}B/msg` +
+          ` first=${plan.firstPageBytes} total=${plan.totalBytes}` +
+          ` fresh=${describeReadBudget(target).fresh ? 1 : 0}`,
+      );
+    }
+    const readOpts = {
+      ...(minMessages !== undefined ? { minMessages } : {}),
+      ...(plan ? { budget: plan.budget, totalBytes: plan.totalBytes } : {}),
+    };
     const pages = target
       ? createSessionPages(targetFsByteSource(targetFsFor(target)), { codec: rawCodec, wholeFileUncapped: true })
       : null;
-    const readTail = (path: string) => transcriptTailFromSource(pages!, path, readOpts);
+    const readTail = (path: string) =>
+      transcriptTailFromSource(pages!, path, readOpts).then((win: TranscriptWindow | null) => {
+        // 每次真实读都记账（早读与权威读各算一次样本；同一个 promise 被复用时不重记）。
+        // 样本来自页引擎自己的 bytes/ms：那是「传输 + 解析」的实测，不是墙钟包围的估算。
+        if (plan && target && win?.pages && win.pages.length > 0) {
+          const bytes = win.pages.reduce((sum, p) => sum + p.bytes, 0);
+          const ms = win.pages.reduce((sum, p) => sum + p.ms, 0);
+          if (bytes > 0 && ms > 0) recordRead(target, { bytes, ms, messages: win.messages.length });
+        }
+        return win;
+      });
     const earlyPath = pages ? (tab.sessionPath ?? null) : null;
     const earlyRead = earlyPath ? readTail(earlyPath) : null;
     if (earlyRead) void earlyRead.catch(() => undefined); // 孤儿 promise 不许变成未处理拒绝
-    // 早读窗口的两个结论（供后台对账）：是否完整覆盖上下文、解析出多少条消息。
-    let earlyWindowComplete: boolean | null = null;
-    let earlyWindowTotal = 0;
     // 「文件先上屏」：文件窗口读完后**立即**发通知（`transcript_ready`），把**解析好
     // 的消息**直接推给渲染层 —— 渲染层零下载上屏。之前这里要先等 get_state（实测
     // 7–9.5s = pi 冷启动），文件早已读完却陪等 —— 远程打开会话的挂载被最慢的一条腿
@@ -2843,8 +3228,6 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     void (earlyRead ?? Promise.resolve(null))
       .then(async (win) => {
         if (!win || win.entries.length === 0) return;
-        earlyWindowComplete = win.complete;
-        earlyWindowTotal = win.messages.length;
         // 早读窗口直接捕获树页缓存：用户「打开会话后立刻点分支」时，树的第一读
         // 不必再抢在主路径（等 get_state）填缓存之前重传同一份字节。
         if (win.degraded === undefined && win.fileSize !== null && target) {
@@ -2852,8 +3235,21 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         }
         const payload = resolveTranscriptAttempt({ window: win, tip: null, expected: win.messages.length, tail: opts?.tail });
         if (!payload.ok) return; // 解析失败：挂载请求照旧走完整校验路径
-        emitTabNotice(tabId, { type: "transcript_ready", total: win.messages.length, messages: payload.messages });
-        debugLog("transcript", `tab ${tabId} transcript-ready notified total=${win.messages.length} tag=${win.lastId ?? "-"}`);
+        emitTabNotice(tabId, {
+          type: "transcript_ready",
+          total: win.messages.length,
+          messages: payload.messages,
+          // 「文件先上屏」顺带把模型也带上：芯片不必等 pi 启动完的 get_state（远端实测 4.58s）。
+          model: sessionModelOf(win.entries),
+        });
+        // 读量进这一行（而不只是那条 OK 行），因为验收要的「读量 ≤ 预算」得能在**先上屏**
+        // 这条路上看到 —— 它恰好是快路径，也恰好是「pi 还差一条」时不打 OK 行的那种情况。
+        debugLog(
+          "transcript",
+          `tab ${tabId} transcript-ready notified total=${win.messages.length} tag=${win.lastId ?? "-"}` +
+            `${win.pages ? ` pages=${win.pages.length} bytes=${win.pages.reduce((a, p) => a + p.bytes, 0)} ms=${win.pages.reduce((a, p) => a + p.ms, 0)}` : ""}` +
+            `${win.stoppedBy ? ` stoppedBy=${win.stoppedBy} budget=${win.budgetBytes ?? "-"}` : ""}`,
+        );
       })
       .catch(() => undefined);
     const state = await session.request<{ messageCount?: number; sessionFile?: string }>(
@@ -2865,12 +3261,14 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     if (typeof expected !== "number") return { ok: false, reason: "no message count" };
     const sessionPath = state.data?.sessionFile || tab.sessionPath || (await findRecentSessionFile(tab));
     if (!sessionPath) return { ok: false, reason: "no session file" };
-    // 后台对账：只在「同一会话文件 + 窗口完整」时按计数比；不一致才通知重读。非完整
-    // 窗口的 tip 校验由挂载请求自己完成（见上）。
-    if (sessionPath === earlyPath && earlyWindowComplete === true && expected !== earlyWindowTotal) {
-      debugLog("transcript", `tab ${tabId} transcript reconcile: file total=${earlyWindowTotal} pi=${expected} — asking renderer to re-read via RPC`);
-      emitTabNotice(tabId, { type: "transcript_recheck", expected });
-    }
+    // 曾经这里还有一支「后台对账」：窗口完整而计数不同就发 `transcript_recheck` 让渲染层
+    // 重读。它违背本决策自己的第 3 条（完整窗口不再重读，直接交给 RPC 兜底），代价是
+    // 真机实测里那一次白读：1,280,400 字节 / 1175ms 拿回**同一份** 108 条
+    // （`docs/diagnosis/2026-11-04-read-budget.md` §四）。完整的窗口只有两种结局，而两种
+    // 都不需要这条通知：
+    //   · tip 探针把缺的那条补上 → 下面的计数校验通过，正常返回；
+    //   · 补不上 → 下面的 `ok:false` 让渲染层落回 `get_messages`（同一条 RPC 通道）。
+    // 换句话说：**让主路径去说这句话，不要在它旁边再起一次读。**
     try {
       if (target && pages) {
         // The renderer's request is authoritative (see requestedMinMessages): its `tail`
@@ -2928,6 +3326,7 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
             "transcript",
             `tab ${tabId} from-file tail OK messages=${attempt.messages.length} total=${attempt.total}` +
               ` window=${win?.entries.length ?? 0} complete=${win?.complete ?? false} tip=${tip ? tip.entries.length : "-"}${win?.degraded ? ` degraded=${win.degraded}` : ""}` +
+              `${win?.stoppedBy ? ` stoppedBy=${win.stoppedBy} budget=${win.budgetBytes ?? "-"}` : ""}` +
               // 页级明细：这条路全部代价在「往回翻了几页」，没有它就无法判断「为什么翻这么多」。
               `${win?.pages ? ` pages=${win.pages.length} bytes=${win.pages.reduce((a, p) => a + p.bytes, 0)} ms=${win.pages.reduce((a, p) => a + p.ms, 0)} firstClose=${win.pages.findIndex((p) => p.closes)}` : ""}`,
           );
@@ -3011,9 +3410,26 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     // 只在 isRemote 时调它），update-check 会给一个诚实的答复。
     return checkRemotePiUpdate(tab ? targetFromTab(tab) : undefined);
   });
-  ipcMain.handle("update:run-target", (_e, tabId: string) => {
+  ipcMain.handle("update:run-target", async (_e, tabId: string) => {
     const tab = getTab(tabId);
-    return runRemotePiUpdate(tab ? targetFromTab(tab) : undefined);
+    const target = tab ? targetFromTab(tab) : undefined;
+    const result = await runRemotePiUpdate(target);
+    // The in-place npm install replaces the bundle under every tab already
+    // running on that target; those processes will die on their next lazy
+    // chunk import. Reseat them now, while the user is looking at the align
+    // result — see shared/stale-pi.ts for the mechanism.
+    if (result.ok && target) {
+      const remote = target.kind === "sftp" || target.kind === "ssh" ? target.remote : undefined;
+      const restarted = restartRpcSessionsForTarget(
+        target.kind === "wsl" ? { wsl: { distro: target.distro } } : remote ? { remote } : {},
+      );
+      if (restarted > 0) {
+        const label =
+          target.kind === "wsl" ? `wsl:${target.distro}` : remote ? `${remote.user}@${remote.host}` : "?";
+        console.log(`[update] restarted ${restarted} rpc tab(s) after aligning ${label}`);
+      }
+    }
+    return result;
   });
   // 目标机扩展包同步（ADR 0019）：与「对齐版本」同一条 target 桥，动作是把
   // 目标机的包对齐到**本机已装版本**（不查 registry、不追新）。
@@ -3050,6 +3466,72 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
   ipcMain.handle("project:add-remote", (_e, remote: { host: string; user: string; port?: number; path: string; password?: string; agentDir?: string }) => addRemoteProject(remote));
   ipcMain.handle("project:add-wsl", (_e, distro: string, path: string) => addWslProject(distro, path));
   ipcMain.handle("project:delete", (_e, id: string) => deleteProject(id));
+  // --- Employees（ADR 0033：一等实体；派发后续接入，本段只管实体本身）---
+  ipcMain.handle("employee:list", () => listEmployees());
+  ipcMain.handle("employee:add", (_e, input) => addEmployee(input));
+  ipcMain.handle("employee:update", (_e, id: string, patch) => updateEmployee(id, patch));
+  ipcMain.handle("employee:delete", (_e, id: string) => deleteEmployee(id));
+  // 员工会话历史：本地/WSL 走 SessionIndex 的员工 agentDir 变体（target 自带根，
+  // 增量解析与缓存全复用）；远程走既有 SFTP 管道（缓存键含 agentDir，员工会话
+  // 与宿主同一台机的会话天然分开）。cwd = 辖区。不轮询（展开时刷新）。
+  ipcMain.handle("employee:sessions", async (_e, id: string): Promise<SessionListItem[]> => {    const record = getEmployee(id);
+    if (!record) return [];
+    const cwd = record.territory.kind === "remote" ? record.territory.path : record.territory.cwd;
+    try {
+      if (record.territory.kind === "local") {
+        return (await sessionIndex.refresh(localAgentDirTarget(employeeAgentDir(id)), cwd)) as unknown as SessionListItem[];
+      }
+      if (record.territory.kind === "wsl") {
+        return (await sessionIndex.refresh(wslAgentDirTarget(record.territory.distro, employeeAgentDirOverride(record).replace(/\\/g, "/")), cwd)) as unknown as SessionEntry[];
+      }
+      const remote: RemoteOpts = {
+        host: record.territory.host,
+        user: record.territory.user,
+        port: record.territory.port,
+        path: record.territory.path,
+        agentDir: employeeAgentDirOverride(record),
+      };
+      const password = findSavedPassword({ host: record.territory.host, user: record.territory.user, port: record.territory.port, agentDir: record.territory.agentDir });
+      if (password) remote.password = password;
+      const result = await remoteListSessionsSoft(remote, cwd);
+      if (!result.ok) return [];
+      return mergeRemoteSessionEntries(result.sessions, undefined) as unknown as SessionListItem[];
+    } catch (e) {
+      console.warn(`[employee] sessions(${record.name}):`, e instanceof Error ? e.message : e);
+      return [];
+    }
+  });
+
+  // 员工报告时间线：列 reports/ 目录（本机直接 fs；远程员工经 exec ls）。
+  // 回执（verdict）从 feedback.md 反查——报告名是键，最近一次结论生效。
+  ipcMain.handle("employee:reports", async (_e, id: string) => {
+    const record = getEmployee(id);
+    if (!record) return [];
+    try {
+      return await listEmployeeReports(record);
+    } catch (e) {
+      console.warn(`[employee] reports(${record.name}):`, e instanceof Error ? e.message : e);
+      return [];
+    }
+  });
+
+  // 回执：用户输入，app 代写进员工 agentDir 的 feedback.md（与「员工自写自管」
+  // 不冲突——这条文件的主人是用户）。追加式，一行一票：时间 + 结论 + 报告名。
+  ipcMain.handle("employee:feedback", async (_e, id: string, reportName: string, verdict: string) => {
+    const record = getEmployee(id);
+    if (!record) return { ok: false, error: "员工不存在" };
+    const safe = reportName.replace(/[^A-Za-z0-9._\- ]/g, "").slice(0, 120);
+    if (!safe) return { ok: false, error: "报告名不合法" };
+    if (verdict !== "useful" && verdict !== "false-positive" && verdict !== "handled") return { ok: false, error: "回执类型不合法" };
+    const line = `${new Date().toISOString()}	${verdict}	${safe}`;
+    try {
+      await appendEmployeeFeedback(record, line);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  });
+
   ipcMain.handle("model:list", () => listModels());
   ipcMain.handle("model:add", async (_e, input: { name: string; baseUrl: string; apiKey?: string; model: string; provider?: string; availableModels?: string[]; providerConfig?: ProviderEditorConfig; modelSpecs?: Record<string, ModelEditorSpec> }) => {
     const specIds = [input.model, ...(input.availableModels ?? [])].map((s) => s.trim()).filter(Boolean);
@@ -3097,80 +3579,34 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     await client.put(Buffer.from(JSON.stringify(obj, null, 2), "utf8"), path);
   }
 
-  function sshExec(remote: RemoteOpts, command: string, timeoutMs = 30000): Promise<{ stdout: string; stderr: string; code: number | null }> {
-    return new Promise((resolve, reject) => {
-      const conn = new SshClient();
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        conn.end();
-        reject(new Error("SSH 执行超时"));
-      }, timeoutMs);
-      conn.on("ready", () => {
-        conn.exec(command, (err, stream) => {
-          if (err) {
-            conn.end();
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              reject(err);
-            }
-            return;
-          }
-          let stdout = "";
-          let stderr = "";
-          stream.on("data", (d: Buffer) => {
-            stdout += d.toString("utf8");
-          });
-          stream.stderr.on("data", (d: Buffer) => {
-            stderr += d.toString("utf8");
-          });
-          stream.on("close", (code?: unknown) => {
-            conn.end();
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve({ stdout, stderr, code: typeof code === "number" ? code : null });
-            }
-          });
-        });
-      });
-      conn.on("error", (err) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        }
-      });
-      conn.connect({
-        host: remote.host,
-        port: remote.port ?? 22,
-        username: remote.user,
-        password: remote.password,
-        readyTimeout: 15000,
-      });
+  // 旧实现是一份手写 ssh2 客户端（connect/exec/计时器/流拼装，~47 行）。传输层
+  // 与 `runSsh2Command` 完全同源（conn.exec 把文本交给登录 shell，命令字节一致），
+  // 所以只剩两件事要手工保留：旧代码在这里 auth/连接/exec 失败会 **reject（抛出）**
+  // 而 `model:discover-remote` 靠抛出让一次都没跑成的探测大声失败（exit code 路径
+  // 走 attempts 记录，不受影响）；以及超时的旧文案。计时口径的尾巴变化：旧代码是
+  // 一个共享计时器盖住连接+执行（45s 封顶），现在连接（15s）与命令各自计时。
+  //
+  // 2026-11-28 认证对齐（架构评审候选 C 后半，49 真机可验）：密码在手 → 与旧
+  // 实现全等（单把密码 + keyboard-interactive）；无密码 profile → `remoteAuthOptions`
+  // 的逐把密钥候选（与 remote:probe / SFTP lease 同一份材料——probe 绿而命令红的
+  // 分裂到此收敛）。认证阶段失败换下一把，连接/执行阶段失败立即抛（与旧行为同形）。
+  async function sshExec(remote: RemoteOpts, command: string, timeoutMs = 30000): Promise<{ stdout: string; stderr: string; code: number | null }> {
+    const auth = await remoteAuthOptions(remote);
+    const run = await runSsh2CommandWithAuth({
+      remote,
+      command,
+      timeoutMs,
+      connectTimeoutMs: 15_000,
+      ...(remote.password
+        ? {}
+        : { keyAuthAttempts: auth.keyAuthAttempts as Ssh2AuthMaterial[] }),
     });
-  }
-
-  function parseRemoteModelList(text: string): string[] {
-    let payload: unknown = null;
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      return [];
+    if (run.code === null) {
+      // 传输层失败（认证拒绝 / 不可达 / 超时）：旧客户端在这种时候 reject，exit code
+      // 永远不会出现 —— 映射回同一个形状，超时保留旧文案。
+      throw new Error(run.error === "timeout" ? "SSH 执行超时" : (run.error ?? "SSH 执行失败"));
     }
-    const obj = payload as { data?: unknown; models?: unknown } | null;
-    const list = Array.isArray(obj?.data) ? obj.data : Array.isArray(obj?.models) ? obj.models : null;
-    if (!list) return [];
-    const ids = list
-      .map((m) => {
-        const entry = m as { id?: unknown } | string;
-        return typeof entry === "string" ? entry : (entry?.id as string | undefined);
-      })
-      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-      .map((id) => id.trim());
-    return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+    return { stdout: run.stdout, stderr: run.stderr, code: run.code };
   }
 
   ipcMain.handle("model:list-remote", async (_e, remote: RemoteOpts) => {
@@ -3294,48 +3730,72 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     });
   });
 
+  // 「自动检索模型」两侧共用 model-discover.ts 的候选地址与解析：base 少了 /v1
+  // 时 <base>/models 会拿到站点首页（200 + HTML），真列表在 /v1/models；
+  // 探测还必须显式带 UA，否则 Cloudflare 按 UA 直接 1010/403。
   ipcMain.handle("model:discover-remote", async (_e, input: { remote: RemoteOpts; baseUrl: string; apiKey?: string }) => {
-    const base = input.baseUrl.trim().replace(/\/+$/, "");
-    if (!base) throw new Error("Base URL 必填");
+    const candidates = modelListCandidates(input.baseUrl);
+    if (candidates.length === 0) throw new Error("Base URL 必填");
     const key = (input.apiKey ?? "").trim();
-    const url = `${base}/models`;
-    const sq = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
-    const authArg = key ? `-H ${sq(`Authorization: Bearer ${key}`)} ` : "";
-    let lastError = "";
-    const curlCmd = `curl -fsS --connect-timeout 10 ${authArg}${sq(url)}`;
-    const curl = await sshExec(input.remote, curlCmd, 45000);
-    if (curl.code === 0 && curl.stdout.trim()) {
-      const models = parseRemoteModelList(curl.stdout);
+    const attempts: ModelProbeAttempt[] = [];
+    // curl 先上（远端基本都有）；远端整个没有 curl（exit 127）时剩下的地址交给 python。
+    let curlMissing = false;
+    let sawHttpStatus = false;
+    for (const url of candidates) {
+      const probe = await sshExec(input.remote, buildCurlProbe(url, key), 45000);
+      if (probe.code === 127) {
+        curlMissing = true;
+        break;
+      }
+      const { body, status } = splitCurlProbeOutput(probe.stdout);
+      const models = probe.code === 0 ? parseModelList(body) : [];
       if (models.length > 0) return models;
+      if (status !== null) sawHttpStatus = true;
+      attempts.push({
+        url,
+        via: "curl",
+        outcome: probe.code === 0 ? httpProbeOutcome(status, body) : httpProbeOutcome(status, body, probe.stderr),
+      });
     }
-    lastError = curl.stderr.trim() || `curl exit ${curl.code}`;
-    const pyCmd =
-      `python3 -c 'import sys,json,urllib.request` +
-      `\nreq=urllib.request.Request(sys.argv[1],headers={"Authorization":"Bearer "+sys.argv[2]} if sys.argv[2] else {})` +
-      `\nprint(json.dumps(json.load(urllib.request.urlopen(req,timeout=10))))' ${sq(url)} ${sq(key)}`;
-    const py = await sshExec(input.remote, pyCmd, 45000);
-    if (py.code === 0 && py.stdout.trim()) {
-      const models = parseRemoteModelList(py.stdout);
-      if (models.length > 0) return models;
+    // 只要拿到过 HTTP 状态，就说明网络与 UA 都通 —— python 带同样的头只会得到同一个
+    // 答案，不再白跑一轮；只有「连 curl 都没有 / 全部没连上」才值得换条路再试。
+    if (curlMissing || !sawHttpStatus) {
+      for (const url of candidates) {
+        let probe = await sshExec(input.remote, buildPythonProbe(url, key, "python3"), 45000);
+        if (probe.code === 127) probe = await sshExec(input.remote, buildPythonProbe(url, key, "python"), 45000);
+        const models = probe.code === 0 ? parseModelList(probe.stdout) : [];
+        if (models.length > 0) return models;
+        attempts.push({
+          url,
+          via: "python",
+          outcome: probe.stderr.trim() ? squeezeText(probe.stderr.trim()) : `exit ${probe.code}`,
+        });
+      }
     }
-    throw new Error(`远程检索失败: ${py.stderr.trim() || lastError}`);
+    throw new Error(`远程检索失败: ${describeProbeAttempts(attempts)}`);
   });
 
   ipcMain.handle("model:discover", async (_e, input: { baseUrl: string; apiKey?: string }) => {
-    const normalizedBaseUrl = input.baseUrl.trim().replace(/\/+$/, "");
-    const target = `${normalizedBaseUrl}/models`;
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (input.apiKey?.trim()) headers.Authorization = `Bearer ${input.apiKey.trim()}`;
-    const res = await fetch(target, { headers });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`模型检索失败 (${res.status})${text ? `: ${text.slice(0, 160)}` : ""}`);
+    const candidates = modelListCandidates(input.baseUrl);
+    if (candidates.length === 0) throw new Error("Base URL 必填");
+    const key = (input.apiKey ?? "").trim();
+    const attempts: ModelProbeAttempt[] = [];
+    for (const target of candidates) {
+      let status: number | null = null;
+      let body = "";
+      try {
+        const res = await fetch(target, { headers: modelListHeaders(key) });
+        status = res.status;
+        body = await res.text().catch(() => "");
+      } catch (error) {
+        attempts.push({ url: target, via: "fetch", outcome: `没连上：${squeezeText(error instanceof Error ? error.message : String(error))}` });
+        continue;
+      }
+      const models = status >= 200 && status < 300 ? parseModelList(body) : [];
+      if (models.length > 0) return models;
+      attempts.push({ url: target, via: "fetch", outcome: httpProbeOutcome(status, body) });
     }
-    const payload = await res.json() as RemoteModelListResponse;
-    const models = Array.isArray(payload?.data)
-      ? payload.data.map((item) => item?.id).filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-      : [];
-    return [...new Set(models)].sort((a, b) => a.localeCompare(b));
+    throw new Error(`模型检索失败: ${describeProbeAttempts(attempts)}`);
   });
   ipcMain.handle("remote:list-history", () => listRemoteHistory());
   ipcMain.handle("remote:delete-history", (_e, target: { host: string; user: string; port: number; agentDir?: string }) => deleteRemoteHistory(target));
@@ -3482,11 +3942,20 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     if (!initial.ok) {
       return { sessions: [], error: initial.error };
     }
-    const sessions = mergeRemoteSessionEntries(initial.sessions, previous);
-    // Carry hydration progress when the file SET is unchanged (mtime drift on
-    // an actively-written session must not restart hydration from zero).
-    const hydratedCount = previous && sameSessionPaths(previous.sessions, sessions) ? previous.hydratedCount : 0;
-    setCachedRemoteSessions(cacheKey, sessions, false, hydratedCount, false, 2, Date.now());
+    const merged = mergeRemoteSessionEntries(initial.sessions, previous);
+    // 盘上的标签：`size` 没变就等于「这个文件的内容不会变」（append-only），
+    // 命中就跳过水合 —— 重启后第二次打开同一个项目因此是 0 次读。
+    const sessions = applyCachedLabels(merged, labelsFor(cacheKey)) as SessionEntry[];
+    // 按当前列表裁剪（删掉的会话不留假名字）。裁剪不改就返回同一个对象。
+    const pruned = pruneLabels(labelsFor(cacheKey), sessions.map((row) => row.path));
+    if (hydrationLabelCache && pruned && pruned !== hydrationLabelCache.dirs[cacheKey]) {
+      hydrationLabelCache.dirs[cacheKey] = pruned;
+      scheduleHydrationCacheSave();
+    }
+    // 水合进度**不需要**在这里搬：`needsHydration` 只看行自己的数据，
+    // `mergeRemoteSessionEntries` 又已按 path 把已水合的字段搬了过来 ——
+    // 所以「新建/删除一个会话」不会再把其余行的进度冲掉（改前是水位线归零）。
+    setCachedRemoteSessions(cacheKey, sessions, { priority: 2 });
     void scheduleRemoteHydrationWork();
     return { sessions, diagnostics: initial.diagnostics };
   });
@@ -3496,7 +3965,7 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     if (existsSync(payload.path)) {
       try {
         unlinkSync(payload.path);
-        sessionIndex.invalidateFile(payload.path);
+        sessionIndex.dropFile(payload.path);
         return { ok: true };
       } catch (err) {
         // 例如 Windows 上文件正被 pi 进程占用时抛出 EPERM/EBUSY
@@ -3512,9 +3981,9 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
       try {
         if (existsSync(winPath)) {
           unlinkSync(winPath);
-          // Same "deleted sessions must not resurrect" rule as local: drop
-          // the WSL cwd from the SessionIndex cache.
-          sessionIndex.invalidateFile(winPath);
+          // Same "deleted sessions must not resurrect" rule as local, but only
+          // for that one row — the rest of the distro's list stays warm.
+          sessionIndex.dropFile(winPath);
           return { ok: true };
         }
       } catch (err) {
@@ -3526,7 +3995,8 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         await withSftp(t.remote, async (client) => {
           await client.delete(payload.path);
         });
-        invalidateRemoteCaches(t.remote);
+        // 只剔这一行：整份失效会让**所有**会话重新水合（见 dropRemoteSession）。
+        dropRemoteSession(t.remote, payload.path);
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -3626,6 +4096,11 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     // subagent runs (the pin lives there now — see pi-settings.ts). Cheap and
     // idempotent: no write when the pin is unchanged.
     if (patch.subagents !== undefined) ensureSubagentModel(getSubagentModelSetting());
+    // Same for the tool-surface switch: it lands in pi-subagents' config.json,
+    // so the next session pi starts must already have it.
+    if (patch.subagentTools !== undefined) {
+      ensureSubagentToolSurface(getSubagentToolsSetting().trimToolSurface);
+    }
     return next;
   });
 
@@ -3928,47 +4403,61 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
   ): Promise<void> {
     const cacheEntry = remoteSessionCache.get(cacheKey);
     if (!cacheEntry || cacheEntry.hydrating || cacheEntry.hydrationPaused) return;
-    const initialTargetCount = Math.min(REMOTE_SESSION_HEAD_HYDRATE_LIMIT, currentSessions.length);
-    const nextTargetCount = cacheEntry.hydratedCount < initialTargetCount
-      ? initialTargetCount
-      : Math.min(currentSessions.length, cacheEntry.hydratedCount + REMOTE_SESSION_HYDRATE_BATCH_SIZE);
-    if (nextTargetCount <= cacheEntry.hydratedCount) return;
+    // 只挑「这一行还没有内容」的行（`needsHydration`），而不是"从第 N 行往下读"：
+    // 集合增删（新建/删除会话）再也不会把其余行的进度冲掉。
+    // 每批大小：首选路径是**一次 exec 的单遍扫描**（成本与批大小无关，输出有 4MB 截断），
+    // 所以一批把整个目录带走；批与批之间是渲染层的一次列表刷新（~150ms），不是链路等待。
+    // SFTP 兜底（扫描不可用 / 个别 B 行）回到小批 —— 那才是一条链路分摊的形状。
+    const batch = nextHydrationBatch(currentSessions, {
+      headLimit: REMOTE_SESSION_HEAD_HYDRATE_LIMIT,
+      batchSize: REMOTE_SESSION_HYDRATE_BATCH_SIZE,
+      attempted: cacheEntry.attempted,
+    });
+    if (batch.length === 0) return;
     cacheEntry.hydrating = true;
     activeRemoteHydrations += 1;
+    // 日志搬到这里（调度器里那行会在空跑时也打）：每一批说清是哪个项目、哪些行。
+    debugLog(
+      "remote",
+      `hydrate batch ${remoteCwd} ${hydratedCountOf(currentSessions) + batch.length}/${currentSessions.length} prio=${cacheEntry.priority}`,
+    );
     try {
-      const hydrated = await hydrateRemoteSessionsRange(remote, remoteCwd, currentSessions, cacheEntry.hydratedCount, nextTargetCount);
+      const hydrated = await hydrateRemoteSessionRows(remote, remoteCwd, batch);
       const latest = remoteSessionCache.get(cacheKey);
-      // A fresh listing may have landed while we were reading (the title poll
-      // or a renderer listRemote). Don't clobber it with our stale snapshot —
-      // abort and let the new entry re-hydrate instead. Compare the file SET
-      // (paths), not mtimes: an active session is written continuously, so
-      // mtime drift is normal and must not cancel hydration.
-      if (!latest || !sameSessionPaths(currentSessions, latest.sessions)) return;
-      setCachedRemoteSessions(
-        cacheKey,
-        hydrated,
-        false,
-        nextTargetCount,
-        latest?.hydrationPaused ?? false,
-        latest?.priority ?? 0,
-        latest?.lastRequestedAt ?? Date.now(),
-      );
+      if (!latest) return;
+      // 按 path 合并回**最新**列表：读完期间可能有一条新列表落地（标题探针、
+      // 渲染层 listRemote），改前那种「集合不同就整份放弃」会让刚读到的一批作废。
+      const byPath = new Map(hydrated.map((row) => [row.path, row]));
+      const merged = latest.sessions.map((row) => byPath.get(row.path) ?? row);
+      // 这一批的结论落盘：下次冷启同一个 `size` 就命中，不再读。
+      rememberHydrationLabels(cacheKey, hydrated);
+      setCachedRemoteSessions(cacheKey, merged, {
+        hydrating: false,
+        hydrationPaused: latest.hydrationPaused,
+        priority: latest.priority,
+        lastRequestedAt: latest.lastRequestedAt,
+        attempted: latest.attempted,
+      });
       // Emit the READABLE profile key (pty.buildRemoteKey), not the internal
       // sha1 cache key: the renderer keys its remote session caches by the
       // same readable identity it builds from the sidebar's project rows.
-      emitRemoteSessionsUpdated({ remoteKey: buildRemoteKey(remote), remoteCwd, sessions: hydrated, hydratedCount: nextTargetCount, totalCount: currentSessions.length });
+      emitRemoteSessionsUpdated({
+        remoteKey: buildRemoteKey(remote),
+        remoteCwd,
+        sessions: merged,
+        hydratedCount: hydratedCountOf(merged),
+        totalCount: merged.length,
+      });
     } catch (error) {
-      // A DETERMINISTIC failure (auth / permission / missing) must not become a
-      // hot retry loop: the scheduler selects entries by hydratedCount, so
-      // consume the remaining target to take this entry out of the queue. The
-      // entry still expires on its own TTL, and the next fresh listing
-      // re-hydrates from zero — so a transient blip recovers, a broken one
-      // does not spin.
+      // 失败可能只是这一批（一个坏文件不该拖住整个项目）：把它记进 `attempted`，
+      // 调度就会跳过它继续别批次；集合过期后重试。认证/权限这种**整体性**失败仍然
+      // 会让每一批都失败 —— 那就靠 `attempted` 把整份列表逐批吃掉，不会热循环。
       console.error(`[remote] session hydration failed (${cacheKey}):`, error instanceof Error ? error.message : String(error));
       const latest = remoteSessionCache.get(cacheKey);
       if (latest) {
         latest.hydrating = false;
-        latest.hydratedCount = Math.max(latest.hydratedCount, nextTargetCount);
+        for (const row of batch) latest.attempted.add(row.path);
+        latest.hydratedCount = hydratedCountOf(latest.sessions);
       }
     } finally {
       activeRemoteHydrations = Math.max(0, activeRemoteHydrations - 1);
@@ -3978,13 +4467,47 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     }
   }
 
+  /** 会话文件最后 64KB（本机/WSL 都是普通 fs）——「这个会话上次用的哪个模型」就读这里。
+   *
+   *  改前模型芯片只认 `get_state`：远端要等 pi 启动（实测首屏「模型 ▾」4.58s），本机要等
+   *  SDK worker（2.16s）。而 `model_change` 条目就写在文件里（append-only，最后一条赢）。
+   *  一次 64KB 的本地读 ~1ms；读不到就返回 null，界面继续等 `state_ready`（不猜）。
+   */
+  async function readLocalSessionModel(path: string): Promise<SessionModelInfo | null> {
+    try {
+      const st = await stat(path);
+      const start = Math.max(0, st.size - REMOTE_SESSION_TAIL_READ_BYTES);
+      const fh = await open(path, "r");
+      try {
+        const buf = Buffer.allocUnsafe(st.size - start);
+        const { bytesRead } = await fh.read(buf, 0, buf.length, start);
+        return sessionModelFromTailText(buf.subarray(0, bytesRead).toString("utf8"));
+      } finally {
+        await fh.close();
+      }
+    } catch {
+      return null;
+    }
+  }
+
   async function scheduleRemoteHydrationWork(): Promise<void> {
     if (activeRemoteHydrations >= REMOTE_SESSION_MAX_CONCURRENT_HYDRATIONS) return;
     const candidates = [...remoteSessionCache.entries()]
-      .filter(([, entry]) => !entry.hydrationPaused && !entry.hydrating && entry.hydratedCount < entry.sessions.length)
+      .filter(
+        ([, entry]) =>
+          !entry.hydrationPaused &&
+          !entry.hydrating &&
+          // 判据是「还有**没有内容**的行」（排除失败过的），不是「水位还没走完」——
+          // 否则一个永远读不出来的坏文件会让这一项永远排在队里，每轮空跑一次。
+          nextHydrationBatch(entry.sessions, {
+            headLimit: REMOTE_SESSION_HEAD_HYDRATE_LIMIT,
+            batchSize: REMOTE_SESSION_HYDRATE_BATCH_SIZE,
+            attempted: entry.attempted,
+          }).length > 0,
+      )
       .sort((a, b) => {
-        const aNeedsHead = a[1].hydratedCount < Math.min(REMOTE_SESSION_HEAD_HYDRATE_LIMIT, a[1].sessions.length) ? 1 : 0;
-        const bNeedsHead = b[1].hydratedCount < Math.min(REMOTE_SESSION_HEAD_HYDRATE_LIMIT, b[1].sessions.length) ? 1 : 0;
+        const aNeedsHead = hydratedCountOf(a[1].sessions) < Math.min(REMOTE_SESSION_HEAD_HYDRATE_LIMIT, a[1].sessions.length) ? 1 : 0;
+        const bNeedsHead = hydratedCountOf(b[1].sessions) < Math.min(REMOTE_SESSION_HEAD_HYDRATE_LIMIT, b[1].sessions.length) ? 1 : 0;
         if (aNeedsHead !== bNeedsHead) return bNeedsHead - aNeedsHead;
         if (a[1].priority !== b[1].priority) return b[1].priority - a[1].priority;
         return b[1].lastRequestedAt - a[1].lastRequestedAt;
@@ -3997,9 +4520,6 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
       const remote = remoteProfiles.get(remoteKey)
         ?? listTabs().find((item) => item.remote && stableRemoteKey(item.remote) === remoteKey)?.remote;
       if (!remote || !remoteCwd) continue;
-      // Instrumentation for "怎么还在加载别的项目": every batch names its
-      // project, so the log shows exactly what hydration is spending the link on.
-      debugLog("remote", `hydrate batch ${remoteCwd} ${entry.hydratedCount}/${entry.sessions.length} prio=${entry.priority}`);
       void hydrateRemoteSessionsInBackground(remoteKey, remote, remoteCwd, cacheKey, entry.sessions);
     }
   }
@@ -4137,74 +4657,95 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     return parseSessionNameLookup(result.stdout);
   }
 
-  async function hydrateRemoteSessionsRange(
+  /**
+   * 水合**指定的一批行**（调用方给出的是「这一行还没有内容」的那些，集合怎么增删都不影响）。
+   * 返回的是这一批水合后的行，调用方按 path 合并回最新列表。
+   *
+   * 首选路径：**一次 exec，服务器本地单遍扫描**（`remote-session-scan.ts`）—— 侧栏要的
+   * ~100 字节由持有文件的机器自己算，整批一个往返、只回 JSON 行原文（实测整个目录 46 KB），
+   * 由本机同一台解析状态机（`SessionParse`）解析。改前是每批 8 个文件：1 次 grep 名字 +
+   * 8 次 128 KiB 头下载（69 个会话 = 9 批 / 3.0–3.7s）。
+   *
+   * 兜底路径（逐文件 SFTP 头 128 KiB [+ 尾 64 KiB]）：扫描不可用（sshd 拒绝 exec / 目录
+   * 硬失败）、某个文件没出现在扫描输出里（列表与扫描之间被删了）、或它标了 B（首条消息
+   * 行超过回传上限）。「读不到 ≠ 不存在」：兜底失败就保留原行，绝不写成空会话。
+   */
+  async function hydrateRemoteSessionRows(
     remote: RemoteOpts,
     remoteCwd: string,
-    currentSessions: SessionEntry[],
-    startIndex: number,
-    endIndex: number,
+    batch: SessionEntry[],
   ): Promise<SessionEntry[]> {
-    if (endIndex <= startIndex) return currentSessions;
+    if (batch.length === 0) return batch;
     return withSftp(remote, async (client, homeDir) => {
       const sessionDir = posixPath.join(remoteAgentDir(remote, homeDir), "sessions", encodeCwd(resolveRemotePath(remoteCwd, homeDir)));
-      const batch = currentSessions.slice(startIndex, endIndex);
-      // Names first, from the authority (one command for the whole batch).
-      const names = await lookupSessionNamesOnServer(client, sessionDir, batch);
-      const hydratedRange = await Promise.all(batch.map(async (entry) => {
-        try {
-          // Range reads: head (first 128 KiB) always — first message and count
-          // live there. The name comes from the server-side lookup above when
-          // it is available; only the FALLBACK path still pays for the tail
-          // (last 64 KiB) where pi appends `session_info` entries. Full
-          // multi-MB downloads were the dominant cost of remote sidebar
-          // loading on high-latency links; never go back to client.get(full).
-          // messageCount saturates at what fits in the window ("N 条" is
-          // cosmetic) — never worth a full-file transfer for it.
-          const path = entry.path || posixPath.join(sessionDir, posixPath.basename(entry.path));
-          const headOpts = { readStreamOptions: { start: 0, end: REMOTE_SESSION_READ_BYTE_LIMIT - 1 } } as unknown as Parameters<typeof client.get>[2];
-          const headRaw = await client.get(path, undefined, headOpts);
-          const head = Buffer.isBuffer(headRaw) ? headRaw : Buffer.from(String(headRaw));
-          let text = head.toString("utf8");
-          const served = names?.get(posixPath.basename(path));
-          // "读不到 ≠ 不存在": an unreadable file (and a lookup that did not
-          // happen at all) must fall back to the tail window; only a file the
-          // server could read and found no `session_info` in skips it.
-          const needFallback = names === null || (served !== undefined && "unreadable" in served);
-          if (needFallback && (entry.size || 0) > REMOTE_SESSION_READ_BYTE_LIMIT) {
-            try {
-              const tailOpts = { readStreamOptions: { start: Math.max(0, entry.size - REMOTE_SESSION_TAIL_READ_BYTES), end: entry.size - 1 } } as unknown as Parameters<typeof client.get>[2];
-              const tailRaw = await client.get(path, undefined, tailOpts);
-              const tail = Buffer.isBuffer(tailRaw) ? tailRaw : Buffer.from(String(tailRaw));
-              text = `${head.toString("utf8")}\n${tail.toString("utf8")}`;
-            } catch {
-              /* tail read failed — head-only parse still yields the name-less fields */
-            }
+      const batchByBase = new Map(batch.map((entry) => [posixPath.basename(entry.path || ""), entry]));
+      const scan = await scanSessionRows(client, sessionDir, [...batchByBase.values()]);
+      const hydratedRange = await Promise.all(
+        batch.map(async (entry) => {
+          const base = posixPath.basename(entry.path || "");
+          const rec = scan?.get(base);
+          // 扫描命中且能整行给出 → 直接用（name/firstMessage/sessionId 与整份解析同判据）。
+          if (rec) {
+            const entryOut = entryFromScan(entry.path, rec, { mtime: entry.mtime, size: entry.size || 0 });
+            if (entryOut) return entryOut;
           }
-          // Cooperative parse (yields every 400 lines) — 4 files × 128 KiB of
-          // JSON parsing must not land on the main-process event loop in one
-          // synchronous burst (terminal streaming shares that loop).
-          const parsed = await parseSessionTextAsync(text, entry.path, {
-            mtime: entry.mtime,
-            size: entry.size || Buffer.byteLength(text, "utf8"),
-          });
-          if (!parsed) return entry;
-          // Three states, kept apart on purpose: no usable server answer → keep
-          // what the bounded parse saw; the file has NO `session_info` → also
-          // keep the parsed (header) name; the file HAS one → that is the
-          // current name, where `null` is pi's explicit clear.
-          const named = served && !("unreadable" in served) ? served : null;
-          const name = named ? named.name : parsed.name;
-          return { ...parsed, name };
-        } catch {
-          return entry;
-        }
-      }));
-      return [
-        ...currentSessions.slice(0, startIndex),
-        ...hydratedRange,
-        ...currentSessions.slice(endIndex),
-      ];
+          // 兜底：SFTP 头 128 KiB [+ 尾 64 KiB]。名字优先来自服务器（当它回答过）。
+          try {
+            const path = entry.path || posixPath.join(sessionDir, base);
+            const headOpts = { readStreamOptions: { start: 0, end: REMOTE_SESSION_READ_BYTE_LIMIT - 1 } } as unknown as Parameters<typeof client.get>[2];
+            const headRaw = await client.get(path, undefined, headOpts);
+            const head = Buffer.isBuffer(headRaw) ? headRaw : Buffer.from(String(headRaw));
+            let text = head.toString("utf8");
+            const names = scan ? null : await lookupSessionNamesOnServer(client, sessionDir, [entry]);
+            const served = names?.get(base);
+            const needFallback = names === null || (served !== undefined && "unreadable" in served);
+            if (needFallback && (entry.size || 0) > REMOTE_SESSION_READ_BYTE_LIMIT) {
+              try {
+                const tailOpts = { readStreamOptions: { start: Math.max(0, entry.size - REMOTE_SESSION_TAIL_READ_BYTES), end: entry.size - 1 } } as unknown as Parameters<typeof client.get>[2];
+                const tailRaw = await client.get(path, undefined, tailOpts);
+                const tail = Buffer.isBuffer(tailRaw) ? tailRaw : Buffer.from(String(tailRaw));
+                text = `${text}
+${tail.toString("utf8")}`;
+              } catch {
+                /* tail read failed — head-only parse still yields the name-less fields */
+              }
+            }
+            const parsed = await parseSessionTextAsync(text, entry.path, {
+              mtime: entry.mtime,
+              size: entry.size || Buffer.byteLength(text, "utf8"),
+            });
+            if (!parsed) return entry;
+            const named = served && !("unreadable" in served) ? served : null;
+            const name = named ? named.name : parsed.name;
+            return { ...parsed, name };
+          } catch {
+            return entry;
+          }
+        }),
+      );
+      return hydratedRange;
     });
+  }
+
+  /** 一次 exec 的单遍扫描；不可用（exec 被拒 / 硬失败）返回 null，调用方逐文件兜底。 */
+  async function scanSessionRows(
+    client: SftpClient,
+    sessionDir: string,
+    batch: SessionEntry[],
+  ): Promise<Map<string, ScanRecord> | null> {
+    const connection = connectionOf(client);
+    if (!connection) return null;
+    const fileNames = [...new Set(batch.map((entry) => posixPath.basename(entry.path || "")).filter(Boolean))];
+    if (fileNames.length === 0) return new Map();
+    const t0 = Date.now();
+    const result = await execOnConnection(connection, sessionScanCommand(sessionDir, fileNames));
+    if (!result.ok) {
+      debugLog("sessions", `remote session scan unavailable (${sessionDir}): ${result.error}`);
+      return null;
+    }
+    const parsed = parseSessionScan(result.stdout);
+    debugLog("sessions", `remote session scan ${sessionDir}: files=${parsed.size} bytes=${result.stdout.length} ms=${Date.now() - t0}`);
+    return parsed;
   }
 
   function fallbackRemoteSessionEntry(
@@ -4239,6 +4780,7 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
   }
 
   createWindow();
+  installAppTray();
 
   // Warm the pi/node detection caches in the background (spawnSync calls like
   // `pi --version` block the main process ~1s each). Done once at startup so
@@ -4336,14 +4878,19 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     // the renderer. mtime drift on an actively-written session is routine
     // and must not re-emit the list (that was the "会话一直在刷新" loop).
     const changed = !previous || !sameSessionPaths(previous.sessions, fresh.sessions);
-    // Reset hydration progress only when the file set changed (new/deleted
-    // sessions — rare); mtime drift keeps the count so hydration never
-    // restarts from zero while a session is simply being written.
-    const hydratedCount = changed ? 0 : (previous?.hydratedCount ?? 0);
-    setCachedRemoteSessions(cacheKey, merged, false, hydratedCount, false, 1, Date.now());
+    // 水合进度按行（`needsHydration`）派生：mtime 漂移与集合增删都不再重置任何东西。
+    setCachedRemoteSessions(cacheKey, merged, { priority: 1, attempted: previous?.attempted });
     void scheduleRemoteHydrationWork();
-    if (changed) emitRemoteSessionsUpdated({ tabId: t.id, remoteKey, remoteCwd: targetDir, sessions: merged, hydratedCount: merged.every((s) => !(s.name === null && s.firstMessage === "" && s.messageCount === 0)) ? merged.length : hydratedCount, totalCount: merged.length });
-    else syncRemoteTabTitles(t.id, targetDir, merged);
+    if (changed) {
+      emitRemoteSessionsUpdated({
+        tabId: t.id,
+        remoteKey,
+        remoteCwd: targetDir,
+        sessions: merged,
+        hydratedCount: hydratedCountOf(merged),
+        totalCount: merged.length,
+      });
+    } else syncRemoteTabTitles(t.id, targetDir, merged);
   }
 
 
@@ -4366,18 +4913,21 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         messageCount: s.messageCount || old.messageCount,
         size: s.size || old.size,
         mtime: s.mtime || old.mtime,
+        ...(s.parentSession || old.parentSession ? { parentSession: s.parentSession ?? old.parentSession } : {}),
       };
     });
   }
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+    else createWindow();
   });
 });
 } // gotSingleInstanceLock
 
 app.on("window-all-closed", async () => {
   appQuitting = true;
+  flushHydrationCacheNow();
   flushLog();
   lagMonitor?.stop();
   if (remotePollTimer) clearInterval(remotePollTimer);

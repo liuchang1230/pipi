@@ -44,12 +44,14 @@ export const MAX_TIMEOUT_MS = 3600000;
 /** 弹窗标题，测试用它断言「真的问了」。 */
 export const CONFIRM_TITLE = "需要你确认";
 
-export type Policy = "off" | "destructive" | "all";
+export type Policy = "off" | "destructive" | "all" | "readonly";
 
-/** env → 策略。未知/缺失/拼错一律 off（绝不出人意料地开始拦）。 */
+/** env → 策略。未知/缺失/拼错一律 off（绝不出人意料地开始拦）。
+ *  `readonly` 是调度器给员工无人值守轮次注入的机械只读档（本扩展内直接
+ *  block，不弹窗——无人值守时没有人在电脑前，弹窗 = 卡死）。 */
 export function readPolicy(env: Record<string, string | undefined>): Policy {
   const raw = (env[POLICY_ENV] ?? "").trim().toLowerCase();
-  return raw === "destructive" || raw === "all" ? raw : "off";
+  return raw === "destructive" || raw === "all" || raw === "readonly" ? raw : "off";
 }
 
 /** env → 超时毫秒。非法值退回默认；结果夹在 [MIN, MAX] 内。 */
@@ -388,6 +390,30 @@ export default function (pi: ExtensionAPI) {
   const env = process.env as Record<string, string | undefined>;
   const policy = readPolicy(env);
   if (policy === "off") return;
+  // 机械只读档：写类工具一律拒绝（block 不问）。员工轮次的产出通道是
+  // 员工自己 agentDir 的 reports/——那经 pi 的 read 工具读不了、写也要走
+  // write，所以这里放行**员工 agentDir 下**的写（路径含 /employees/）。
+  if (policy === "readonly") {
+    pi.on("tool_call", async (event: any) => {
+      const toolName = String(event?.toolName ?? "");
+      if (!isGateTarget(toolName)) return;
+      const input = (event?.input ?? {}) as Record<string, unknown>;
+      // bash 一律拒（命令无法静态判定会不会写；只读诊断请用 read/grep）。
+      if (toolName === "bash") {
+        return {
+          block: true,
+          reason: "无人值守轮次是只读档：不能执行命令。用 read/grep 完成检查，把结论写进你自己 agentDir 的 reports/ 目录。",
+        };
+      }
+      const path = typeof input.path === "string" ? input.path.replace(/\\/g, "/") : "";
+      if (path.includes("/employees/")) return; // 员工自己的记忆/报告目录
+      return {
+        block: true,
+        reason: "无人值守轮次是只读档：不能修改辖区内的文件。把建议写进你自己 agentDir 的 reports/ 目录，等人决定。",
+      };
+    });
+    return;
+  }
   const timeoutMs = readTimeoutMs(env);
 
   pi.on("tool_call", async (event: any, ctx) => {

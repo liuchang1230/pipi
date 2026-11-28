@@ -27,11 +27,33 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * 常量）：`pipi-control` / `tree-nav-cancelled` 与 src/shared/extension-ui.ts 的
  * CONTROL_STATUS_KEY / CONTROL_TREE_NAV_CANCELLED 必须逐字一致。
  *
+ * 同文件还注册 `/pipi-tree-label <entryId> [标签文本]`（2026-11-11）：会话树窗口的
+ * 「打标签」。`pi --mode rpc` 没有设标签的命令，扩展的 `pi.setLabel` 是唯一的路
+ * （本地 SDK 标签走 sdk-worker 的原生 `set_label`）。不带文本 = 清除标签。
+ *
  * 该文件由主进程启动时写入 ~/.pi/agent/extensions/（见 extension-sync.ts）。
  */
 const CONTROL_STATUS_KEY = "pipi-control";
 const CONTROL_TREE_NAV_CANCELLED = "tree-nav-cancelled";
 export default function (pi: ExtensionAPI) {
+  pi.registerCommand("pipi-tree-label", {
+    description: "Set or clear a session-tree label (pipi chat bridge)",
+    handler: async (args, ctx) => {
+      const trimmed = args.trim();
+      const space = trimmed.search(/\s/);
+      const entryId = space < 0 ? trimmed : trimmed.slice(0, space);
+      const label = space < 0 ? "" : trimmed.slice(space + 1).trim();
+      if (!entryId) {
+        await ctx.ui.notify("用法: /pipi-tree-label <entryId> [标签]（不带标签 = 清除）", "warning");
+        return;
+      }
+      try {
+        pi.setLabel(entryId, label || undefined);
+      } catch (e) {
+        await ctx.ui.notify(`设置标签失败: ${e instanceof Error ? e.message : String(e)}`, "error");
+      }
+    },
+  });
   pi.registerCommand("pipi-tree-nav", {
     description: "Navigate session tree to a point (pipi chat bridge)",
     handler: async (args, ctx) => {

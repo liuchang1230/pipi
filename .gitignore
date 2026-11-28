@@ -18,6 +18,10 @@ yarn-error.log*
 # Editor / OS
 .vscode/
 .idea/
+
+# One-off probes and review scratch (not part of the repo)
+__probe-*.js
+.arch-review/
 .DS_Store
 Thumbs.db
 

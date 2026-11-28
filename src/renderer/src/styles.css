@@ -111,6 +111,8 @@ html, body, #root {
 .app {
   display: flex;
   height: 100vh;
+  /* 全屏预览是绝对定位覆盖层，锚点是整个窗口（不是某个 pane）。 */
+  position: relative;
 }
 
 /* --- Column resizers (left|middle and middle|right) --- */
@@ -190,6 +192,42 @@ html, body, #root {
   overflow: hidden;
   flex: 0 0 auto;
 }
+/* 侧栏收成图标轨（窄屏自动 / Ctrl+B）：只留动作，不画项目与会话。
+   宽度由 inline style 给（SIDEBAR_RAIL），这里覆盖 .sidebar 的 190px 下限。 */
+.sidebar.sidebar-rail {
+  min-width: 56px;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 0 12px;
+}
+.rail-btn {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.rail-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.rail-expand {
+  /* chevron-down 转发 90°：指向右 = 「展开」。 */
+  transform: rotate(-90deg);
+}
+.rail-spacer {
+  flex: 1 1 auto;
+}
+
 .sidebar-header {
   display: flex;
   align-items: center;
@@ -1161,6 +1199,26 @@ body.is-row-resizing * { cursor: inherit; }
      展开时只排一次。 */
   content-visibility: hidden;
 }
+/* 全屏预览：覆盖中栏，不改变 flex 列宽（侧栏仍然可见）。
+   左边界由 inline style 给（侧栏有效宽度 + 分隔条），这里只管其余的边。 */
+.viewer.fullscreen {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  z-index: 70;
+  width: auto !important;
+  min-width: 0;
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow-pop);
+  content-visibility: visible;
+  /* 覆盖层要能被读，不能被 .collapsed 的 pointer-events:none 继承。 */
+  pointer-events: auto;
+}
+.viewer-fullscreen-btn {
+  margin-left: -4px;
+}
+
 .viewer-header {
   display: flex;
   align-items: center;
@@ -1569,6 +1627,9 @@ textarea:focus-visible,
   max-height: 86vh;
   display: flex;
   flex-direction: column;
+  /* 圆角裁掉贴边的滚动条（见 .dialog-body）。**不**创建 containing block，
+     所以嵌在里面的模态层（能力体检）仍是 viewport-fixed，不会被裁。 */
+  overflow: hidden;
   /* 对话框是第三层（menu = pop，dialog = dialog）：扩散更大、更浅。 */
   box-shadow: var(--shadow-dialog);
 }
@@ -1576,7 +1637,17 @@ textarea:focus-visible,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding-right: 4px;
+  /* 滚动条**贴面板右缘**：负 margin 把滚动面探进对话框的 padding，内容再用 padding
+     让回来。改前滚动条在 padding 内 16px 处，看起来像一块浮在白纸中间的灰色滑块。 */
+  margin-right: calc(-1 * var(--space-5));
+  padding-right: calc(var(--space-5) + 4px);
+  /* 有没有滚动条都不让内容横跳（条出现/消失时的 9px 抖动）。 */
+  scrollbar-gutter: stable;
+}
+/* 对话框里**嵌套**的滚动列表（模型列表等）用更窄的条：它是列表，不是第二个面板 ——
+   两根 9px 的药丸并排才会读成「奇怪的灰色滑块」。 */
+.dialog-body .model-list::-webkit-scrollbar {
+  width: 6px;
 }
 .dialog-title {
   font-size: var(--fs-title);
@@ -1629,6 +1700,16 @@ textarea:focus-visible,
   font-family: var(--mono);
   outline: none;
 }
+/* 焦点环改画在输入框内侧：全局环是 outline-offset:2px 向外扩，在分数 DPI
+   （如 1.25/1.5/1.8）下环的绘制矩形被整像素吸附，四条边吸附方向不一致 ——
+   实测 DPR 1.8 下顶/右两条边可见、底/左两条边被吸进 border 几乎不可见
+   （diagnose-rename-focus.mjs 的像素分析：底/左边带覆盖 0%），紫环只包住
+   半圈。offset:-3px 把 2px 环画在 border box 内侧，不依赖任何吸附余量，
+   四边像素实测 83–99% 全覆盖；同时保留 :focus 的 border 变色做外沿反馈。 */
+.dialog-input:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: -3px;
+}
 .dialog-input:focus { border-color: var(--accent); }
 .dialog-hint { opacity: 0.6; }
 .dialog-note {
@@ -1644,6 +1725,11 @@ textarea:focus-visible,
   background: var(--hover-strong);
   padding: 1px 4px;
   border-radius: 2px;
+}
+.dialog-error {
+  color: var(--danger, #e5534b);
+  background: transparent;
+  border: 1px solid var(--danger, #e5534b);
 }
 .dialog-status {
   font-size: 12px;
@@ -2072,8 +2158,25 @@ textarea:focus-visible,
   align-items: center;
   gap: 8px;
 }
+/* 浮层是**一层**，不是贴在内容上的半透明贴纸：不透明底色 + 投影，字才读得清。
+   （用户 2026-11-06：「半透明的、还固定的，干扰视线」。） */
+.chat-status-overlays-stack > * {
+  background-color: var(--bg-panel);
+}
+.chat-error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
 .chat-error-banner .chat-btn {
   margin-top: 8px;
+}
+/* 浮层里那一枚是**行内**的「知道了」：与文字同一行、靠右（必须在上面那条之后，
+   同特异性下后者胜）。 */
+.chat-error-banner > .chat-btn {
+  margin-top: 0;
+  margin-left: auto;
+  flex: none;
 }
 .chat-error-banner {
   margin: 8px 0;
@@ -2353,14 +2456,6 @@ textarea:focus-visible,
   0%, 100% { opacity: 1; }
   50% { opacity: 0.3; }
 }
-.chat-tool-name {
-  font-family: var(--mono);
-  font-size: var(--fs-label);
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: var(--accent);
-  flex: 0 0 auto;
-}
 /* One-line collapsed summary: object (cmd/path/task) + result chips. */
 .chat-tool-summary {
   display: flex;
@@ -2578,8 +2673,8 @@ textarea:focus-visible,
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
-/* 状态行 glyph：一枚着色圆点（扫光文字见文件末尾的 .sweep-text）。以前的转圈
-   只说「在忙」，扫光把「还在往前走」也画出来。 */
+/* 状态行 glyph：一枚着色圆点 + 一行状态文字。拼贴式的「在忙」动画（转圈 / 扫光）
+   都退役了：文字本身已经说明在做哪一步（ADR 0025 补记）。 */
 .chat-exited-bar {
   display: flex;
   align-items: center;
@@ -2618,7 +2713,9 @@ textarea:focus-visible,
 .chat-textarea {
   /* percho 的输入框：surface + **0.5px** 边框 + shadow-soft + 大圆角（20px）。
      半边像素的框在 Retina/缩放屏上是一条极细的线，比 1px 更像「浮起来的纸」；
-     底色回到 surface（不再用灰底），层次交给阴影。 */
+     底色回到 surface（不再用灰底），层次交给阴影。
+     「右侧灰色竖块」的修复在 ChatPane 的 grow()：高度以 scrollHeight + 边框 + 2px 为准，
+     内容能放下时这个 auto 不会再被 1px 的舍入溢出触发。 */
   width: 100%;
   resize: none;
   border: 0.5px solid var(--border);
@@ -2635,6 +2732,10 @@ textarea:focus-visible,
   box-sizing: border-box;
   display: block;
   box-shadow: var(--shadow-soft);
+  /* 输入框高只有 ~40–180px：全局 9px 条在这里占 1/4 宽。到顶需要滚动时用细档
+     （视觉 3px：5px 轨内缩），圆角盒里不再顶着一条「灰色竖块」。 */
+  &::-webkit-scrollbar { width: 5px; }
+  &::-webkit-scrollbar-thumb { border-width: 1px; }
 }
 .chat-textarea:focus {
   /* 焦点只抬边框一档 + 一圈极淡的强调色环——强调色是紫，画粗环会抢注意力。 */
@@ -2656,19 +2757,15 @@ textarea:focus-visible,
   color: var(--text-dim);
   font-family: inherit;
 }
-.chat-input-hint {
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  text-align: right;
-}
-/* 主操作按钮不参与收缩：窄面板下该让步的是 stats / status / hint（都有省略号），
-   不是「发送」。 */
+/* 主操作按钮不参与收缩：窄面板下该让步的是 stats / status，不是「发送」。 */
 .chat-input-bar .chat-btn {
   flex: none;
   white-space: nowrap;
+}
+/* 常驻提示退役后，这一行不再有 `flex: 1` 的占位弹簧 —— 由第一个按钮把余量吃掉，
+   发/停止仍然贴右。 */
+.chat-input-bar .chat-btn:first-of-type {
+  margin-left: auto;
 }
 .chat-btn {
   border: 1px solid var(--border);
@@ -2912,6 +3009,7 @@ textarea:focus-visible,
   padding: 0 4px;
 }
 
+
 /* --- Skill chips (get_commands source: skill) --- */
 .skill-chips {
   display: flex;
@@ -2947,16 +3045,6 @@ textarea:focus-visible,
   text-overflow: ellipsis;
 }
 
-/* --- Extension count badge in the chat header --- */
-.chat-ext-badge {
-  font-size: 11px;
-  color: var(--text-dim);
-  padding: 4px 7px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  white-space: nowrap;
-  flex: 0 0 auto;
-}
 
 /* --- Chat session stats + diff --- */
 .chat-header-stats {
@@ -3652,9 +3740,8 @@ textarea:focus-visible,
   color: var(--text);
 }
 
-/* --- Model/thinking pills: the current values themselves are the buttons --- */
-.chat-model-btn,
-.chat-think-btn {
+/* --- Model pill: the current value itself is the button --- */
+.chat-model-btn {
   background: var(--bg-panel);
   border-radius: 12px;
   padding: 3px 12px;
@@ -3689,10 +3776,22 @@ textarea:focus-visible,
   background: color-mix(in srgb, var(--accent) 16%, var(--bg-panel));
   border-color: var(--accent);
 }
-.chat-model-btn:hover,
-.chat-think-btn:hover {
+.chat-model-btn:hover {
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
   border-color: var(--accent);
+}
+
+/* 「思考 开」：一枚不可点的状态字（该端点只区分开/关，档位是假选择）。
+   它不是按钮 —— 没有 ▾、没有 hover、没有菜单。 */
+.chat-think-fixed {
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 4px 8px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text-dim) 8%, transparent);
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: default;
 }
 
 /* --- Usage stats under the input box --- */
@@ -4845,7 +4944,7 @@ textarea:focus-visible,
   );
 }
 
-/* --- ③ 工作中的状态行：一枚着色 glyph + 扫光文字 -------------------------- */
+
 .chat-turn-dot {
   width: 6px;
   height: 6px;
@@ -4853,89 +4952,9 @@ textarea:focus-visible,
   background: var(--accent);
   animation: busy-pulse 1.8s ease-in-out infinite;
 }
-/* 光带只扫文字本身（background-clip: text），背景不变。渐变图宽 200%，
-   行程 200% → -100% 恰好整条滑出两侧，循环无缝无重置卡顿。 */
-.sweep-text {
-  /* 光带色 = percho 的 --shimmer-highlight：日间往黑推（文字加深，对比度升高），
-     夜间往白推（提亮）。用纯白会把白天文字推向近白背景，像消散而不是高光。 */
-  background-image: linear-gradient(
-    90deg,
-    currentColor 0%,
-    color-mix(in srgb, currentColor 25%, var(--shimmer-highlight)) 28%,
-    color-mix(in srgb, currentColor 70%, var(--shimmer-highlight)) 46%,
-    var(--shimmer-highlight) 50%,
-    color-mix(in srgb, currentColor 70%, var(--shimmer-highlight)) 54%,
-    color-mix(in srgb, currentColor 25%, var(--shimmer-highlight)) 72%,
-    currentColor 100%
-  );
-  background-size: 200% 100%;
-  background-position: 200% 0;
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: sweep-text 3.2s linear infinite;
-}
-@keyframes sweep-text {
-  from { background-position: 200% 0; }
-  to { background-position: -100% 0; }
-}
+/* --- ③ 工作中的状态行：一枚着色 glyph + 文字（扫光已退役，见 ADR 0025 补记） --- */
 @media (prefers-reduced-motion: reduce) {
   .chat-turn-dot { animation: none; }
-  .sweep-text {
-    animation: none;
-    background-image: none;
-    -webkit-text-fill-color: currentColor;
-    color: var(--text);
-  }
-  .chat-hero { animation: none; }
-}
-
-/* --- ④ 空态：构造稿字标 + 一行可用的提示 --------------------------------- */
-/* 绝对定位在 .chat-pane-transcript（滚动容器的兄弟）：不参与滚动高度、
-   pointer-events: none —— 空态再漂亮也不接管读者对输入框/滚动的操作。 */
-.chat-hero {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 0 clamp(16px, 6vw, 64px) 6vh;
-  pointer-events: none;
-  user-select: none;
-  animation: hero-in 520ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
-}
-@keyframes hero-in {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: none; }
-}
-.chat-hero-mark {
-  width: min(430px, 78%);
-  height: auto;
-  display: block;
-}
-/* 空心描边字：字形由构造稿的规线框住，填实反而失去「制图」的气质。 */
-.chat-hero-word {
-  font-family: var(--font-ui);
-  font-size: 84px;
-  font-weight: 700;
-  letter-spacing: 6px;
-}
-.chat-hero-caption {
-  margin-top: 2px;
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.22em;
-  text-transform: uppercase;
-  color: color-mix(in srgb, var(--text-dim) 68%, transparent);
-}
-.chat-hero-hint {
-  font-size: 12.5px;
-  color: var(--text-dim);
-  text-align: center;
-  max-width: 46ch;
-  line-height: 1.6;
 }
 
 /* --- ⑤ 结构分隔线：三条主轴与标签栏也改用 hairline -------------------------
@@ -5021,3 +5040,164 @@ textarea:focus-visible,
 .chat-turn-chip-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-turn-chip-nodiff { padding: 4px 8px; font-size: 11px; color: var(--ink-faint); }
 .chat-turn-chip-file .diff-body { margin-top: 4px; }
+
+/* --- 2026-11 体验打磨：点击热区 / 复制 / 应用内确认 -------------
+ * 规则都按源码顺序覆盖前面的声明（同 ADR 0025 的做法），想回退哪一条就删哪一段。
+ * 新规则只用 DESIGN_SCALE 的 var（--space-* / --radius-* / --fs-*）。 */
+
+/* ① 侧栏行内按钮：11×14px 的「×」「+」热区扩到 22×22（负外边距抵消，行高不变），
+   hover 给一块底色，读得出「这是个按钮」。删除键平时隐身，行 hover / 选中 / 键盘焦点才出现：
+   一列常驻的 × 与标题抢视线，也离误点只差一个像素。 */
+.row-action,
+.row-delete {
+  min-width: 22px;
+  height: 22px;
+  margin-block: -4px;
+  padding: 0 var(--space-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-body);
+  line-height: 1;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.row-action:hover:not(:disabled) { background: var(--hover-strong); }
+.row-delete:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.session-row .row-delete,
+.project-row > .row-delete { opacity: 0; }
+.session-row:hover .row-delete,
+.session-row.active .row-delete,
+.project-row:hover > .row-delete,
+.row-delete:focus-visible { opacity: 1; }
+.session-delete { font-size: var(--fs-body); }
+.group-add { width: 22px; height: 22px; line-height: 20px; border-radius: var(--radius-sm); }
+.tab-close {
+  width: 18px;
+  height: 18px;
+  margin-block: -2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+}
+.session-check { width: 14px; height: 14px; }
+/* 中文 10px 很难读：会话元信息与远端路径提到 11px。 */
+.session-meta,
+.remote-project-path { font-size: 11px; }
+.chat-turn-chip-nodiff { color: var(--text-dim); }
+
+/* ② 复制按钮（components/CopyButton.tsx） */
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 24px;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-label);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.copy-btn:hover { background: var(--hover-strong); color: var(--text); }
+.copy-btn.is-copied { color: var(--success, var(--accent)); }
+.copy-btn .icon { font-size: 13px; }
+
+/* 代码块：复制键浮在右上角，hover 代码块时出现（键盘焦点也出现）。 */
+.md-code { position: relative; margin: 10px 0; }
+.md-code > pre { margin: 0 !important; }
+.chat-msg .markdown-body .md-code { margin: 12px 0; }
+.chat-msg .markdown-body > .md-code:first-child { margin-top: 0; }
+.chat-msg .markdown-body > .md-code:last-child { margin-bottom: 0; }
+.md-code-copy {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-soft);
+  opacity: 0;
+}
+.md-code-copy .copy-btn-text { display: none; }
+.md-code-copy.is-copied .copy-btn-text { display: inline; }
+.md-code:hover .md-code-copy,
+.md-code-copy:focus-visible,
+.md-code-copy.is-copied { opacity: 1; }
+
+/* 消息悬停操作栏：绝对定位，出现/消失不改 scrollHeight（贴底跟随不受影响）。
+   用户消息放在气泡左侧的空白里；助手消息浮在右上角（Slack / Linear 的悬停工具条）。 */
+.chat-msg { position: relative; }
+.chat-msg-actions {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  gap: var(--space-1);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+.chat-msg:hover > .chat-msg-actions,
+.chat-msg-actions:focus-within { opacity: 1; pointer-events: auto; }
+.chat-msg.user > .chat-msg-actions { position: static; align-self: center; margin-right: var(--space-2); }
+.chat-msg.assistant > .chat-msg-actions {
+  top: -6px;
+  right: 0;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-pop);
+}
+
+/* ③ 应用内确认框（components/ConfirmHost.tsx），压在扩展对话框（500）之上、toast（1000）之下。 */
+.dialog-overlay.confirm-overlay { z-index: 700; }
+.confirm-dialog { width: 400px; }
+.confirm-dialog .dialog-title { margin-bottom: var(--space-3); }
+.confirm-detail {
+  color: var(--text-dim);
+  font-size: var(--fs-body);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  margin-top: var(--space-5);
+}
+.btn-danger-solid {
+  background: var(--danger);
+  border-color: transparent;
+  color: #fff;
+}
+.btn-danger-solid:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 85%, #000); }
+
+/* ④ fork 出来的会话：侧栏「分支」角标（悬停看来源）。 */
+.session-fork-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: help;
+}
+
+/* ⑤ 会话树操作栏的就地标签编辑。 */
+.tree-label-editor { display: flex; flex-direction: column; gap: var(--space-2); }
+.tree-label-editor .dialog-input { width: 100%; }
+.tree-dock-label { margin-right: var(--space-2); }
+
+/* ⑥ 问卷：单选选中后随选项提交的附加补充框。 */
+.qq-option-note {
+  margin-top: var(--space-2);
+  font-size: var(--fs-body);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+}
