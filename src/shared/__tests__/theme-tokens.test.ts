@@ -15,9 +15,9 @@ describe("themeCssVars (generated CSS custom properties)", () => {
     expect(css).toContain("--bg: #17171a");
     expect(css).toContain("--accent: #8b5cf6");
     expect(css).toContain("--hover: #2b2b31");
-    expect(css).toContain('--bg: #ffffff');
+    expect(css).toContain('--bg: #f5f5f4');
     expect(css).toContain("--accent: #7c3aed");
-    expect(css).toContain("--hover: #f4f4f5");
+    expect(css).toContain("--hover: #e7e6e3");
     expect(css).toContain(`--mono: ${MONO_STACK}`);
   });
 

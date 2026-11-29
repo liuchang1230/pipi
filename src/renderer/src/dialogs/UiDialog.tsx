@@ -11,6 +11,7 @@
 import { useEffect, useRef, useState } from "react";
 import { splitConfirmMessage } from "../../../shared/confirm-detail";
 import { isDialogUiMethod } from "../../../shared/extension-ui";
+import { isRewindSelect, rewindNotifyLabel, rewindOptionLabel, rewindTitleLabel } from "../../../shared/ui-rewind-i18n";
 import { stripAnsi } from "../../../shared/ansi";
 import { useUiStore } from "../stores/uiStore";
 import { useOverlayDismiss } from "../components/overlay-dismiss";
@@ -132,6 +133,9 @@ export function UiDialog({ tabId, req, onClose }: { tabId: string; req: UiReques
   };
 
   const title = stripAnsi(req.title || "pi");
+  // pi-rewind 的回退弹窗（Restore Options）：显示层翻译成中文、选项渲染成与
+  // TreeDock 同款的按钮行；回传 value 仍是原英文串（pi-rewind 按精确串匹配）。
+  const isRewind = req.method === "select" && isRewindSelect(title, req.options?.map((o) => stripAnsi(o)));
   // A structured confirm is OUR OWN (the extension marks it, see
   // shared/confirm-detail.ts): it gets the purpose-first layout and 允许/不允许
   // wording. Anything else keeps 确定/取消 — "允许" would be nonsense for e.g.
@@ -147,7 +151,7 @@ export function UiDialog({ tabId, req, onClose }: { tabId: string; req: UiReques
         onKeyDown={onKeyDown}
       >
         <div className="dialog-title">
-          <span className="dialog-title-text">{title}</span>
+          <span className="dialog-title-text">{isRewind ? rewindTitleLabel(title) : title}</span>
           <button
             className="dialog-min-btn"
             onClick={() => setMinimized((v) => !v)}
@@ -158,21 +162,35 @@ export function UiDialog({ tabId, req, onClose }: { tabId: string; req: UiReques
           </button>
         </div>
         <div className={`dialog-body${structuredConfirm ? " ui-dialog-body-confirm" : ""}`} hidden={minimized}>
-          {req.method === "select" && (
-            <div className="ui-select-list ui-select-list-lg">
-              {(req.options ?? []).map((opt, i) => (
-                <div
-                  key={i}
-                  className={`ui-select-item${i === selected ? " selected" : ""}`}
-                  onMouseEnter={() => setSelected(i)}
-                  onClick={() => respond({ value: opt })}
-                >
-                  {stripAnsi(opt)}
-                </div>
-              ))}
-              {!req.options?.length && <div className="ui-select-empty">（无选项）</div>}
-            </div>
-          )}
+          {req.method === "select" &&
+            (isRewind ? (
+              <div className="tree-dock-actions ui-rewind-actions">
+                {(req.options ?? []).map((opt, i) => (
+                  <button
+                    key={i}
+                    className={`btn${i === selected ? " btn-primary" : ""}`}
+                    onMouseEnter={() => setSelected(i)}
+                    onClick={() => respond({ value: opt })}
+                  >
+                    {rewindOptionLabel(stripAnsi(opt))}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="ui-select-list ui-select-list-lg">
+                {(req.options ?? []).map((opt, i) => (
+                  <div
+                    key={i}
+                    className={`ui-select-item${i === selected ? " selected" : ""}`}
+                    onMouseEnter={() => setSelected(i)}
+                    onClick={() => respond({ value: opt })}
+                  >
+                    {stripAnsi(opt)}
+                  </div>
+                ))}
+                {!req.options?.length && <div className="ui-select-empty">（无选项）</div>}
+              </div>
+            ))}
           {req.method === "confirm" && <ConfirmMessage req={req} title={title} />}
           {req.method === "input" && (
             <input
@@ -211,7 +229,7 @@ export function UiDialog({ tabId, req, onClose }: { tabId: string; req: UiReques
               <button className="btn" onClick={cancel}>
                 取消
               </button>
-              {req.method === "select" && req.options?.length ? (
+              {req.method === "select" && req.options?.length && !isRewind ? (
                 <button className="btn btn-primary" onClick={() => respond({ value: req.options![selected] })}>
                   选择
                 </button>
@@ -252,8 +270,8 @@ export function UiDialog({ tabId, req, onClose }: { tabId: string; req: UiReques
 export function handleFireAndForget(req: UiRequest, onSetEditorText?: (text: string) => void): boolean {
   if (req.method === "notify") {
     const type = req.notifyType === "error" ? "err" : "ok";
-    // `theme.fg(...)` 的颜色码在 toast 里同样只会是乱码。
-    useUiStore.getState().showToast(stripAnsi(String(req.message ?? "")), type);
+    // `theme.fg(...)` 的颜色码在 toast 里同样只会是乱码；pi-rewind 的结果播报顺带翻成中文。
+    useUiStore.getState().showToast(rewindNotifyLabel(stripAnsi(String(req.message ?? ""))), type);
     return true;
   }
   if (req.method === "set_editor_text") {

@@ -3186,6 +3186,12 @@ textarea:focus-visible,
   flex-wrap: wrap;
   justify-content: flex-end;
 }
+/* pi-rewind 回退选项（Restore Options）按钮化后的排版：与「导航/摘要」同款
+   按钮行，但选项多（2–4 个）且语义并排（不是主/次），靠左排列更像一组选项。 */
+.ui-rewind-actions {
+  justify-content: flex-start;
+  padding: 2px 0;
+}
 .tree-dock-row-actions > .tree-dock-hint {
   margin-right: auto;
 }

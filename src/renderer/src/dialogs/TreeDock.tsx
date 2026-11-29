@@ -22,6 +22,7 @@
  */
 import { useEffect, useState } from "react";
 import { splitConfirmMessage } from "../../../shared/confirm-detail";
+import { isRewindSelect, rewindOptionLabel, rewindTitleLabel } from "../../../shared/ui-rewind-i18n";
 import { stripAnsi } from "../../../shared/ansi";
 import type { UiRequest } from "./UiDialog";
 
@@ -101,6 +102,28 @@ function PromptDraft({ req, onAnswer }: { req: UiRequest; onAnswer: (payload: Re
 function DockPrompt({ req, onAnswer }: { req: UiRequest; onAnswer: (payload: Record<string, unknown>) => void }) {
   const title = stripAnsi(req.title || "pi");
   if (req.method === "select") {
+    // pi-rewind 的回退弹窗（Restore Options）：显示层翻译成中文、渲染成与
+    // 「导航/摘要」同款的按钮行；回传 value 仍是原英文串（pi-rewind 按精确串匹配）。
+    const options = (req.options ?? []).map((opt) => stripAnsi(opt));
+    const isRewind = isRewindSelect(stripAnsi(title), options);
+    if (isRewind) {
+      return (
+        <>
+          <div className="tree-dock-question">{rewindTitleLabel(stripAnsi(title))}</div>
+          <div className="tree-dock-actions">
+            {options.map((opt, i) => (
+              <button
+                key={i}
+                className={`btn${opt === "Cancel navigation" || opt === "Cancel" ? "" : " btn-primary"}`}
+                onClick={() => onAnswer({ value: req.options![i] })}
+              >
+                {rewindOptionLabel(opt)}
+              </button>
+            ))}
+          </div>
+        </>
+      );
+    }
     return (
       <>
         {title && <div className="tree-dock-title">{title}</div>}
@@ -187,16 +210,25 @@ export function TreeDock(props: TreeDockProps) {
   useEffect(() => setLabelEditing(false), [selectionKey]);
   const elapsed = useElapsedSeconds(phase === "navigating" && navigating ? navigating.startedAt : null);
 
-  // 行操作在「等你选摘要 / 写提示词」这两相里让位（那一相的按钮才是问题本身）；
-  // 等待中与提问中仍然可用 —— 那就是用户说的「想重新选一个会话导航」。
-  const showRowActions = phase === "idle" || phase === "navigating" || phase === "prompt";
+  // 行操作在「等你选摘要 / 写提示词」两相里让位（那一相的按钮才是问题本身）；
+  // 回退提问（pi-rewind 的文件去向三选一）也让位——它是导航流程自己的最后一问，
+  // 下面再挂「导航到这里/分支」会和问题本身打架。等待中的非提问相仍然可用。
+  const promptIsRewind =
+    phase === "prompt" &&
+    prompt?.method === "select" &&
+    isRewindSelect(stripAnsi(prompt.title || ""), (prompt.options ?? []).map((opt) => stripAnsi(opt)));
+  const showRowActions = phase === "idle" || phase === "navigating" || (phase === "prompt" && !promptIsRewind);
 
   return (
     <div className="tree-dock" data-phase={phase}>
       {phase === "prompt" && prompt && (
         <div className="tree-dock-step tree-dock-prompt">
           <DockPrompt req={prompt} onAnswer={props.onAnswerPrompt} />
-          <div className="tree-dock-note">这是这次会话树导航的提问（在 pi 里回答它才会继续）。</div>
+          <div className="tree-dock-note">
+            {promptIsRewind
+              ? "导航前的最后一问：告诉 pi 文件怎么处理，导航才会继续。"
+              : "这是这次会话树导航的提问（在 pi 里回答它才会继续）。"}
+          </div>
         </div>
       )}
 
