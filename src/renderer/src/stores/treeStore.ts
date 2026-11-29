@@ -25,22 +25,9 @@ export interface TreeOrigin {
   dirPath?: string;
   /** Local preview root (set by local toggleProject without a tab switch). */
   rootPath?: string;
-  /** Local tab's current cwd. Same-tab cwd changes (open another project in the
-   *  same tab) must count as a new origin, or the first-directory auto-expand
-   *  would never fire there. Remote/WSL leave this undefined (dirPath covers it). */
+  /** Local tab's current cwd (recorded on the origin for diagnostics). */
   cwd?: string;
   isRemote: boolean;
-}
-
-/** 同一条 origin 的稳定键（用于判断「这次列举是不是换了地方」）。
- *  换 cwd / 换项目 / 换连接 / 本地预览换根 → 视为新 origin；同一条的自动刷新不是。 */
-export function treeOriginKey(origin: TreeOrigin | null | undefined): string {
-  if (!origin) return "";
-  const remote = origin.remote
-    ? `${origin.remote.host}|${origin.remote.user}|${origin.remote.port ?? 22}|${origin.remote.agentDir ?? ""}|${origin.remote.path ?? ""}`
-    : "";
-  const wsl = origin.wsl ? `${origin.wsl.distro}|${origin.wsl.path ?? ""}` : "";
-  return [origin.tabId ?? "", origin.rootPath ?? "", origin.cwd ?? "", origin.dirPath ?? "", origin.isRemote ? "r" : "l", remote, wsl].join("\u0000");
 }
 
 interface TreeState {
@@ -364,11 +351,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       cwd: hasProfile ? undefined : rootPath ?? tabs.cwd ?? undefined,
       isRemote: remoteMode,
     };
-    // 「自动展开第一个目录」只属于**进入一个新位置**的那一次加载。以前每一次根
-    // 重新列举（本地 session-watcher 事件、远端 6s 轮询、agent 写文件后的 refresh）
-    // 都会把 `first.path` 重新塞回 expanded —— 用户刚收起的第一个文件夹会被后台
-    // 刷新偷偷重新展开（用户现场：「展开/收缩不灵敏」）。见 2026-10-17 诊断。
-    const originChanged = treeOriginKey(get().treeOrigin) !== treeOriginKey(nextOrigin);
+    // 「自动展开第一个目录」已删（2026-11-29）：它只在进入新 origin 那一次发生
+    // （2026-10-17 把它从「每次根列举都顶回去」收窄到这一次），但「第一个文件夹」
+    // 是按排序碰巧排第一的，纯属随机（展开 .github/docs 同样莫名其妙）；且旧实现
+    // 展开的是未排序的 nodes[0]，第一项是文件时什么都不展开。省的那一次点击
+    // 不值得这份意外感；树默认全收起，treeOriginKey/originChanged 一并退役。
     set({ treeOrigin: nextOrigin });
     const cacheKey = remoteMode && target && resolvedDir ? `${targetKey(target)}:${resolvedDir}` : null;
     const cached = !force && cacheKey ? get().remoteTreeCache[cacheKey] : undefined;
@@ -414,18 +401,6 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         tree: mergeRelistedNodes(s.tree, sortedNodes),
         ...(cacheKey ? { remoteTreeCache: { ...s.remoteTreeCache, [cacheKey]: sortedNodes } } : {}),
       }));
-      if (originChanged && nodes.length > 0) {
-        const first = nodes[0];
-        // Only allocate a new Set when the path is actually new. A fresh Set
-        // identity on every listing changed every row's memo props, so the 6s
-        // background poll re-rendered the whole column even when nothing had
-        // changed at all.
-        if (!get().expanded.has(first.path)) {
-          set((s) => ({ expanded: new Set(s.expanded).add(first.path) }));
-        }
-        // Lazy: the auto-expanded first directory loads its children on demand.
-        if (first.type === "directory") void get().expandDir(first.path);
-      }
       get().settleTreeStatus(reqSeq);
     } catch (error) {
       if (reqSeq !== treeReqSeq.current) return; // superseded by a newer load

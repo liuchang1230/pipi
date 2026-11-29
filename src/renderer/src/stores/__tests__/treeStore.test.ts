@@ -47,34 +47,26 @@ describe("treeStore noCache bypass", () => {
   });
 });
 
-describe("自动展开第一个目录只属于「进入新位置」", () => {
-  const root = [{ name: "src", path: "src", type: "directory" as const, children: [] }];
+describe("打开项目时不再自动展开第一个目录（2026-11-29 删）", () => {
+  const root = [
+    { name: "README.md", path: "README.md", type: "file" as const },
+    { name: "src", path: "src", type: "directory" as const, children: [] },
+  ];
 
-  it("first load of an origin auto-expands the first directory", async () => {
+  it("first load of an origin leaves the tree fully collapsed", async () => {
     const api = makeApi();
     api.file.list.mockResolvedValue(root as FileNode[]);
     await useTreeStore.getState().loadTree(undefined, "t1", undefined, { isRemote: false });
-    expect(useTreeStore.getState().expanded.has("src")).toBe(true);
+    expect(useTreeStore.getState().expanded.size).toBe(0);
   });
 
-  it("a background re-list does not re-expand a directory the user collapsed", async () => {
+  it("switching origins / background re-lists never expand anything either", async () => {
     const api = makeApi();
     api.file.list.mockResolvedValue(root as FileNode[]);
     await useTreeStore.getState().loadTree(undefined, "t1", undefined, { isRemote: false });
-    // 用户收起第一个文件夹（就是现场那次「我明明关掉了」）。
-    useTreeStore.getState().setExpanded(() => new Set<string>());
-    // 同一个 origin 的后台刷新（session-watcher / 远端轮询路径）。
     await useTreeStore.getState().loadTree(undefined, "t1", undefined, { isRemote: false });
-    expect(useTreeStore.getState().expanded.has("src")).toBe(false);
-  });
-
-  it("switching to a different origin auto-expands again", async () => {
-    const api = makeApi();
-    api.file.list.mockResolvedValue(root as FileNode[]);
-    await useTreeStore.getState().loadTree(undefined, "t1", undefined, { isRemote: false });
-    useTreeStore.getState().setExpanded(() => new Set<string>());
     await useTreeStore.getState().loadTree("/other", "t1", undefined, { isRemote: false });
-    expect(useTreeStore.getState().expanded.has("src")).toBe(true);
+    expect(useTreeStore.getState().expanded.size).toBe(0);
   });
 });
 
