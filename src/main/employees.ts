@@ -67,7 +67,7 @@ function readEmployees(): EmployeeRecord[] {
         createdAt: typeof e.createdAt === "number" ? e.createdAt : 0,
         updatedAt: typeof e.updatedAt === "number" ? e.updatedAt : 0,
         lastRunAt: typeof e.lastRunAt === "number" ? e.lastRunAt : undefined,
-        lastRunStatus: e.lastRunStatus === "ok" || e.lastRunStatus === "failed" ? e.lastRunStatus : undefined,
+        lastRunStatus: e.lastRunStatus === "ok" || e.lastRunStatus === "failed" || e.lastRunStatus === "unverified" ? e.lastRunStatus : undefined,
         lastRunError: typeof e.lastRunError === "string" ? e.lastRunError : undefined,
         consecutiveFailures: typeof e.consecutiveFailures === "number" ? e.consecutiveFailures : undefined,
       });
@@ -159,13 +159,30 @@ export function deleteEmployee(id: string): boolean {
  * 定时执行后记账（补跑判据 + 状态面 + 连败升级的权威来源）。
  * 成功与失败**都**推进 lastRunAt：失败轮次不记账会让每个 tick 重新触发同一
  * 个坏任务（风暴）；补跑语义由 lastRunStatus=failed 在下次成功时自然满足。
+ *
+ * `unverified`（验收门 v1，2026-11-29）：agent 收尾了但整个轮次没有执行过
+ * 任何 bash 类工具——报告没有执行依据。推进 lastRunAt（照常补跑），但不进
+ * 连败（不是失败，是证据不足）；lastRunError 带原因供状态面展示。
  */
-export function markEmployeeRunOutcome(id: string, at: number, outcome: { ok: boolean; error?: string }): boolean {
+export function markEmployeeRunOutcome(
+  id: string,
+  at: number,
+  outcome: { ok: boolean; error?: string; status?: "ok" | "failed" | "unverified" },
+): boolean {
   const list = readEmployees();
   const existing = list.find((e) => e.id === id);
   if (!existing) return false;
   existing.lastRunAt = at;
-  existing.lastRunStatus = outcome.ok ? "ok" : "failed";
+  existing.lastRunStatus = outcome.status ?? (outcome.ok ? "ok" : "failed");
+  if (existing.lastRunStatus === "unverified") {
+    // 证据不足：不算失败（连败清零——之前若有真失败也不该由这轮赎），但也不算
+    // 成功（错误留面）。
+    existing.lastRunError = outcome.error?.slice(0, 300);
+    existing.consecutiveFailures = 0;
+    existing.updatedAt = Date.now();
+    writeEmployees(list);
+    return true;
+  }
   if (outcome.ok) {
     existing.lastRunError = undefined;
     existing.consecutiveFailures = 0;

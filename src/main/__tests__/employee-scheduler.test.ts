@@ -19,7 +19,7 @@ const sent: Array<{ tabId: string; cmd: Record<string, unknown> }> = [];
 let eventCbs: Array<(tabId: string, event: Record<string, unknown>) => void> = [];
 let ready = true;
 
-const { addEmployee, getEmployee } = await import("../employees");
+const { addEmployee, getEmployee, markEmployeeRunOutcome } = await import("../employees");
 const scheduler = await import("../employee-scheduler");
 const { unattendedPrompt, dailyDue, intervalDue, employeeDue, employeeRunTitle } = scheduler;
 
@@ -99,12 +99,24 @@ describe("due math", () => {
 });
 
 describe("unattended prompt", () => {
-  it("carries the task and the read-only discipline", () => {
+  it("carries the task, the read-only discipline, and the acceptance clause", () => {
     const rec = addEmployee({ name: "巡检员", role: "r", territory: localTerritory, taskPrompt: "巡检磁盘" });
     const p = unattendedPrompt(rec);
     expect(p).toContain("巡检磁盘");
     expect(p).toContain("只读");
     expect(p).toContain("reports/");
+    expect(p).toContain("验收");
+  });
+
+  it("failed last run: the prompt carries the failure reason for the retry", () => {
+    const rec = addEmployee({ name: "巡检员", role: "r", territory: localTerritory, taskPrompt: "巡检磁盘" });
+    markEmployeeRunOutcome(rec.id, Date.now(), { ok: false, error: "会话被关闭" });
+    const p = unattendedPrompt(getEmployee(rec.id)!);
+    expect(p).toContain("上次定时轮次失败");
+    expect(p).toContain("会话被关闭");
+    // 成功/未验收/首次运行都不带重试段。
+    markEmployeeRunOutcome(rec.id, Date.now(), { ok: true });
+    expect(unattendedPrompt(getEmployee(rec.id)!)).not.toContain("上次定时轮次失败");
   });
 
   it("run title carries the employee name and local time", () => {
@@ -127,12 +139,40 @@ describe("run lifecycle", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].cmd.type).toBe("prompt");
     expect(String(sent[0].cmd.message)).toContain("只读");
-    // agent_settled → 记账
+    // 执行过 bash 工具（验收门）→ agent_settled → 记账成功。
+    eventCbs.forEach((cb) => cb(spawned[0].__tabId as string, { type: "tool_execution_end", toolName: "bash" }));
     eventCbs.forEach((cb) => cb(spawned[0].__tabId as string, { type: "agent_settled" }));
     expect(getEmployee(rec.id)?.lastRunAt).toBeDefined();
     expect(getEmployee(rec.id)?.lastRunStatus).toBe("ok");
     expect(getEmployee(rec.id)?.consecutiveFailures).toBe(0);
     expect(scheduler.activeEmployeeRuns()).toHaveLength(0);
+  });
+
+  it("acceptance gate: agent settles without running any tool → unverified (no streak, no success)", async () => {
+    vi.useFakeTimers();
+    const rec = addEmployee({ name: "巡检员", role: "r", territory: localTerritory, schedule: { kind: "interval", everyHours: 1 } });
+    scheduler.startEmployeeScheduler(deps as never);
+    await vi.advanceTimersByTimeAsync(400);
+    // 收尾但一条工具都没执行。
+    eventCbs.forEach((cb) => cb(spawned[0].__tabId as string, { type: "agent_settled" }));
+    const after = getEmployee(rec.id);
+    expect(after?.lastRunStatus).toBe("unverified");
+    expect(after?.lastRunError).toContain("未执行任何");
+    expect(after?.consecutiveFailures).toBe(0); // 不进连败
+    expect(after?.lastRunAt).toBeDefined(); // 但照常推进补跑判据
+    // 非 bash 工具不计入；error 标记的工具不计入。
+    expect(failureEvents).toHaveLength(0); // 不升级失败中心
+  });
+
+  it("acceptance gate: errored bash calls and unknown tools do not count as evidence", async () => {
+    vi.useFakeTimers();
+    const rec = addEmployee({ name: "巡检员", role: "r", territory: localTerritory, schedule: { kind: "interval", everyHours: 1 } });
+    scheduler.startEmployeeScheduler(deps as never);
+    await vi.advanceTimersByTimeAsync(400);
+    eventCbs.forEach((cb) => cb(spawned[0].__tabId as string, { type: "tool_execution_end", toolName: "bash", isError: true }));
+    eventCbs.forEach((cb) => cb(spawned[0].__tabId as string, { type: "tool_execution_end", toolName: "totally-unknown-tool" }));
+    eventCbs.forEach((cb) => cb(spawned[0].__tabId as string, { type: "agent_settled" }));
+    expect(getEmployee(rec.id)?.lastRunStatus).toBe("unverified");
   });
 
   it("single-flight: a running employee is not started twice", async () => {

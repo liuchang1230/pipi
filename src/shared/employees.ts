@@ -31,8 +31,10 @@ export interface EmployeeRecord {
   /** 上次定时执行；启动补跑（错过一次补跑一次，不按次数追平）的判据。
    *  失败也记账（lastRunAt 推进）——否则失败轮次会每个 tick 重新触发（风暴）。 */
   lastRunAt?: number;
-  /** 上次定时轮次的结局（反馈闭环：员工行状态面 + 连败升级）。 */
-  lastRunStatus?: "ok" | "failed";
+  /** 上次定时轮次的结局（反馈闭环：员工行状态面 + 连败升级）。`unverified` =
+   *  agent 收尾了但验收门没过（没有执行过任何 bash 类工具）——不进连败、不计
+   *  失败，但也不算成功（下次到点照跑，状态面亮「未验收」）。 */
+  lastRunStatus?: "ok" | "failed" | "unverified";
   lastRunError?: string;
   consecutiveFailures?: number;
 }

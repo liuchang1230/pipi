@@ -52,6 +52,9 @@ interface EmployeeRun {
   scheduledAt: number;
   /** prompt 已经发出（避免 waitForReady 的重试重复发送）。 */
   promptSent: boolean;
+  /** 验收门 v1：本轮 `tool_execution_end` 帧计数（工具名入 VERIFIED_TOOLS 且
+   *  无 error 标记才计数；计数 >0 = 有执行依据）。 */
+  toolCount: number;
   /** 失败记账用的人话原因（spawn 失败时填）。 */
   failError?: string;
   offTabEvent?: () => void;
@@ -93,12 +96,20 @@ export function employeeDue(record: EmployeeRecord, now: number): boolean {
   return intervalDue(record.lastRunAt, record.schedule.everyHours, now);
 }
 
-/** 无人值守轮次的提示词：任务来自员工条目（模板默认，用户可改），纪律显式重申。 */
+/** 无人值守轮次的提示词：任务来自员工条目（模板默认，用户可改），纪律显式重申。
+ *  验收段（2026-11-29 验收门 v1）：报告必须有一节「验收」，列出本轮真实执行过
+ *  的检查命令与结果——调度器会用「本轮执行过 bash 类工具且无错误」机械核对；
+ *  一条命令都没跑的报告会被记为「未验收」。 */
 export function unattendedPrompt(record: EmployeeRecord): string {
   const task = record.taskPrompt?.trim() || "按你的岗位对辖区做一次例行检查";
+  const retry = record.lastRunStatus === "failed" && record.lastRunError
+    ? [`上次定时轮次失败，原因：${record.lastRunError.slice(0, 200)}。这次先确认那个问题是否已解决，再继续例行任务。`]
+    : [];
   return [
     `（无人值守轮次）${task}。`,
+    ...retry,
     "纪律：只读辖区，不修改任何文件；把结论写进你自己 agentDir 的 reports/ 目录，文件名带日期时间（如 reports/2026-11-07-0900.md）；有需要人来决定的事，写进报告的「待决定」一节。",
+    "验收：报告末尾必须有一节「验收」，逐条列出本轮真实执行过的检查命令（或工具）及其结果；一条都没执行的话，这轮会被记为「未验收」而不是完成。",
   ].join("\n");
 }
 
@@ -132,6 +143,14 @@ export const EMPLOYEE_RUN_TIMEOUT_MS = 15 * 60_000;
 /** prompt 发送的等待上限（SDK open 通常 <2s）。 */
 const PROMPT_READY_TIMEOUT_MS = 15_000;
 
+/** 验收门 v1（2026-11-29）：「成功」的判据从 agent 收尾升级为收尾**且有执行
+ *  依据**。观察本轮的 `tool_execution_end` 帧：执行过至少一个 bash 类工具且
+ *  没有 error 标记 → 有依据；一个都没执行 → `unverified`（不进连败，但也不算
+ *  成功）。调度器已经从 tab-events 看得到这些帧（与 renderer 同一份），零后端
+ *  改动；不解析命令文本、不做白名单——那是下一拍的策略面，这拍只看「动没动
+ *  手」。 */
+const VERIFIED_TOOLS = new Set(["bash", "execute", "read", "grep", "find", "ls", "glob"]);
+
 function finishRun(run: EmployeeRun, reason: "settled" | "closed" | "timeout", outcome: "success" | "abandoned"): void {
   if (run.offTabEvent) {
     run.offTabEvent();
@@ -139,8 +158,13 @@ function finishRun(run: EmployeeRun, reason: "settled" | "closed" | "timeout", o
   }
   if (activeRuns.get(run.employeeId) === run) activeRuns.delete(run.employeeId);
   if (outcome === "success") {
-    markEmployeeRunOutcome(run.employeeId, run.scheduledAt, { ok: true });
-    debugLog("employee", `[employee] 定时轮次完成：${run.employeeName}（${Math.round((Date.now() - run.scheduledAt) / 1000)}s）`);
+    if (run.toolCount > 0) {
+      markEmployeeRunOutcome(run.employeeId, run.scheduledAt, { ok: true });
+      debugLog("employee", `[employee] 定时轮次完成：${run.employeeName}（${Math.round((Date.now() - run.scheduledAt) / 1000)}s，执行 ${run.toolCount} 个工具）`);
+    } else {
+      markEmployeeRunOutcome(run.employeeId, run.scheduledAt, { ok: false, status: "unverified", error: "整轮未执行任何检查命令（报告无执行依据）" });
+      debugLogWarn("employee", `[employee] 轮次未验收：${run.employeeName} —— agent 收尾但未执行任何工具`);
+    }
     return;
   }
   // 失败（tab 被关 / 超时 / spawn 失败）也记账：推进 lastRunAt（否则每个 tick
@@ -186,10 +210,16 @@ function startRun(record: EmployeeRecord, now: number): void {
     tabId: null,
     scheduledAt: now,
     promptSent: false,
+    toolCount: 0,
   };
   activeRuns.set(record.id, run);
   run.offTabEvent = deps.onTabEvent((tabId, event) => {
     if (run.tabId !== tabId) return;
+    if (event.type === "tool_execution_end") {
+      const toolName = typeof event.toolName === "string" ? event.toolName.toLowerCase() : "";
+      if (VERIFIED_TOOLS.has(toolName) && event.isError !== true) run.toolCount += 1;
+      return;
+    }
     if (event.type === "agent_settled") finishRun(run, "settled", "success");
   });
   void deps

@@ -139,6 +139,7 @@
   - **记忆（Memory）**：员工 agentDir 里的 `memory/`，**员工自写自管**（用 pi 的文件工具在任务结束/重要决策时写；app 只读展示、不代写）——任务级会话之间连续性的唯一载体。刻意不伴常驻主会话：无限增长正好撞读取预算那条性能线。两分（2026-11-07）：**情节记忆**（log/facts/preferences：做过什么）与**路由记忆**（routes.md：辖区文件的地图，带核对日期、用前验证、失效即删——错的路由比没有更糟）。记忆只住员工 agentDir，**从不进辖区**（给 agent 看的说明不写进项目）。
   - **辖区（Territory）**：创建时绑定的唯一工作目标（本机项目目录或远程机路径）；权限面与定时任务都以此为锚。
   - **报告（Report）**：无人值守轮次的产物，写员工 agentDir 的 `reports/`，侧栏员工区以报告时间线呈现——不混进对话流。
+  - **验收门（Acceptance Gate）**：定时轮次「成功」的机械判据（2026-11-29 v1）——agent 收尾（`agent_settled`）**且有执行依据**（本轮出现过 bash 类 `tool_execution_end` 帧且无 error 标记）才记 `ok`；收尾但一条检查命令都没跑 → 记 `unverified`（推进 lastRunAt 照常补跑，但不进连败、不算成功，员工行亮「未验收」徽标）。prompt 的验收段要求报告末尾附「验收」一节列出真实执行过的命令；调度器只看「动没动手」，不解析命令文本——命令白名单是后续策略面。伴生纪律：失败轮次的原因（lastRunError）自动带回下次重试的 prompt，打断盲重试。
   - **家目录供给（Employee Home Provisioning）**：开员工会话前把人设 `AGENTS.md` + `models.json`/`auth.json` 播种落到员工 agentDir（本机同步完成；WSL/远程一条 exec 脚本，带 6s 期限，到点不挡开页、对下一次会话生效）。策略住 `employee-persona.ts` 的 `prepareEmployeeHomeForTab`（本机**同步**——pi 开会话立刻读 agentDir；其余后台 + 告警）；`tab:create` 只调这一个入口，不自己分支辖区。
   无人值守（定时触发、人不在场）权限 = 只读 + 报告（复用 approval-env / op-guard 收窄）；调度器住 app，app 关着员工不醒、启动时补跑一次，「7×24 远端守护进程」明确不做；模型跟随全局 BYOK；技能全局共享 + 私有叠加；MVP 唯一内置模板 = 运维巡检员（验收在 49 真机）。
   _Avoid_: Bot、AI 助手、分身、Persona（撞词或弱化「能交办工作」；agent 在本仓专指 pi 的委派机制与 agentDir，见「子代理简报」「远端数据目录」）

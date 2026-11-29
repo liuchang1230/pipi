@@ -86,7 +86,7 @@ export function EmployeesSection() {
               <div
                 className="project-row"
                 onClick={() => void toggleExpanded(employee.id)}
-                title={`${employee.role || "（无岗位描述）"}\n辖区：${employeeTerritoryLabel(employee.territory)}\n定时：${scheduleLabel(employee)}${employee.lastRunStatus === "failed" ? `\n上次定时轮次：失败${employee.consecutiveFailures && employee.consecutiveFailures > 1 ? `（连续 ${employee.consecutiveFailures} 次）` : ""}` : employee.lastRunStatus === "ok" ? "\n上次定时轮次：完成" : ""}`}
+                title={`${employee.role || "（无岗位描述）"}\n辖区：${employeeTerritoryLabel(employee.territory)}\n定时：${scheduleLabel(employee)}${employee.lastRunStatus === "failed" ? `\n上次定时轮次：失败${employee.consecutiveFailures && employee.consecutiveFailures > 1 ? `（连续 ${employee.consecutiveFailures} 次）` : ""}` : employee.lastRunStatus === "unverified" ? "\n上次定时轮次：未验收（整轮未执行任何检查命令）" : employee.lastRunStatus === "ok" ? "\n上次定时轮次：完成" : ""}`}
               >
                 <span className="tree-chevron">{isOpen ? "▾" : "▸"}</span>
                 <span className="project-icon">
@@ -96,6 +96,11 @@ export function EmployeesSection() {
                 {employee.lastRunStatus === "failed" && (
                   <span className="session-fork-badge" style={{ color: "var(--danger, #e5534b)" }} title={employee.lastRunError || "上次定时轮次失败"}>
                     失败{employee.consecutiveFailures && employee.consecutiveFailures > 1 ? ` ×${employee.consecutiveFailures}` : ""}
+                  </span>
+                )}
+                {employee.lastRunStatus === "unverified" && (
+                  <span className="session-fork-badge" style={{ color: "var(--warning, #d29922)" }} title={employee.lastRunError || "上次定时轮次未验收：整轮未执行任何检查命令"}>
+                    未验收
                   </span>
                 )}
                 <button
