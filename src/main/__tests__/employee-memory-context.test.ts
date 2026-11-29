@@ -27,10 +27,36 @@ describe("buildEmployeeMemoryContext", () => {
     writeFileSync(join(root, "memory", "routes.md"), "登录 → src/auth/login.ts");
     const ctx = buildEmployeeMemoryContext(root);
     expect(ctx).toBeTruthy();
-    expect(ctx).toContain("持久记忆");
+    expect(ctx).toContain("记忆的快照");
+    expect(ctx).toContain("机械检查");
     expect(ctx).toContain("### memory/log.md");
     expect(ctx).toContain("### memory/routes.md");
     expect(ctx).toContain("2026-11-07 巡检完成");
+  });
+
+  it("annotates routes.md lines: ✓ for paths that exist on host, ✗ for dead ones, untagged for non-path lines", () => {
+    mkdirSync(join(root, "memory"));
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "src", "auth.ts"), "export {}\n");
+    writeFileSync(
+      join(root, "memory", "routes.md"),
+      [
+        "# 辖区路由",
+        "",
+        `登录入口 → ${join(root, "src", "auth.ts").replace(/\\/g, "/")}（核对于 2026-11-01）`,
+        `旧配置 → ${join(root, "gone").replace(/\\/g, "/")}（核对于 2026-10-01）`,
+        "备份路径 → relative/no-ext（核对于 2026-10-01）",
+      ].join("\n"),
+    );
+    const ctx = buildEmployeeMemoryContext(root)!;
+    expect(ctx).toContain("✓");
+    expect(ctx).toContain("✗（本次开页时不存在）");
+    expect(ctx).toContain("⚠ 路由记忆中有 1 条路径已失效");
+    expect(ctx).toContain("立即修正或删除");
+    // 相对路径不是机械验证对象（形状不匹配 → 不标，人设纪律管）。
+    const backupLine = ctx.split("\n").find((l) => l.includes("备份路径"))!;
+    expect(backupLine).not.toContain("✓");
+    expect(backupLine).not.toContain("✗");
   });
 
   it("truncates a single file past the 4KB cap", () => {

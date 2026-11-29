@@ -16,7 +16,7 @@
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { BrowserWindow } from "electron";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   closeTab,
@@ -369,7 +369,15 @@ export function switchSdkToTerminal(id: string, agentDir: string): string | null
 /** 员工记忆的机械注入内容：读员工 agentDir 的 memory/*.md，预算内拼装。
  *  单文件 4KB、总 16KB（记忆膨胀不再无上限进每次上下文）；读不到 = 没有记忆，
  *  返回 undefined（不注入空块）。快照语义：会话创建那一刻的记忆——员工本轮
- *  的更新写进文件、下轮生效（与「会话是任务级」一致）。 */
+ *  的更新写进文件、下轮生效（与「会话是任务级」一致）。
+ *
+ *  路由记忆机械验证（ADR 0033 第三轮，2026-11-29）：routes.md 里的路径逐条
+ *  stat，存在的标 ✓、失效的标 ✗（不再靠人设祈祷「依赖前先验证」）。路径行
+ *  的形状 = 人设模板自己教的：`用途 → 精确路径（核对于 日期）`，箭头取第一
+ *  个「→」后的首段词；只做存在性检查，不做正确性判断（路由指向的文件在不在
+ *  是机械事实，指向的对不对是员工的判断）。跨 territory 的员工（WSL/远程）
+ *  路径在目标机上，host 侧 stat 不了 → 路径形如 /home/... 或 /mnt/... 的
+ *  行保持不标（人设纪律继续管）；本机员工才验。 */
 export function buildEmployeeMemoryContext(agentDir: string): string | undefined {
   const MEMORY_SINGLE_FILE_CAP = 4_096;
   const MEMORY_TOTAL_CAP = 16_384;
@@ -380,12 +388,18 @@ export function buildEmployeeMemoryContext(agentDir: string): string | undefined
     if (names.length === 0) return undefined;
     const parts: string[] = [];
     let total = 0;
+    let routeDeadCount = 0;
     for (const name of names) {
       let text: string;
       try {
         text = readFileSync(join(memoryDir, name), "utf8");
       } catch {
         continue;
+      }
+      if (name === "routes.md") {
+        const [annotated, deadCount] = annotateRoutes(text);
+        text = annotated;
+        routeDeadCount += deadCount;
       }
       if (text.length > MEMORY_SINGLE_FILE_CAP) {
         text = `${text.slice(0, MEMORY_SINGLE_FILE_CAP)}\n…（超预算，已截断——请在下轮对话整理记忆）`;
@@ -399,10 +413,43 @@ export function buildEmployeeMemoryContext(agentDir: string): string | undefined
     }
     if (parts.length === 0) return undefined;
     return [
-      "以下是你的持久记忆（机械注入，非本对话内容）。按记忆协议行事：延续既有结论，本轮新事实按协议写回。",
+      "以下是你 agentDir 记忆的快照（路由状态为本次开页时的机械检查结果）。按记忆协议行事：延续既有结论，本轮新事实按协议写回。",
+      ...(routeDeadCount > 0 ? [`⚠ 路由记忆中有 ${routeDeadCount} 条路径已失效，见下方 ✗ 标记——优先修正。`] : []),
       ...parts,
     ].join("\n\n");
   } catch {
     return undefined;
   }
+}
+
+/** routes.md 的逐行机械验证：路径行首加 ✓（存在）/ ✗（不存在）标记。
+ *  路径行的形状 = 人设模板教的 `用途 → 精确路径（核对于 日期）`：取第一个
+ *  「→」后的首段词作候选路径；无「→」的行（标题/空行）不动。候选路径要求
+ *  以 / 或盘符开头（不含引号、反引号）；路径在目标机上的行（WSL/远程员工的
+ *  本机不存在却可能是真路由）无法区分「错路由」与「跨机路由」——所以只有
+ *  host 上 stat 命中才标 ✓，未命中一律不标（不引入假阴性），人设纪律继续
+ *  管未标行。返回 [标注后文本, 死路由数]。 */
+export function annotateRoutes(text: string): [string, number] {
+  let dead = 0;
+  const lines = text.split("\n").map((line) => {
+    const arrow = line.indexOf("→");
+    if (arrow < 0) return line;
+    const rest = line.slice(arrow + 1).trim();
+    const m = /^(?:[A-Za-z]:[\\/]|\/)[^\s（(，,、]+/.exec(rest);
+    if (!m) return line;
+    const candidate = m[0];
+    try {
+      statSync(candidate);
+      return `${line} ✓`;
+    } catch {
+      dead += 1;
+      return `${line} ✗（本次开页时不存在）`;
+    }
+  });
+  const annotated = lines.join("\n");
+  if (dead === 0) return [annotated, 0];
+  return [
+    `${annotated}\n\n（机械检查发现 ${dead} 条路由在本次开页时不存在——按路由记忆纪律，本轮立即修正或删除这些行，不要引用它们。）`,
+    dead,
+  ];
 }
