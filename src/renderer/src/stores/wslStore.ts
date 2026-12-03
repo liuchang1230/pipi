@@ -7,7 +7,7 @@
 // wslConnectionStatus so tests can pin the mapping without Electron.
 import { create } from "zustand";
 
-export type WslStatus = "running" | "stopped" | "connecting" | "failed";
+type WslStatus = "running" | "stopped" | "connecting" | "failed";
 
 interface WslStoreState {
   /** Per-distro running flag as last reported by main's wsl:status poll. */

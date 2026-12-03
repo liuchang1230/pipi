@@ -11,7 +11,7 @@
  */
 
 /** Minimal entry shape the visibility/search logic needs. */
-export interface TreeViewEntryLike {
+interface TreeViewEntryLike {
   id: string;
   type: string;
   parentId?: string | null;

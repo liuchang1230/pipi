@@ -9,7 +9,7 @@ import { buildRemoteKey } from "./remote-servers";
 import type { ServerStatus } from "./types";
 import type { RemoteProfileTarget } from "./remote-target";
 
-export interface RemoteStatusEntry {
+interface RemoteStatusEntry {
   status: ServerStatus;
   /** Auth failed for lack of a usable credential: the login dialog owns it. */
   needPassword?: boolean;
@@ -21,7 +21,7 @@ export interface RemoteStatusEntry {
 }
 
 /** State event emitted by main (SFTP breaker or probe). */
-export interface RemoteStatusEvent {
+interface RemoteStatusEvent {
   remoteKey: string;
   status: ServerStatus;
   needPassword?: boolean;
@@ -29,13 +29,13 @@ export interface RemoteStatusEvent {
   profile?: { host: string; user: string; port?: number; agentDir?: string };
 }
 
-export interface RemoteProbeOutcome {
+interface RemoteProbeOutcome {
   ok: boolean;
   needPassword: boolean;
   error?: string;
 }
 
-export interface RemoteLoginRequest {
+interface RemoteLoginRequest {
   remote: RemoteProfileTarget;
   error?: string;
   /** Stable matching key: the event's remoteKey for main-driven requests, the
@@ -266,5 +266,3 @@ export const useRemoteStore = create<RemoteStoreState>()((set, get) => ({
   },
 }));
 
-/** Profile key helper for callers that need the map key without probing. */
-export const remoteProfileKey = profileKey;

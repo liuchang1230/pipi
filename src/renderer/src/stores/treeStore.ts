@@ -73,7 +73,7 @@ const treeReqSeq = { current: 0 };
 const expandSeqs = new Map<string, number>();
 
 /** Min interval between auto-follow tree refreshes (agent write churn clamp). */
-export const TREE_REFRESH_COOLDOWN_MS = 1000;
+const TREE_REFRESH_COOLDOWN_MS = 1000;
 let lastTreeRefreshAt = 0;
 
 /** Test-only: clear the refresh cooldown clock. */

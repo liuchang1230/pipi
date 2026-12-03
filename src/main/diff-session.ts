@@ -15,7 +15,7 @@ import { Client as SshClient } from "ssh2";
 import { findWslBin } from "./pty";
 import { getTab, type RemoteOpts } from "./pty";
 
-export interface DiffFileEntry {
+interface DiffFileEntry {
   status: string; // M A D R C … (git) or "U" (untracked)
   path: string;
   additions: number;
@@ -341,7 +341,7 @@ export async function getFileDiff(tabId: string, path: string): Promise<FileDiff
 
 /* ===== Version-chain reconstruction ===== */
 
-export interface FileVersion {
+interface FileVersion {
   label: string;
   content: string;
 }
@@ -349,17 +349,17 @@ export interface FileHistoryResult {
   versions: FileVersion[];
   error?: string;
 }
-export interface FileHistoryEvent {
+interface FileHistoryEvent {
   type: "edit";
   edits: Array<{ oldText: string; newText: string }>;
 }
 
-export interface FileWriteEvent {
+interface FileWriteEvent {
   type: "write";
   content: string;
 }
 
-export interface FilePatchEvent {
+interface FilePatchEvent {
   type: "patch";
   patch: string;
 }

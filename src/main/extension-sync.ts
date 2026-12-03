@@ -75,8 +75,8 @@ import analystAgentSource from "./agents/analyst.md?raw";
 import globalInstructionsSource from "./agents/global-instructions.md?raw";
 
 const AGENT_HOME = join(homedir(), ".pi", "agent");
-export const EXTENSIONS_DIR = join(AGENT_HOME, "extensions");
-export const AGENTS_DIR = join(AGENT_HOME, "agents");
+const EXTENSIONS_DIR = join(AGENT_HOME, "extensions");
+const AGENTS_DIR = join(AGENT_HOME, "agents");
 /** The remote roots, as POSIX expressions the REMOTE shell expands. Key-auth
  *  provisioning is skipped when the remote uses an agentDir override (index.ts),
  *  so `$HOME` is always the right root there. */
@@ -253,7 +253,7 @@ export function shouldRetire(content: string, spec: RetiredFile): boolean {
 
 /** True when the agent home root already holds a context file our AGENTS.md
  *  would outrank in pi's candidate order — the root sync stands down then. */
-export function contextFileShadowed(agentHome: string): boolean {
+function contextFileShadowed(agentHome: string): boolean {
   return SHADOWED_CONTEXT_FILES.some((name) => existsSync(join(agentHome, name)));
 }
 
@@ -261,7 +261,7 @@ export function contextFileShadowed(agentHome: string): boolean {
  *  content-free (this codebase's transport convention — content rides stdin),
  *  and the script always exits 0 with the verdict on stdout so that a transport
  *  failure cannot masquerade as "clear". */
-export function buildSshContextGuard(agentHome = REMOTE_AGENT_ROOT): string {
+function buildSshContextGuard(agentHome = REMOTE_AGENT_ROOT): string {
   const probes = SHADOWED_CONTEXT_FILES.map((name) => `[ -f ${agentHome}/${name} ]`).join(" || ");
   return `if ${probes}; then echo shadowed; else echo clear; fi\n`;
 }

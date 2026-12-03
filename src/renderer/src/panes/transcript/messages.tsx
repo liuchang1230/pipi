@@ -588,7 +588,7 @@ const TurnFooter = memo(function TurnFooter({ message }: { message: ChatMessage 
 });
 
 /** 助手消息里可复制的正文：只取 text 块（不含思考、工具参数/结果），段间空一行。 */
-export function assistantCopyText(blocks: ChatBlock[]): string {
+function assistantCopyText(blocks: ChatBlock[]): string {
   return blocks
     .filter((b): b is Extract<ChatBlock, { kind: "text" }> => b.kind === "text")
     .map((b) => b.text)

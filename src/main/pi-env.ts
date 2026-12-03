@@ -35,7 +35,7 @@ import { approvalEnv, approvalShellPrefix } from "./approval-env";
  *
  * 无条件开：pi 仍然先写它自己的本地剪贴板；OSC 52 只是多一条通道，终端不认就
  * 被忽略（我们的 xterm 认）。*/ 
-export const CLIPBOARD_OSC52_ENV = "PI_CLIPBOARD_OSC52";
+const CLIPBOARD_OSC52_ENV = "PI_CLIPBOARD_OSC52";
 
 /** pi 1.1.0 起的 OSC 7501 程序状态。默认是「先问终端支不支持，支持才发」；
  *  设为 `1` 表示直接用（协议允许：程序可以不探测就报）。
@@ -45,7 +45,7 @@ export const CLIPBOARD_OSC52_ENV = "PI_CLIPBOARD_OSC52";
  *  应答，pi 仍然不发报告；而 `PI_PROGRAM_STATUS=1` 下 idle/working/done 三态
  *  立刻照常上报。我们的终端恒支持这条协议，所以不需要那次往返。
  *  探测应答的处理器仍留在 TerminalPane 里（协议正确，pi 修好后自动可用）。 */
-export const PROGRAM_STATUS_ENV = "PI_PROGRAM_STATUS";
+const PROGRAM_STATUS_ENV = "PI_PROGRAM_STATUS";
 
 /** Spread into a directly spawned pi child's env.
  *  NEVER into the app's own `process.env` — that would leak into unrelated children. */
@@ -65,7 +65,7 @@ export function setUnattendedEnvOverride(override: Record<string, string>): void
 }
 
 /** 消费一次性覆盖（取出即清）。 */
-export function takeUnattendedEnvOverride(): Record<string, string> | null {
+function takeUnattendedEnvOverride(): Record<string, string> | null {
   const o = unattendedOverride;
   unattendedOverride = null;
   return o;

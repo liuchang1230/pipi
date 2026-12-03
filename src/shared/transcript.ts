@@ -138,7 +138,7 @@ function branchSummaryMessage(e: TranscriptEntry): unknown {
  * recognize both — treating the wrapped one as a normal user bubble put a wall
  * of English above the conversation.
  */
-export const COMPACTION_SUMMARY_MARKER =
+const COMPACTION_SUMMARY_MARKER =
   "The conversation history before this point was compacted into the following summary:";
 
 /**

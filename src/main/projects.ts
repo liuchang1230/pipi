@@ -8,18 +8,18 @@ import { specForModel } from "../shared/model-specs";
 import type { SpecHints } from "./specs-lookup";
 import type { ModelEditorSpec, PiApi, ProviderEditorConfig } from "../shared/model-config-types";
 
-export interface PiProviderModelEntry extends ModelEditorSpec {
+interface PiProviderModelEntry extends ModelEditorSpec {
   id: string;
 }
 
-export interface PiProviderConfigEntry extends ProviderEditorConfig {
+interface PiProviderConfigEntry extends ProviderEditorConfig {
   baseUrl: string;
   api: PiApi;
   apiKey?: string;
   models: PiProviderModelEntry[];
 }
 
-export interface PiModelsFile {
+interface PiModelsFile {
   providers: Record<string, PiProviderConfigEntry>;
 }
 

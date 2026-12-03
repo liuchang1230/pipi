@@ -22,7 +22,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 
-export interface QOption {
+interface QOption {
   label: string;
   description?: string;
   preview?: string;

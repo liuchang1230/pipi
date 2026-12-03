@@ -22,7 +22,7 @@
 import { existsSync } from "node:fs";
 import { readJsonRecoverable, writeJsonAtomic } from "./json-store";
 
-export interface HydrationLabel {
+interface HydrationLabel {
   /** 这个标签对应的文件大小 —— 唯一的失效判据。 */
   size: number;
   name: string | null;
@@ -152,7 +152,7 @@ export function parseHydrationCache(raw: unknown): HydrationCacheFile {
   };
 }
 
-export function hydrationCachePath(userDataDir: string): string {
+function hydrationCachePath(userDataDir: string): string {
   return `${userDataDir}/remote-hydration-cache.json`;
 }
 

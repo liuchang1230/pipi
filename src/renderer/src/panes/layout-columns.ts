@@ -24,7 +24,7 @@ export const CENTER_MIN = 400;
 export const RIGHT_MIN = 320;
 export const RIGHT_MAX = 900;
 /** 预览栏最多占视口这么多比例（参考 DSH 的 70% 上限）。 */
-export const RIGHT_MAX_RATIO = 0.7;
+const RIGHT_MAX_RATIO = 0.7;
 export const LEFT_MIN = 190;
 export const LEFT_MAX = 520;
 

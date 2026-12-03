@@ -30,7 +30,7 @@ import { THEME_TOKENS } from "./theme-tokens";
 
 export type ThemeMode = "dark" | "light";
 
-export type JsonValue =
+type JsonValue =
   | string
   | number
   | boolean
@@ -38,7 +38,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export interface XtermTheme extends ITheme {
+interface XtermTheme extends ITheme {
   background: string;
   foreground: string;
   cursor: string;

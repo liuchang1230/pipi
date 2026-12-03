@@ -52,7 +52,7 @@ export interface ExtensionUiSurface {
  * `title`、`text`。**不要**改名（我们的 worker 曾经发 `widgetContent` 并把
  * placement 展平在顶层，于是本地 tab 的 widget 在远程被静默丢掉）。
  */
-export type ExtensionUiFrame =
+type ExtensionUiFrame =
   | { type: "extension_ui_request"; id: string; method: "notify"; message: string; notifyType?: "info" | "warning" | "error" }
   | { type: "extension_ui_request"; id: string; method: "setStatus"; statusKey: string; statusText: string | undefined }
   | {

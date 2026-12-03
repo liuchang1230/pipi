@@ -12,7 +12,7 @@
 import { create } from "zustand";
 import { emptySurface, type ExtensionUiSurface } from "../../../shared/extension-ui";
 
-export interface SurfaceState {
+interface SurfaceState {
   /** Bumped by main on every change; a snapshot older than what we hold is dropped. */
   seq: number;
   surface: ExtensionUiSurface;

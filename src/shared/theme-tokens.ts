@@ -92,15 +92,6 @@ export interface AppThemeTokens {
   lgLabel: string;
 }
 
-/**
- * UI type stack: Apple's system font where it exists (macOS/iOS), bundled Inter
- * everywhere else (Windows/Linux), CJK fallbacks last. Inter is bundled because
- * SF Pro cannot be redistributed — it is the closest open metric match and has
- * no CJK glyphs, so Chinese still resolves to YaHei/PingFang/Noto.
- */
-export const UI_STACK =
-  '-apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif';
-
 export const MONO_STACK =
   '"SF Mono", "SFMono-Regular", "Cascadia Code", "JetBrains Mono", "Consolas", "Courier New", monospace';
 
@@ -116,7 +107,7 @@ export const MONO_STACK =
  *
  * Migrate on touch — do not mass-rewrite the file. New rules use vars.
  */
-export const DESIGN_SCALE = {
+const DESIGN_SCALE = {
   space: { x1: "4px", x2: "6px", x3: "8px", x4: "12px", x5: "16px", x6: "24px" },
   radius: { sm: "6px", md: "8px", lg: "12px", xl: "16px", pill: "999px" },
   /** 语义字号：meta（角标）/ label（工具名、标签）/ body（界面正文）/
@@ -126,7 +117,7 @@ export const DESIGN_SCALE = {
 } as const;
 
 /** `:root` declarations for DESIGN_SCALE (theme-independent). */
-export function designScaleCssVars(): string {
+function designScaleCssVars(): string {
   const lines: string[] = [];
   for (const [key, value] of Object.entries(DESIGN_SCALE.space)) lines.push(`  --space-${key.slice(1)}: ${value};`);
   for (const [key, value] of Object.entries(DESIGN_SCALE.radius)) lines.push(`  --radius-${key}: ${value};`);

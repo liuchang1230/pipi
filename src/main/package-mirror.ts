@@ -61,7 +61,7 @@ export function specToSource(spec: MirrorSpec): string {
 }
 
 /** `^1.2.3`/`~1.2.3`/`1.2.3` → `1.2.3`（对账只关心主版本钉没钉对）。 */
-export function stripRange(range: string): string {
+function stripRange(range: string): string {
   return range.replace(/^[^0-9]*/, "");
 }
 
@@ -160,7 +160,7 @@ export function planMirror(
  * `direction` 是给文案用的方向，而比对口径与 `planMirror` 逐字一致（`stripRange`
  * 后比较），所以「横幅列出来的」与「点一下会同步的」永远同一批（否则会出现
  * 「横幅说落后、按钮却什么也不做」）。 */
-export type { PackageDrift, PackageDriftEntry };
+
 
 /** 纯函数：本机 pin × 远端 dependencies → 待同步清单。 */
 export function describePackageDrift(wanted: MirrorSpec[], installed: RemotePkg[]): PackageDrift {
@@ -233,12 +233,12 @@ export interface MirrorResult {
 
 /** 远端 pi 包清单文件的路径（探测用）。`agentHome` 由远程 shell 展开
  *  （默认 `$HOME/.pi/agent`）；带 agentDir 覆盖的目标用那个目录。 */
-export function npmManifestPath(agentHome = "$HOME/.pi/agent"): string {
+function npmManifestPath(agentHome = "$HOME/.pi/agent"): string {
   return `"${agentHome}/npm/package.json"`;
 }
 
 /** 旧名，保留给已有调用点与测试。 */
-export const REMOTE_NPM_PACKAGE_JSON = npmManifestPath();
+const REMOTE_NPM_PACKAGE_JSON = npmManifestPath();
 
 /**
  * 跑一轮镜像（probe → plan → apply）。run 由调用方绑定到具体传输

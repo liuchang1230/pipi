@@ -75,9 +75,9 @@ export function decodeOsc52(payload: string): string | null {
   return text;
 }
 
-export type ProgramStatusState = "idle" | "working" | "done" | "blocked" | "error";
+type ProgramStatusState = "idle" | "working" | "done" | "blocked" | "error";
 
-export interface ProgramStatusRecord {
+interface ProgramStatusRecord {
   state: ProgramStatusState;
   /** blocked 时说明在等什么；其它状态忽略。 */
   kind?: "permission" | "question" | "auth";

@@ -44,7 +44,7 @@ export type LogLevel = "error" | "warn" | "info" | "debug";
 const LEVEL_ORDER: Record<LogLevel, number> = { error: 3, warn: 2, info: 1, debug: 0 };
 
 export const MAX_LOG_BYTES = 8 * 1024 * 1024;
-export const KEEP_LOG_FILES = 3;
+const KEEP_LOG_FILES = 3;
 const FLUSH_MS = 200;
 const MAX_BUFFER_LINES = 4000;
 const ROTATE_CHECK_BYTES = 2 * 1024 * 1024;
@@ -76,7 +76,7 @@ export function setLogLevel(level: LogLevel): void {
   minLevel = level;
 }
 
-export function getLogLevel(): LogLevel {
+function getLogLevel(): LogLevel {
   return minLevel;
 }
 
@@ -100,7 +100,7 @@ export function debugLogError(tag: string, msg: string): void {
   debugLogAt("error", tag, msg);
 }
 
-export function debugLogAt(level: LogLevel, tag: string, msg: string): void {
+function debugLogAt(level: LogLevel, tag: string, msg: string): void {
   if (LEVEL_ORDER[level] < LEVEL_ORDER[minLevel]) return;
   const entry = `${new Date().toISOString()} [${tag}] ${msg}\n`;
   if (buffer.length >= MAX_BUFFER_LINES) {

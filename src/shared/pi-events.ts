@@ -22,7 +22,7 @@
  */
 
 /** `assistantMessageEvent` 里我们真正读的字段（其余原样保留在 `raw` 里）。 */
-export interface AssistantStreamEvent {
+interface AssistantStreamEvent {
   type?: string;
   contentIndex?: number;
   delta?: string;
@@ -34,9 +34,9 @@ export interface AssistantStreamEvent {
 }
 
 /** 工具结果/增量的载荷：形状由 pi 决定，我们只做「是不是对象」的门。 */
-export type PiPayload = Record<string, unknown>;
+type PiPayload = Record<string, unknown>;
 
-export interface PiModelInfo {
+interface PiModelInfo {
   name?: string;
   id?: string;
   provider?: string;

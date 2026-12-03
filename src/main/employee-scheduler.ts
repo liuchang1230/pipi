@@ -19,7 +19,8 @@
  * agentDir 的 reports/」。诚实边界：审批策略为 off 时这是文本约束，不是机械
  * 约束——后续可给员工轮次注入专用审批策略。
  */
-import { listEmployees, markEmployeeRunOutcome, getEmployee, type EmployeeRecord } from "./employees";
+import { listEmployees, markEmployeeRunOutcome, getEmployee } from "./employees";
+import type { EmployeeRecord } from "../shared/employees";
 import { debugLog, debugLogWarn } from "./debug-log";
 import type { TabSpawnOpts } from "../shared/tab-spawn";
 
@@ -66,7 +67,7 @@ let tickTimer: ReturnType<typeof setInterval> | null = null;
 
 // ---- 纯函数（测试钉住） ----------------------------------------------------
 
-export function parseDailyAt(at: string): { hour: number; minute: number } | null {
+function parseDailyAt(at: string): { hour: number; minute: number } | null {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(at);
   if (!m) return null;
   return { hour: Number(m[1]), minute: Number(m[2]) };
@@ -262,7 +263,7 @@ export function startEmployeeScheduler(d: SchedulerDeps): void {
   tickTimer = setInterval(() => void tick(), TICK_MS);
 }
 
-export function stopEmployeeScheduler(): void {
+function stopEmployeeScheduler(): void {
   if (tickTimer) {
     clearInterval(tickTimer);
     tickTimer = null;

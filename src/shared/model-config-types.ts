@@ -1,7 +1,7 @@
 export type PiApi = "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
 export type PiInputType = "text" | "image";
 
-export interface PiCost {
+interface PiCost {
   input: number;
   output: number;
   cacheRead: number;

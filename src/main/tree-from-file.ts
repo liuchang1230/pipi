@@ -23,7 +23,7 @@
  * appended entry as leaf — the next RPC get_entries response corrects it.
  */
 
-export interface RawTreeEntry {
+interface RawTreeEntry {
   type: string;
   id: string;
   parentId: string | null;

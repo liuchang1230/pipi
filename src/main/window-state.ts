@@ -31,8 +31,8 @@ export interface WindowRect {
 
 export const DEFAULT_WINDOW_SIZE = { width: 1280, height: 820 } as const;
 /** 至少要在屏幕上露出这么多，才算「用户能找到它」。 */
-export const MIN_VISIBLE_X = 96;
-export const MIN_VISIBLE_Y = 48;
+const MIN_VISIBLE_X = 96;
+const MIN_VISIBLE_Y = 48;
 export const MIN_WINDOW_WIDTH = 720;
 export const MIN_WINDOW_HEIGHT = 480;
 

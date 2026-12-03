@@ -111,7 +111,7 @@ export interface ViewportMeasurement {
   clientHeight: number;
 }
 
-export function isAtBottom(m: ViewportMeasurement): boolean {
+function isAtBottom(m: ViewportMeasurement): boolean {
   return m.scrollHeight - m.scrollTop - m.clientHeight < AT_BOTTOM_SLACK_PX;
 }
 
@@ -180,7 +180,7 @@ export interface ViewportState {
  * 已知限制见文件头：`clientHeight === 0` 与「读者上滚」在旧规则里是同一件事，
  * 所以后台加载完的会话会停在这个窗口的顶部（faithful move，本片不改行为）。
  */
-export const INITIAL_JUMP_STATE: ViewportState["jump"] = { owing: true };
+const INITIAL_JUMP_STATE: ViewportState["jump"] = { owing: true };
 
 function nextJumpToNewest(
   state: ViewportState["jump"],
@@ -264,7 +264,7 @@ export function mountFor(state: ViewportState, total: number, transcriptKey: unk
 }
 
 /** pane 要执行的动作。只有「再来一次」，没有 DOM 操作 —— 读写都在 adapter 里做完了。 */
-export type ViewportEffect = { type: "请求补钉" } | { type: "请求解锁" };
+type ViewportEffect = { type: "请求补钉" } | { type: "请求解锁" };
 
 export interface ViewportStep {
   state: ViewportState;

@@ -40,7 +40,7 @@ export interface FailureRecord {
 export const MAX_FAILURES = 20;
 export const FAILURE_DEDUPE_MS = 30_000;
 
-export interface FailureInput {
+interface FailureInput {
   error?: unknown;
   /** Overrides the title when the thrown value is not the whole story. */
   title?: string;

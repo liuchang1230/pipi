@@ -19,7 +19,7 @@ import { beginOp } from "./in-flight";
 import { type AppError, type AppErrorTarget, type Outcome, makeError, toAppError } from "../shared/outcome";
 import { DeadlineError, isDeadlineError, withDeadline } from "../shared/with-deadline";
 
-export interface OpTimeoutInfo {
+interface OpTimeoutInfo {
   name: string;
   deadlineMs: number;
   elapsedMs: number;

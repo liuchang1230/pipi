@@ -218,7 +218,7 @@ export interface ContentSyncResult {
 }
 
 /** Serialized journal, in the one format every writer uses (`+ "\n"`, 2-space). */
-export const journalText = (journal: ContentJournal): string => `${JSON.stringify(journal, null, 2)}\n`;
+const journalText = (journal: ContentJournal): string => `${JSON.stringify(journal, null, 2)}\n`;
 
 /** Read the journal, classify every file, apply the plan, write the journal. */
 export async function syncContent(io: ContentIo, files: ShippedFile[]): Promise<ContentSyncResult> {
@@ -424,7 +424,7 @@ export function ensureContent(root: string, files: ShippedFile[], label = "conte
 }
 
 /** Remove directories left empty by a retire, deepest first, never the root itself. */
-export function pruneEmptyDirs(root: string, relDirs: string[]): void {
+function pruneEmptyDirs(root: string, relDirs: string[]): void {
   for (const relDir of relDirs) {
     let current = relDir;
     while (current && current !== "." && current !== "/") {

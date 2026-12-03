@@ -74,7 +74,7 @@ export function resetJsonStoreForTests(): void {
   listeners.clear();
 }
 
-export function corruptBackupPath(file: string, now = Date.now()): string {
+function corruptBackupPath(file: string, now = Date.now()): string {
   return `${file}.corrupt-${now}`;
 }
 

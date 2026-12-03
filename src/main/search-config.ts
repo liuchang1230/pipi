@@ -37,7 +37,7 @@ import {
 export type { WebSearchStatus };
 
 /** pi-web-access's config file name, inside whichever dir wins the chain. */
-export const WEB_SEARCH_CONFIG_FILE = "web-search.json";
+const WEB_SEARCH_CONFIG_FILE = "web-search.json";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

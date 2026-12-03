@@ -30,7 +30,7 @@ import type * as React from "react";
  */
 
 /** The subset of a DOM mouse event this needs (no React runtime types needed). */
-export interface MouseEventLike {
+interface MouseEventLike {
   target: unknown;
   currentTarget: unknown;
   /** 0 = primary. Absent (a synthesized event) counts as primary. */

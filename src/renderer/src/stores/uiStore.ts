@@ -13,7 +13,7 @@ import { piDriftAction, type PiDrift, type PiDriftAction } from "../../../shared
 import type { PackageDrift } from "../../../shared/package-drift";
 import { actionVerb } from "../pi-drift-text";
 
-export type ToastType = "ok" | "err";
+type ToastType = "ok" | "err";
 
 export interface UpdateNoticeInfo {
   /** 目标机上那个 pi 的漂移（ADR 0008）：横幅读它说话，不再自己拼
@@ -29,28 +29,28 @@ export interface UpdateNoticeInfo {
 /** 目标机**扩展包**与本机已装版本的对账（ADR 0019）。与 pi 漂移是两个独立
  *  事实、两条生命周期，所以不在 `updateInfo` 里：对齐 pi 成功会把那个提示清掉，
  *  但扩展包落后与否与那件事无关。 */
-export interface PackageDriftNoticeInfo extends PackageDrift {
+interface PackageDriftNoticeInfo extends PackageDrift {
   targetLabel?: string;
   /** 按下去要用的那个标签页（与 pi 对齐同一套 target 桥）。 */
   targetTabId?: string;
 }
 
 /** 「同步扩展包」的结果（与 `PiUpdateResult` 同形）。 */
-export interface PackageSyncResult {
+interface PackageSyncResult {
   ok: boolean;
   /** What was actually changed on the target (ok only). */
   changed?: string[];
   error?: string;
 }
 
-export interface AppUpdateNoticeInfo {
+interface AppUpdateNoticeInfo {
   current: string;
   latest: string;
   downloadUrl?: string;
   notes?: string;
 }
 
-export interface ExtensionNoticeInfo {
+interface ExtensionNoticeInfo {
   files: string[];
 }
 

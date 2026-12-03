@@ -304,7 +304,7 @@ export function projectEntry(raw: unknown): TreeEntry | null {
  *    when the write was complete; a torn write (pi mid-append) is skipped and re-delivered
  *    by the next delta poll.
  */
-export type LineParser<T> = (raw: unknown) => T | null;
+type LineParser<T> = (raw: unknown) => T | null;
 
 /**
  * How the byte engine turns a window's lines into entries. Two readers share the engine
@@ -371,12 +371,12 @@ function pageOfWindow<T>(buf: Buffer, budget: SessionPageBudget, parse: LinePars
 }
 
 /** The branch dialog's window: entries projected down to row-renderable fields. */
-export function parseWindow(buf: Buffer): Array<{ entry: TreeEntry; start: number }> {
+function parseWindow(buf: Buffer): Array<{ entry: TreeEntry; start: number }> {
   return windowLines(buf, parseProjectedEntry);
 }
 
 /** The chat transcript's window: entries kept whole (message bodies matter there). */
-export function parseRawWindow(buf: Buffer): Array<{ entry: TranscriptEntry & { id: string }; start: number }> {
+function parseRawWindow(buf: Buffer): Array<{ entry: TranscriptEntry & { id: string }; start: number }> {
   return windowLines(buf, parseRawEntry);
 }
 

@@ -27,7 +27,7 @@ export interface ToolCallLike {
   isError?: boolean;
 }
 
-export interface TurnFileChange {
+interface TurnFileChange {
   path: string;
   add: number;
   del: number;

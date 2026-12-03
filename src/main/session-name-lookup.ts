@@ -56,11 +56,11 @@ export interface ExecOutcome {
  *  the server's disk. Cold page cache on the reference server (45 sessions /
  *  357 MB) measured 1.7 s; 20 s only exists so a wedged channel cannot hang
  *  hydration forever. */
-export const DEFAULT_EXEC_TIMEOUT_MS = 20_000;
+const DEFAULT_EXEC_TIMEOUT_MS = 20_000;
 
 /** Nothing legitimate here is large (one JSON line per renamed session), so a
  *  runaway command is a bug/failure, not data. */
-export const MAX_EXEC_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_EXEC_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 /** One file's answer.
  *  - `{ name }`: the file HAS a `session_info`; `name: null` = pi's explicit

@@ -23,9 +23,9 @@ import type { PiProbeOutcome } from "../shared/pi-drift";
 
 /** 解析结果的来源：哪一条候选赢了。`unresolved` = 三条都没命中，手上只是
  *  `findExe` 退回的裸名字（那不是文件）——给诊断用。 */
-export type PiSource = "npm-global" | "where" | "fallback" | "unresolved";
+type PiSource = "npm-global" | "where" | "fallback" | "unresolved";
 
-export interface PiFacts {
+interface PiFacts {
   /** 全局 `pi` shim 的绝对路径（npm 全局布局优先）。 */
   piBin: string;
   source: PiSource;
@@ -117,7 +117,7 @@ export function resolveCliJsFromShim(piBin: string): string | null {
 }
 
 /** 本机 pi 的完整事实（纯解析，无 spawn、无版本号）。 */
-export function resolveLocal(): PiFacts {
+function resolveLocal(): PiFacts {
   const { bin, source } = findPiBin();
   return { piBin: bin, source, nodeBin: findNodeBin(), cliJs: resolveCliJsFromShim(bin) };
 }

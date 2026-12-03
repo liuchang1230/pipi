@@ -63,7 +63,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * 该文件由主进程启动时写入 ~/.pi/agent/extensions/（见 extension-sync.ts）。
  */
 
-export const ASK_USER_QUESTION_TOOL_NAME = "ask_user_question";
+const ASK_USER_QUESTION_TOOL_NAME = "ask_user_question";
 
 /** 边界值。这些数字同时是渲染层与模型的契约：问答界面的选项卡设计按 4 个问题
  *  排版，模型侧的 description 逐字复述它们。改这里必须同步改 description 文案
@@ -84,7 +84,7 @@ export const SENTINEL_LABEL = "Type something.";
  *  面都没有，所以**不**在保留集里（比要求更严只会白白拒绝合法请求）。 */
 export const RESERVED_LABELS: readonly string[] = ["Other", SENTINEL_LABEL];
 
-export const DECLINE_MESSAGE = "User declined to answer questions";
+const DECLINE_MESSAGE = "User declined to answer questions";
 const NO_INPUT_PLACEHOLDER = "(no input)";
 
 /** 折进 select 标题的单个预览上限（字节近似值，按字符计）。 */

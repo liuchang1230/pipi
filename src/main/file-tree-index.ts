@@ -26,7 +26,7 @@ const MAX_CACHED_DIRS = 128;
 
 export type TreeWalker = (dirPath: string) => Promise<FileNode[]>;
 
-export function defaultTreeWalker(dirPath: string): Promise<FileNode[]> {
+function defaultTreeWalker(dirPath: string): Promise<FileNode[]> {
   return listDirChildren(dirPath, ".");
 }
 

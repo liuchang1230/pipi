@@ -25,7 +25,7 @@ export const DEFAULT_APPROVAL_TIMEOUT_SECONDS = 120;
 export const MIN_APPROVAL_TIMEOUT_SECONDS = 10;
 export const MAX_APPROVAL_TIMEOUT_SECONDS = 3600;
 
-export const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ["off", "destructive", "all"];
+const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ["off", "destructive", "all"];
 /** 用户可选的全局档；readonly 只由调度器注入（员工轮次），不是设置项。 */
 export const USER_SELECTABLE_POLICIES: readonly ApprovalPolicy[] = ["off", "destructive", "all"];
 
@@ -50,7 +50,7 @@ export const APPROVAL_POLICY_LABELS: Record<ApprovalPolicy, string> = {
   readonly: "只读（无人值守轮次）",
 };
 
-export function isApprovalPolicy(value: unknown): value is ApprovalPolicy {
+function isApprovalPolicy(value: unknown): value is ApprovalPolicy {
   return value === "off" || value === "destructive" || value === "all" || value === "readonly";
 }
 

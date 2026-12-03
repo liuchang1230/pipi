@@ -13,8 +13,8 @@
  * `scripts/diagnose-sidebar-resizer.mjs`.
  */
 
-export const SPLIT_MIN = 20;
-export const SPLIT_MAX = 80;
+const SPLIT_MIN = 20;
+const SPLIT_MAX = 80;
 export const SPLIT_DEFAULT = 55;
 
 export function clampSplit(pct: number): number {

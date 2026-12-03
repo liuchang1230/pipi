@@ -16,7 +16,7 @@ export interface ModelSpec {
   maxTokens: number;
 }
 
-export const DEFAULT_MODEL_SPEC: ModelSpec = { contextWindow: 128000, maxTokens: 16384 };
+const DEFAULT_MODEL_SPEC: ModelSpec = { contextWindow: 128000, maxTokens: 16384 };
 
 /** Exact-id lookups (lowercased keys). */
 const MODEL_SPECS: Record<string, ModelSpec> = {

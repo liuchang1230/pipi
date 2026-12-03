@@ -20,7 +20,7 @@
 import { compareVersions } from "./version-compare";
 
 /** 漂移状态。「漂移」= 不是契约版本，但可能完全没问题。 */
-export type PiDriftState =
+type PiDriftState =
   /** 就是契约版本。 */
   | "pinned"
   /** 比契约新：服务器自己升过（可以，但这次对齐会把它装回契约版本）。 */

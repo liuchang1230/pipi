@@ -69,7 +69,7 @@ function forwardUiRequest(tabId: string, req: ExtensionUiRequest): void {
   }
 }
 
-export let onUiRequest: ((tabId: string, req: ExtensionUiRequest) => void) | null = null;
+let onUiRequest: ((tabId: string, req: ExtensionUiRequest) => void) | null = null;
 export function setUiRequestHandler(handler: (tabId: string, req: ExtensionUiRequest) => void): void {
   onUiRequest = handler;
 }
@@ -429,7 +429,7 @@ export function buildEmployeeMemoryContext(agentDir: string): string | undefined
  *  本机不存在却可能是真路由）无法区分「错路由」与「跨机路由」——所以只有
  *  host 上 stat 命中才标 ✓，未命中一律不标（不引入假阴性），人设纪律继续
  *  管未标行。返回 [标注后文本, 死路由数]。 */
-export function annotateRoutes(text: string): [string, number] {
+function annotateRoutes(text: string): [string, number] {
   let dead = 0;
   const lines = text.split("\n").map((line) => {
     const arrow = line.indexOf("→");

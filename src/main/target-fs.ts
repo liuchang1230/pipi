@@ -39,7 +39,7 @@ export const TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 /** Head/tail window size for oversize text previews. */
 export const TEXT_PREVIEW_HALF_BYTES = 512 * 1024;
 /** Raster images above this are not base64-encoded for the viewer. */
-export const IMAGE_PREVIEW_MAX_BYTES = 10 * 1024 * 1024;
+const IMAGE_PREVIEW_MAX_BYTES = 10 * 1024 * 1024;
 
 const BINARY_NOTICE = "(二进制文件，无法以文本显示)";
 
@@ -244,7 +244,7 @@ const DIALECTS: Record<PathDialect, Dialect> = { win: winDialect, posix: posixDi
 
 /** One entry from a shallow listing. No path: the module computes every path
  *  it returns, so a channel cannot disagree about path algebra. */
-export interface RawEntry {
+interface RawEntry {
   name: string;
   type: "file" | "directory";
 }
@@ -585,7 +585,7 @@ export function isValidName(name: string, dialect: PathDialect = "posix"): boole
 /** Directory noise that never earns a tree row. Opt-in per call site
  *  (`filter: "tree"`), because the directory picker must be able to enter
  *  `node_modules` / `.config`. */
-export const TREE_NOISE = new Set([
+const TREE_NOISE = new Set([
   "node_modules",
   ".git",
   "out",
@@ -617,7 +617,7 @@ const VISIBLE_DOTFILES = new Set([
  *  shows it over SFTP would be two products); `"all"` is for surfaces that must
  *  reach everything — the directory picker and the mention index. The module's
  *  default is `"all"`; the tree call sites pass `"tree"`. */
-export type ListFilter = "tree" | "all";
+type ListFilter = "tree" | "all";
 
 /** Every filter a caller may have cached for one directory. */
 const FILTERS: readonly ListFilter[] = ["tree", "all"];

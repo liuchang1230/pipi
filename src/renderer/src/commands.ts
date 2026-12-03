@@ -39,7 +39,7 @@ const CACHE_TTL_MS = 60_000;
  *  tab, and the app's own log shows 10-12s routinely with 20.9s / 21.5s /
  *  89.3s outliers — hence a deliberately generous 20s. Exported so the other
  *  `get_commands` call sites stop inventing their own (shorter) budgets. */
-export const GET_COMMANDS_TIMEOUT_MS = 20_000;
+const GET_COMMANDS_TIMEOUT_MS = 20_000;
 const inflight = new Map<string, Promise<CommandsResult>>();
 
 // Mirrored from pi dist/core/slash-commands.js. RPC get_commands intentionally

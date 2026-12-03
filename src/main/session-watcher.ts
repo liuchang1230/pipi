@@ -62,7 +62,7 @@ const SEED_TAIL_BYTES = 64 * 1024;
 /** A single line longer than this is dropped (pathological) to bound memory. */
 const PARTIAL_MAX_BYTES = 8 * 1024 * 1024;
 
-export type FollowKind = "read" | "write";
+type FollowKind = "read" | "write";
 
 export interface FollowEvent {
   path: string;
@@ -71,7 +71,7 @@ export interface FollowEvent {
   seed?: boolean;
 }
 
-export interface FollowStatus {
+interface FollowStatus {
   ok: boolean;
   reason?: string;
 }

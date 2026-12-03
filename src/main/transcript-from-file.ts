@@ -76,7 +76,7 @@ export const TRANSCRIPT_TAIL_MAX_PAGES = 6;
  *  and it still shows the newest messages the chat is used to. Above this size the tail
  *  reader stops with what it framed: a 60 MB session must never go back to reading 60 MB
  *  because one line was awkward. */
-export const TRANSCRIPT_WINDOW_ESCALATE_MAX_BYTES = 16_000_000;
+const TRANSCRIPT_WINDOW_ESCALATE_MAX_BYTES = 16_000_000;
 
 export interface TranscriptWindow {
   /** Raw entries, oldest → newest (what the tip probe merges into). */
@@ -129,7 +129,7 @@ export interface TranscriptWindow {
   pages?: TailPageTrace[];
 }
 
-export interface TailPageTrace {
+interface TailPageTrace {
   /** 这一页带回来多少条目。 */
   entries: number;
   /** 这一页实际传输的字节数（`bytesRead`）。 */

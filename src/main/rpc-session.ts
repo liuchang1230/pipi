@@ -297,13 +297,13 @@ export const SEND_SILENCE_MS = 90000;
  * of the session. Must outlast every dialog the app can raise — the approval
  * gate's own 120s confirm timeout plus slack for the user to read it.
  */
-export const UI_DIALOG_MAX_WAIT_MS = 240000;
+const UI_DIALOG_MAX_WAIT_MS = 240000;
 
 /** Dialog methods that BLOCK pi until the client answers (rpc-mode's
  *  createDialogPromise). Fire-and-forget methods (notify, setStatus, setTitle,
  *  setWidget, set_editor_text) are deliberately absent: pi keeps working, so
  *  silence after one of those still means a dead pipe. */
-export const UI_REPLY_METHODS = new Set(["confirm", "select", "input", "editor"]);
+const UI_REPLY_METHODS = new Set(["confirm", "select", "input", "editor"]);
 
 /**
  * Round trip above which a response is worth a line at the DEFAULT log level.
@@ -1061,7 +1061,7 @@ function emitRemoteState(remote: RemoteOpts, status: "connected" | "failed" | "d
 }
 
 /** index.ts injects the renderer-forwarder for extension UI requests. */
-export let onUiRequest: UiRequestHandler | null = null;
+let onUiRequest: UiRequestHandler | null = null;
 export function setUiRequestHandler(handler: UiRequestHandler): void {
   onUiRequest = handler;
 }

@@ -66,7 +66,7 @@ function pushControl(tabId: string, control: ControlSignal): void {
 }
 
 /** 一条来自扩展的控制信号（目前只有「导航已被取消」，带它属于哪次请求）。 */
-export type ExtensionControl = ControlSignal;
+type ExtensionControl = ControlSignal;
 
 /**
  * 看一条到来的 UI 帧。返回 true 表示这是**面**的帧（已被这里消化，调用方不要

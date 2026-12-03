@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
 
 /** 「已复制」回执停留时长。 */
-export const COPIED_MS = 1500;
+const COPIED_MS = 1500;
 
 export function CopyButton({ getText, label = "复制", className }: { getText: () => string; label?: string; className?: string }) {
   const [state, setState] = useState<"idle" | "ok" | "err">("idle");

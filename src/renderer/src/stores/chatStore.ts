@@ -174,7 +174,7 @@ export interface ChatMessage {
   endedAt?: number;
 }
 
-export type TurnPhase =
+type TurnPhase =
   | "booting"
   | "ready"
   | "submitting"
@@ -201,7 +201,7 @@ export type TurnPhase =
   | "reconnecting"
   | "exited";
 
-export interface TurnStatus {
+interface TurnStatus {
   phase: TurnPhase;
   startedAt?: number;
   lastActivityAt?: number;
@@ -582,7 +582,7 @@ function rejectPrompt(tabId: string, errorText: string): void {
 const promptRefusals = new Map<string, { count: number; id: string; message: string; images: unknown }>();
 
 /** Is this refusal pi's "I am not idle yet" (retryable) rather than a real one? */
-export function isTransientPromptRefusal(message: string): boolean {
+function isTransientPromptRefusal(message: string): boolean {
   return /already processing|already in progress|compaction in progress|正在处理/i.test(message);
 }
 

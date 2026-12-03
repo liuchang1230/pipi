@@ -13,7 +13,7 @@
  * the operation it is measuring.
  */
 
-export interface InFlightOp {
+interface InFlightOp {
   name: string;
   startedAt: number;
 }

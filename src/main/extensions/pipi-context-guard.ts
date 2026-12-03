@@ -381,7 +381,7 @@ export function windowFromOverflowError(text: string): number | null {
  * 代价是**每个模型最多一次**超限失败 —— 这正是「第一次不设窗口、聊到上限、自动记录」那个
  * 直觉的正确形态。step 3（探端点 `/v1/models`）之后这一步会变得几乎免费。
  */
-export type WindowSource = "configured" | "observed-success" | "learned-upstream";
+type WindowSource = "configured" | "observed-success" | "learned-upstream";
 
 export interface WindowBelief {
 	window: number;
@@ -488,7 +488,7 @@ export interface EstimateBias {
 }
 
 /** 样本不足时不做校准 —— 判定因此与改动前逐值等价（见 shouldCompactContext）。 */
-export const BIAS_MIN_SAMPLES = 3;
+const BIAS_MIN_SAMPLES = 3;
 /**
  * 系数下限：**只是防呆，不是政策**。原来是 0.25，结果在用户的远程会话上成了天花板 ——
  * 真实比值低于 0.25（守卫估算比上游实报高 4 倍以上），学习被自己的地板挡住，

@@ -40,11 +40,11 @@ export function agentDir(): string {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
-export function themesDir(): string {
+function themesDir(): string {
   return join(agentDir(), "themes");
 }
 
-export function settingsPath(): string {
+function settingsPath(): string {
   return join(agentDir(), "settings.json");
 }
 

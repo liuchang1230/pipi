@@ -63,7 +63,7 @@ let sessionLabelProvider: SessionLabelProvider | null = null;
  * filesystem-backed session (local or inside a WSL distro) is resolved by
  * (cwd + distro); a remote session's label comes from the SFTP list instead.
  */
-export interface SessionLabelScope {
+interface SessionLabelScope {
   cwd: string;
   remote?: RemoteOpts;
   wsl?: WslOpts;
@@ -329,7 +329,7 @@ export function linkTabSession(id: string, sessionPath: string, title?: string |
  * project-local `@earendil-works/pi-coding-agent` package. conpty can be
  * finicky with batch shims, so we resolve the absolute executable path.
  */
-export interface ResolvedPiBin {
+interface ResolvedPiBin {
   file: string;
   args: string[];
 }
@@ -396,7 +396,7 @@ export interface GlobalPiInstallHandle {
   promise: Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
-export function globalPiPackageDir(): string {
+function globalPiPackageDir(): string {
   return join(npmGlobalDir(), "node_modules", "@earendil-works", "pi-coding-agent");
 }
 

@@ -45,7 +45,7 @@ export function getSubagentToolsSetting(): SubagentToolsSettings {
 }
 import { readJsonRecoverable, writeJsonAtomic } from "./json-store";
 
-export interface AutoFollowSettings {
+interface AutoFollowSettings {
   enabled: boolean;
   followReads: boolean;
 }

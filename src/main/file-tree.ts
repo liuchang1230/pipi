@@ -242,7 +242,7 @@ export function isBinaryBuffer(buf: Buffer): boolean {
   return nonText / sample.length > 0.3;
 }
 
-export async function pathInfo(rootDir: string, relPath: string) {
+async function pathInfo(rootDir: string, relPath: string) {
   const abs = resolveWithin(rootDir, relPath);
   const s = await stat(abs);
   return { isDirectory: s.isDirectory(), isFile: s.isFile() };

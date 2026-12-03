@@ -24,7 +24,7 @@ export const CAPABILITY_INVENTORY_VERSION = 1;
 export type CapabilityStatus = "ok" | "warn" | "fail" | "unknown";
 
 /** 报表上可以直接点的修复动作。其余只能给人话建议。 */
-export type CapabilityFix = "sync-packages" | "open-models" | "open-search";
+type CapabilityFix = "sync-packages" | "open-models" | "open-search";
 
 export interface CapabilityTool {
   name: string;
@@ -33,9 +33,9 @@ export interface CapabilityTool {
   source: string;
 }
 
-export type CapabilityCommandSource = "extension" | "prompt" | "skill";
+type CapabilityCommandSource = "extension" | "prompt" | "skill";
 
-export interface CapabilityCommand {
+interface CapabilityCommand {
   name: string;
   description?: string;
   source: CapabilityCommandSource | string;

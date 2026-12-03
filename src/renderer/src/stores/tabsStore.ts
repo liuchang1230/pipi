@@ -17,7 +17,7 @@ import type { TabInfo } from "./types";
  *
  *  只存根记录：pi 只报根记录（协议允许子记录，但没有程序在用），所以一个标签
  *  一个状态就够。`at` 用于「done/error 被看过就消掉」的判定与排序。 */
-export interface TabProgramStatus {
+interface TabProgramStatus {
   state: "idle" | "working" | "done" | "blocked" | "error";
   kind?: "permission" | "question" | "auth";
   progress?: number;
@@ -32,7 +32,7 @@ export interface TabProgramStatus {
  *  where the optimistic claim would otherwise stand indefinitely. */
 const ACTIVE_RECONCILE_MS = 2000;
 
-export interface ActiveTabPayload {
+interface ActiveTabPayload {
   id: string | null;
   cwd: string;
   isRemote?: boolean;

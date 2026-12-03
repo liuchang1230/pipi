@@ -43,7 +43,7 @@ export interface CachedTail {
 
 /** How many session files stay cached (LRU). Three covers "switch between two or three
  *  sessions and re-open their trees" without letting 60MB-session tails pile up. */
-export const TREE_CACHE_MAX_FILES = 3;
+const TREE_CACHE_MAX_FILES = 3;
 
 /** The delta replay (the bytes appended since capture) is bounded: a session that grew
  *  past this was busy for a long while — a full page read is the honest cost again. */

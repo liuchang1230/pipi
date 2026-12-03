@@ -26,7 +26,7 @@ import { getSettings, type ApprovalSettings } from "./settings";
 /** The configured policy, or "off" when settings cannot be read. Mirrors the
  *  extension's own fallback: a process we cannot describe is a process we must
  *  not interrogate. */
-export function getApprovalSettings(): ApprovalSettings {
+function getApprovalSettings(): ApprovalSettings {
   try {
     return getSettings().approval;
   } catch {

@@ -43,7 +43,7 @@ export interface BusyPolicy {
 
 export const DEFAULT_BUSY_POLICY: BusyPolicy = { enterMs: 250, exitMs: 150, consecutive: 2 };
 
-export interface LagReport {
+interface LagReport {
   sample: LagSample;
   busy: boolean;
   ops: InFlightOpSnapshot[];

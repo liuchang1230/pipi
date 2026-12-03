@@ -868,4 +868,4 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
   },
 }));
 
-export type { AutoFollowSettings };
+

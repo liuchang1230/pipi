@@ -57,7 +57,7 @@ export const PROBE_TIMEOUT_MS = 20_000;
 export const ALIGN_TIMEOUT_MS = 600_000;
 /** 探测结果（含失败）的缓存时长。失败也缓存是**今天的**行为：否则每次切标签
  *  都会重新发起一次 ssh 连接。 */
-export const PROBE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const PROBE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 export type PiErrorKind = "timeout" | "failed";
 /** 对齐的两步：安装与安装后的验证。失败发生在哪一步决定用户看到什么。 */

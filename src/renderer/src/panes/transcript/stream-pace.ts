@@ -47,11 +47,6 @@ export interface PaceState {
   at: number;
 }
 
-export function initialPace(fullLength: number, now: number): PaceState {
-  // 挂载时已经在流式中：从头开始吐。挂载时已完成（历史消息）由调用方直接给全长。
-  return { shown: 0, at: now };
-}
-
 /**
  * 推进一帧：返回下一状态（`shown` 只增不减，且不超过 `fullLength`）。
  *

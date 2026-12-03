@@ -12,9 +12,8 @@ import type { WebSearchStatus } from "./search-presets";
 import type { CapabilityReport } from "./capabilities";
 import type { PackageDrift } from "./package-drift";
 import type { EmployeeListItem, NewEmployee, EmployeePatch, EmployeeReportEntry, EmployeeRunFailurePayload } from "./employees";
+export type { TabSpawnOpts } from "./tab-spawn";
 import type { TabSpawnOpts } from "./tab-spawn";
-// 开页参数再导出（pty.ts 也再导出 RemoteOpts/WslOpts——两处出口同一份定义）。
-export type { RemoteOpts, TabSpawnOpts, WslOpts } from "./tab-spawn";
 
 
 export interface FileNode {
@@ -24,7 +23,7 @@ export interface FileNode {
   children?: FileNode[];
 }
 
-export interface ImagePreview {
+interface ImagePreview {
   mimeType: string;
   base64: string;
 }
@@ -100,7 +99,7 @@ export interface RemoteSessionListResult {
   };
 }
 
-export interface RemoteHistoryItem {
+interface RemoteHistoryItem {
   id: string;
   host: string;
   user: string;
@@ -111,7 +110,7 @@ export interface RemoteHistoryItem {
   updatedAt: number;
 }
 
-export interface ProjectListItem {
+interface ProjectListItem {
   id: string;
   type: "local" | "remote";
   name: string;
@@ -168,24 +167,24 @@ export type TargetRef =
   | string
   | { tabId?: string; remote?: RemoteTarget; wsl?: { distro: string; path?: string } };
 
-export interface AutoFollowEvent {
+interface AutoFollowEvent {
   path: string;
   kind: "read" | "write";
   /** Local tab that produced this event; absent for older main processes. */
   tabId?: string;
 }
 
-export interface AutoFollowStatus {
+interface AutoFollowStatus {
   ok: boolean;
   reason?: string;
 }
 
-export interface AutoFollowSettings {
+interface AutoFollowSettings {
   enabled: boolean;
   followReads: boolean;
 }
 
-export interface AppSettings {
+interface AppSettings {
   autoFollow: AutoFollowSettings;
   /** Delegated-subagent model (analyst / reviewer / scout). null/absent =
    *  the subagent follows the main session's model. */
@@ -202,7 +201,7 @@ export interface AppSettings {
   subagentTools?: SubagentToolsSettings;
 }
 
-export interface SubagentModelSettings {
+interface SubagentModelSettings {
   provider?: string;
   model: string;
 }

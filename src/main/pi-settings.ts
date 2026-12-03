@@ -63,7 +63,7 @@ export const SUBAGENT_ROLES = ["analyst", "reviewer", "scout"] as const;
 /** pi's own agent home. Mirrors theme-sync.agentDir(); kept local so this module
  *  does not pull in the pty/electron graph for its pure parts. `PI_CODING_AGENT_DIR`
  *  is pi's override for it. */
-export function agentHomeDir(): string {
+function agentHomeDir(): string {
   return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 }
 
@@ -81,7 +81,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * nothing does not rewrite the file (no mtime churn, no `.bak` per startup).
  * Never throws: callers run on the startup path.
  */
-export function updatePiSettings(
+function updatePiSettings(
   agentHome: string,
   mutate: (settings: Record<string, unknown>) => { settings: Record<string, unknown>; changed: boolean },
 ): boolean {
@@ -230,7 +230,7 @@ export function interactiveShellCommand(command: string): string {
  *  `defaultModel` / `agentOverrides` / `modelScope` 等，**不解析** `disabledFeatures`
  *  与 `scheduledRuns`（0.78.0 与 0.84.0 的 `src/extension/config.js` 都只读这个
  *  config.json）。旧版本写错文件的后果不是报错，而是「开关看着打开了、实际零效果」。 */
-export function subagentConfigPath(agentHome: string): string {
+function subagentConfigPath(agentHome: string): string {
   return join(agentHome, "extensions", "subagent", "config.json");
 }
 
@@ -259,7 +259,7 @@ const OWN_SUBAGENT_FEATURE_NAMES = ["panes", "schedules", "lane-metadata"] as co
 
 /** 只有「缺席」或「完全落在我们写过的集合里」才认为那个键是我们的。
  *  用户手写过别的组合（哪怕只是加了 `watchdog`）→ 一律不动。 */
-export function isOwnDisabledFeatures(value: unknown): boolean {
+function isOwnDisabledFeatures(value: unknown): boolean {
   if (!Array.isArray(value)) return false;
   return value.every((v) => typeof v === "string" && (OWN_SUBAGENT_FEATURE_NAMES as readonly string[]).includes(v));
 }
@@ -323,7 +323,7 @@ export function mergeSubagentToolSurface(
  * 旧版本把 `disabledFeatures` 写在 pi 的 settings.json（pi-subagents 从不读那里）。
  * 只删我们自己写过的那个键，其他 `subagents.*`（含模型 pin）原样保留；迁移是一次性的。
  */
-export function stripLegacySubagentDisabledFeatures(
+function stripLegacySubagentDisabledFeatures(
   settings: Record<string, unknown>,
 ): { settings: Record<string, unknown>; changed: boolean } {
   if (!isPlainObject(settings.subagents)) return { settings, changed: false };

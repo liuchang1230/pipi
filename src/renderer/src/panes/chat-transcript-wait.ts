@@ -26,7 +26,7 @@ import type { TaskPhase } from "../stores/tasksStore";
  * terminal state arrives from the request's own settle when it does give up.
  */
 export const HISTORY_TASK_STALL_MS = 15_000;
-export const HISTORY_TASK_FAIL_MS = 200_000;
+const HISTORY_TASK_FAIL_MS = 200_000;
 export const HISTORY_TASK_POLICY = { stallMs: HISTORY_TASK_STALL_MS, failMs: HISTORY_TASK_FAIL_MS };
 
 /** One label per tab: the task registry is global, the wait is per chat. */

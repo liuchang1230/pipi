@@ -27,7 +27,7 @@ function toBuffer(raw: string | Buffer | NodeJS.WritableStream): Buffer {
 }
 
 /** The real filesystem, addressed by native paths. */
-export function localChannel(): Channel {
+function localChannel(): Channel {
   return {
     async list(dir) {
       const items = await readdir(dir, { withFileTypes: true });
@@ -69,7 +69,7 @@ export function localChannel(): Channel {
   };
 }
 
-export function dialectForHost(): PathDialect {
+function dialectForHost(): PathDialect {
   return process.platform === "win32" ? "win" : "posix";
 }
 

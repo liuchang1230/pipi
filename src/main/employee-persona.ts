@@ -86,7 +86,7 @@ export function employeeAgentDirOverride(record: EmployeeRecord): string {
 }
 
 /** 本机员工的 agentDir（与存储层同布局；存储层不依赖本模块，无循环）。 */
-export function employeeLocalAgentDir(id: string): string {
+function employeeLocalAgentDir(id: string): string {
   return employeeAgentDir(id);
 }
 
@@ -197,7 +197,7 @@ export async function syncEmployeeHomeRemote(record: EmployeeRecord): Promise<Pe
 }
 
 /** 后台落位入口：按辖区分发，永不抛。本机同步完成；WSL/远程走 exec。 */
-export function syncEmployeeHome(record: EmployeeRecord): Promise<PersonaSyncResult> {
+function syncEmployeeHome(record: EmployeeRecord): Promise<PersonaSyncResult> {
   if (record.territory.kind === "local") {
     try {
       const { personaFile } = ensureLocalEmployeeHome(record);
@@ -212,9 +212,9 @@ export function syncEmployeeHome(record: EmployeeRecord): Promise<PersonaSyncRes
 
 /** 带期限的落位：WSL/远程典型 1–3s；到点不再挡 tab（供给在后台继续，
  *  人设/播种对**下一次**会话生效）。 */
-export const EMPLOYEE_HOME_SYNC_CAP_MS = 6_000;
+const EMPLOYEE_HOME_SYNC_CAP_MS = 6_000;
 
-export function syncEmployeeHomeWithCap(record: EmployeeRecord): Promise<PersonaSyncResult> {
+function syncEmployeeHomeWithCap(record: EmployeeRecord): Promise<PersonaSyncResult> {
   if (record.territory.kind === "local") return syncEmployeeHome(record);
   let timer: NodeJS.Timeout | undefined;
   const cap = new Promise<PersonaSyncResult>((resolve) => {
@@ -260,7 +260,7 @@ function verdictsFromFeedback(content: string | null): Map<string, EmployeeRepor
 }
 
 /** 本机员工的报告时间线（app 只读展示；员工自写）。 */
-export function listLocalEmployeeReports(agentDir: string): EmployeeReportEntry[] {
+function listLocalEmployeeReports(agentDir: string): EmployeeReportEntry[] {
   const reportsDir = join(agentDir, REPORTS_DIR);
   if (!existsSync(reportsDir)) return [];
   let feedback: string | null = null;
@@ -285,7 +285,7 @@ export function listLocalEmployeeReports(agentDir: string): EmployeeReportEntry[
 }
 
 /** 目标机脚本：列 reports/ + cat feedback.md，输出成 TSV（POSIX sh）。 */
-export function buildEmployeeReportsScript(baseAgentDir: string, employeeId: string): string {
+function buildEmployeeReportsScript(baseAgentDir: string, employeeId: string): string {
   const base = baseAgentDir.startsWith("~/" ) ? `$HOME/${baseAgentDir.slice(2)}` : baseAgentDir;
   return [
     "set -e",
@@ -303,7 +303,7 @@ export function buildEmployeeReportsScript(baseAgentDir: string, employeeId: str
   ].join("\n");
 }
 
-export interface RemoteReportsResult {
+interface RemoteReportsResult {
   reports: EmployeeReportEntry[];
   error?: string;
 }
@@ -317,7 +317,7 @@ export async function listEmployeeReports(record: EmployeeRecord): Promise<Emplo
 }
 
 /** 远程/WSL 员工的报告时间线：一条 exec（TSV 输出），永不抛。 */
-export async function listEmployeeReportsRemote(record: EmployeeRecord, agentDirOverride: string): Promise<EmployeeReportEntry[]> {
+async function listEmployeeReportsRemote(record: EmployeeRecord, agentDirOverride: string): Promise<EmployeeReportEntry[]> {
   const base = agentDirOverride.replace(/\/employees\/[^/]+$/, "");
   const script = buildEmployeeReportsScript(base, record.id);
   const run =
@@ -340,7 +340,7 @@ function remoteRunner(record: EmployeeRecord): (command: string, stdin: string) 
 }
 
 /** TSV → 时间线条目（解析与传输分离，可单测）。 */
-export function parseReportsTsv(stdout: string): EmployeeReportEntry[] {
+function parseReportsTsv(stdout: string): EmployeeReportEntry[] {
   const verdicts = new Map<string, EmployeeReportEntry["verdict"]>();
   const rows = new Map<string, { mtime: number }>();
   for (const line of stdout.split("\n")) {

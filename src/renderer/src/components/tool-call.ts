@@ -37,7 +37,7 @@ import { editsToDiff, isDiffish, parseEditArgs } from "./diff-utils";
 import { diffStat, summarizeParsedTool, type ToolSummary } from "./tool-summary";
 
 /** 一次调用对**一个文件**的改动。行数口径与 `diffStat` 同源，所以 chip 与卡片不会打架。 */
-export interface ToolChange {
+interface ToolChange {
   path: string;
   add: number;
   del: number;
@@ -46,7 +46,7 @@ export interface ToolChange {
 }
 
 /** 卡片展开「参数」时该画什么 —— 互斥的一具。 */
-export type ToolPreview =
+type ToolPreview =
   | { kind: "shell"; command: string; cwd?: string; timeout?: number }
   | { kind: "edit-diff"; diff: string }
   | { kind: "patch-diff"; diff: string }

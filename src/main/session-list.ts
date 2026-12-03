@@ -42,7 +42,7 @@ export function sessionDirFor(cwd: string, agentDir = join(homedir(), ".pi", "ag
   return join(agentDir, "sessions", encodeCwd(cwd));
 }
 
-export function decodeCwd(encoded: string): string | null {
+function decodeCwd(encoded: string): string | null {
   if (!encoded.startsWith("--") || !encoded.endsWith("--")) return null;
   const body = encoded.slice(2, -2);
   if (!body) return null;
@@ -250,7 +250,7 @@ export function parseSessionFile(filePath: string): SessionEntry | null {
 }
 
 /** List sessions for a cwd, most recent first. */
-export function listSessions(cwd: string, agentDir?: string): SessionEntry[] {
+function listSessions(cwd: string, agentDir?: string): SessionEntry[] {
   const dir = sessionDirFor(cwd, agentDir);
   if (!existsSync(dir)) return [];
   const entries: SessionEntry[] = [];
@@ -265,7 +265,7 @@ export function listSessions(cwd: string, agentDir?: string): SessionEntry[] {
 }
 
 /** The most recently modified session file for a cwd (the "active" one). */
-export function mostRecentSession(cwd: string, agentDir?: string): SessionEntry | null {
+function mostRecentSession(cwd: string, agentDir?: string): SessionEntry | null {
   const list = listSessions(cwd, agentDir);
   return list[0] ?? null;
 }

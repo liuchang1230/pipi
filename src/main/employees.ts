@@ -24,21 +24,13 @@ import {
   type EmployeePatch,
 } from "../shared/employees";
 
-export type {
-  EmployeeTerritory,
-  EmployeeSchedule,
-  EmployeeRecord,
-  EmployeeListItem,
-  NewEmployee,
-  EmployeePatch,
-} from "../shared/employees";
 
 function employeesFile(): string {
   return join(app.getPath("userData"), "employees.json");
 }
 
 /** 本机员工 agentDir 根：`<userData>/employees/<id>/`。 */
-export function employeeAgentDirRoot(): string {
+function employeeAgentDirRoot(): string {
   return join(app.getPath("userData"), "employees");
 }
 

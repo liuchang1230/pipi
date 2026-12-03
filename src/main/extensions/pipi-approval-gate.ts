@@ -42,7 +42,7 @@ export const MIN_TIMEOUT_MS = 10000;
 export const MAX_TIMEOUT_MS = 3600000;
 
 /** 弹窗标题，测试用它断言「真的问了」。 */
-export const CONFIRM_TITLE = "需要你确认";
+const CONFIRM_TITLE = "需要你确认";
 
 export type Policy = "off" | "destructive" | "all" | "readonly";
 
@@ -319,7 +319,7 @@ export function escapesProject(path: unknown, cwd: string): boolean {
 }
 
 /** 需要过门的工具。read / grep 只读，永远不问。 */
-export function isGateTarget(toolName: string): boolean {
+function isGateTarget(toolName: string): boolean {
   return toolName === "bash" || toolName === "write" || toolName === "edit";
 }
 
@@ -357,7 +357,7 @@ function truncate(text: string, max: number): string {
 }
 
 /** 需要用户核对的「原样材料」（渲染层排版成等宽、默认折叠）。 */
-export function dangerDetail(toolName: string, input: Record<string, unknown>): string {
+function dangerDetail(toolName: string, input: Record<string, unknown>): string {
   if (toolName === "bash") return truncate(String(input.command ?? ""), 2000);
   const parts: string[] = [String(input.path ?? "")];
   if (typeof input.content === "string") parts.push(truncate(input.content, 1500));

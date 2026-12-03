@@ -37,7 +37,7 @@ const AUTH_PHASE_SIGNALS = [
 ] as const;
 
 /** 密码认证所需的全部信息（与 `ssh-exec` 的 `SshTarget` 同形，多一个 password）。 */
-export interface Ssh2Target {
+interface Ssh2Target {
   host: string;
   user: string;
   /** 默认 22。 */

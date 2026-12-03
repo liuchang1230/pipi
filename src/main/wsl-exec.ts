@@ -18,7 +18,7 @@
 import { runCommand, type RunOptions, type RunResult } from "./runner";
 import { wslArgv } from "./wsl-shell";
 
-export interface WslTarget {
+interface WslTarget {
   distro: string;
 }
 
