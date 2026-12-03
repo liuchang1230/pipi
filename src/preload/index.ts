@@ -465,6 +465,14 @@ const api: AppApi = {
   wsl: {
     listDistros: (): Promise<Array<{ name: string; default: boolean; running: boolean; version: number }>> =>
       ipcRenderer.invoke("wsl:list-distros"),
+    /** Main-polled distro running state (5s `wsl.exe -l -v`): the sidebar's
+     *  WSL connection dot follows this, so externally started/stopped distros
+     *  update the dot without any tab being involved. */
+    onStatus: (callback: (ev: { distro: string; running: boolean }) => void): (() => void) => {
+      const handler = (_e: Electron.IpcRendererEvent, ev: { distro: string; running: boolean }) => callback(ev);
+      ipcRenderer.on("wsl:status", handler);
+      return () => ipcRenderer.removeListener("wsl:status", handler);
+    },
   },
 
   // --- Project directory picker ---

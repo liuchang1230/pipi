@@ -26,6 +26,7 @@ import { groupRemoteServers } from "../stores/remote-servers";
 import { EmployeesSection } from "./EmployeesSection";
 import { targetOfOrigin } from "../stores/remote-target";
 import { useRemoteStore } from "../stores/remoteStore";
+import { wslDotFor, useWslStore } from "../stores/wslStore";
 import { useTabsStore } from "../stores/tabsStore";
 import { useViewerStore } from "../stores/viewerStore";
 import { useUiStore } from "../stores/uiStore";
@@ -92,6 +93,10 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   const setRemoteSessions = useSessionsStore((s) => s.setRemoteSessions);
   const remoteHydration = useSessionsStore((s) => s.remoteHydration);
   const remoteConnectionStatus = useRemoteStore((s) => s.byKey);
+  // WSL dot inputs: main's running poll + renderer-side connect lifecycle.
+  const wslDistroRunning = useWslStore((s) => s.distroRunning);
+  const wslConnecting = useWslStore((s) => s.connecting);
+  const wslLastErrors = useWslStore((s) => s.lastError);
   const setRemoteHydration = useSessionsStore((s) => s.setRemoteHydration);
   const expandedProjects = useSessionsStore((s) => s.expandedProjects);
   const selectedSessions = useSessionsStore((s) => s.selectedSessions);
@@ -636,9 +641,9 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
             diagnostics: projectDiagnostics[p.id],
           };
         });
-      return { distro, tabId: wslTab?.id, connected: !!wslTab, projects: projs };
+      return { distro, tabId: wslTab?.id, connected: !!wslTab, dot: wslDotFor({ distro, hasTab: !!wslTab, distroRunning: wslDistroRunning[distro], connecting: !!wslConnecting[distro], lastError: wslLastErrors[distro] }), projects: projs };
     });
-  }, [tabs, projects, projectSessions, remoteSessions, projectErrors, projectDiagnostics]);
+  }, [tabs, projects, projectSessions, remoteSessions, projectErrors, projectDiagnostics, wslDistroRunning, wslConnecting, wslLastErrors]);
 
   // The session (if any) the active tab is linked to — drives the "current
   // session" highlight in the left sidebar when switching middle tabs.
@@ -1395,6 +1400,7 @@ const WslConnectionSection = memo(function WslConnectionSection({
               <span className="tree-chevron">{isOpen ? "▾" : "▸"}</span>
               <span className="project-icon"><Icon name="penguin" /></span>
               <span className="project-name">{conn.distro}</span>
+              <span className={`server-state-dot ${conn.dot.cls}`} title={conn.dot.label} role="img" aria-label={conn.dot.label} />
               {!conn.connected && <span className="wsl-connect-hint">连接</span>}
               <button
                 className="row-action"

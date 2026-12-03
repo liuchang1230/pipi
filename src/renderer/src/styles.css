@@ -726,6 +726,12 @@ body.is-row-resizing * { cursor: inherit; }
   margin-left: 2px;
   opacity: 0.8;
 }
+/* WSL distro dot: same readout as the remote servers' — green = distro
+ * running (with or without a tab), pulsing = connecting, red = last connect
+ * failed, hollow = stopped/unknown. Reuses .server-state-dot classes. */
+.wsl-connection .server-state-dot {
+  margin-left: 2px;
+}
 .remote-server-connection {
   margin-bottom: 6px;
 }
@@ -3596,6 +3602,33 @@ textarea:focus-visible,
 }
 .tree-dialog .tree-row.off-path:hover {
   opacity: 1;
+}
+/* --- 点选点亮（2026-12-02）--------------------------------------------
+   点哪一行，从根到它的整条分支就亮起来（图谱上白亮的线 + 实心节点，
+   computeTreeGraph 的 highlightId），其余分支压暗 —— 与强调色的「当前路径」
+   分层：白 = 你点的，accent = 会话所在的。放在 off-path 之后：一条行可能同时
+   命中两个类（点了非当前分支），sel-path 必须赢，否则亮的分支自己被压暗。 */
+.tree-dialog .tree-row.sel-path {
+  opacity: 1;
+}
+.tree-dialog .tree-row.sel-path .tree-entrytext {
+  color: var(--text);
+}
+.tree-dialog .tree-row.sel-dim {
+  opacity: 0.45;
+}
+.tree-dialog .tree-row.sel-dim:hover {
+  opacity: 1;
+}
+.tree-edge.sel {
+  stroke: color-mix(in srgb, var(--text) 90%, transparent);
+  stroke-width: 2;
+}
+/* 选中路径上的节点：实心亮色。当前节点保持强调色（active 优先）—— 行上已经有
+   accent 文字与「当前」徽标，节点跟着变白会打架。 */
+.tree-node.sel:not(.active) {
+  fill: var(--text);
+  stroke: var(--text);
 }
 /* The current node is the answer to the question — strongest treatment.
    `background-color`, not the shorthand: see the note on `.selected` above. */

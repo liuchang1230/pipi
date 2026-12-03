@@ -33,6 +33,7 @@ import { RemotePasswordDialog } from "./dialogs/RemotePasswordDialog";
 import { serverProfile, type RemoteProfileTarget, type TargetRef } from "./stores/remote-target";
 import { pickServerTerminalTab } from "./stores/remote-servers";
 import { useRemoteStore } from "./stores/remoteStore";
+import { useWslStore } from "./stores/wslStore";
 import { useTabsStore } from "./stores/tabsStore";
 import { useChatStore } from "./stores/chatStore";
 import { useSessionsStore } from "./stores/sessionsStore";
@@ -355,6 +356,9 @@ export default function App() {
     // Main-discovered connection state (SFTP breaker / probe). The dialog host
     // component above consumes it, so App itself stays subscription-free.
     const offRemoteStatus = window.api.remote.onStatus((ev) => useRemoteStore.getState().applyStatusEvent(ev));
+    // WSL distro running state (main polls wsl.exe -l -v): feeds the sidebar
+    // WSL dot so externally started/stopped distros stay truthful.
+    const offWslStatus = window.api.wsl.onStatus((ev) => useWslStore.getState().applyStatusEvent(ev));
     // A damaged config file is preserved (.corrupt-*) and writes to it are
     // refused, so the user must hear about it — otherwise "my projects are gone"
     // looks like the app losing data for no reason.
@@ -502,6 +506,7 @@ export default function App() {
       offTabs();
       offActive();
       offRemoteStatus();
+      offWslStatus();
       offBusy();
       offConfigCorrupt();
       offRunFailed();
@@ -691,12 +696,16 @@ export default function App() {
     }
     if (wslConnectingRef.current.has(distro)) return; // already connecting
     wslConnectingRef.current.add(distro);
+    useWslStore.getState().setConnecting(distro, true);
     try {
       await window.api.tab.create({ cwd: tabsState.cwd || ".", wsl: { distro } });
     } catch (e) {
-      useUiStore.getState().showToast(`WSL ${distro} 连接失败: ${e instanceof Error ? e.message : String(e)}`, "err");
+      const message = e instanceof Error ? e.message : String(e);
+      useWslStore.getState().recordFailure(distro, message);
+      useUiStore.getState().showToast(`WSL ${distro} 连接失败: ${message}`, "err");
     } finally {
       wslConnectingRef.current.delete(distro);
+      useWslStore.getState().setConnecting(distro, false);
     }
   }, []);
 

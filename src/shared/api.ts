@@ -434,6 +434,7 @@ export interface AppApi {
       };
       wsl: {
         listDistros: () => Promise<Array<{ name: string; default: boolean; running: boolean; version: number }>>;
+        onStatus: (callback: (ev: { distro: string; running: boolean }) => void) => () => void;
       };
       selectDir: () => Promise<string | null>;
     }

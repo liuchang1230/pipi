@@ -136,6 +136,9 @@ export interface WslConnectionGroup {
   distro: string;
   tabId?: string;
   connected: boolean;
+  /** Sidebar dot readout (server-state-dot class + tooltip): mirrors the
+   *  remote servers' dot — connected/connecting/connected-running/disconnected/failed. */
+  dot: { cls: string; label: string };
   projects: ProjectGroup[];
 }
 

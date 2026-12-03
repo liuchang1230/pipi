@@ -308,6 +308,7 @@ function installWorkbenchMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 let remotePollTimer: NodeJS.Timeout | null = null;
+let wslStatusTimer: NodeJS.Timeout | null = null;
 /** App-bundled extension files re-shipped at startup; drained by the renderer via update:extensions-synced. */
 let pendingExtensionSync: string[] = [];
 
@@ -791,6 +792,50 @@ function emitRemoteStatus(
     error: extra?.error,
     profile: { host: remote.host, user: remote.user, port: remote.port ?? 22, agentDir: remote.agentDir },
   });
+}
+
+/** Push a WSL distro's running state to the renderer (sidebar dot). Same
+ *  family as emitRemoteStatus: whoever discovers the truth pushes it, so the
+ *  dot is correct regardless of which entry path changed the state. */
+function emitWslStatus(distro: string, running: boolean): void {
+  mainWindow?.webContents.send("wsl:status", { distro, running });
+}
+
+/** Poll `wsl.exe -l -v` every 5s and emit wsl:status when a distro's running
+ *  state changes. Single-flight: a slow poll (cold wsl service) must not pile
+ *  up. Emits for ALL installed distros — the renderer keeps a per-distro map,
+ *  and rows that don't exist yet simply don't subscribe to anything. */
+function startWslStatusPoll(): void {
+  if (process.platform !== "win32") return;
+  let lastRunning = new Map<string, boolean>();
+  let inFlight = false;
+  const tick = async (): Promise<void> => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const distros = await listWslDistros();
+      const next = new Map<string, boolean>();
+      let changed = false;
+      for (const d of distros) {
+        next.set(d.name, d.running);
+        if (lastRunning.get(d.name) !== d.running) changed = true;
+      }
+      // A distro disappearing from the list (uninstalled) counts as stopped.
+      if (distros.length !== lastRunning.size) changed = true;
+      lastRunning = next;
+      if (!changed) return;
+      for (const [name, running] of next) emitWslStatus(name, running);
+    } catch {
+      // wsl.exe missing or failing: report every known distro as stopped.
+      if (lastRunning.size === 0) return;
+      for (const [name] of lastRunning) emitWslStatus(name, false);
+      lastRunning = new Map();
+    } finally {
+      inFlight = false;
+    }
+  };
+  void tick();
+  wslStatusTimer = setInterval(() => void tick(), 5000);
 }
 
 /** Default private keys for key-auth servers (best effort, in preference
@@ -4802,6 +4847,15 @@ ${tail.toString("utf8")}`;
     void refreshActiveRemoteTabTitles();
   }, 4000);
 
+  // WSL distro status poll: the sidebar's WSL connection dot shows whether a
+  // distro is RUNNING (not just "has a tab"), so the app must learn about
+  // externally-started/stopped distros too. Cheap `wsl.exe -l -v` every 5s;
+  // emits wsl:status only when the running set actually changes (renderer
+  // store diffs per distro anyway, but skipping identical payloads avoids
+  // churning React subscriptions for no visual change). Skipped on non-Windows
+  // (findWslBin → wsl.exe absent → listWslDistros returns [] every tick).
+  startWslStatusPoll();
+
   // --- ConPTY freeze self-healing ------------------------------------------
   // Windows conhost's pipe can stall after a LONG lock/sleep (output freezes,
   // input is swallowed — known OS bug). The renderer-side watchdog in pty.ts
@@ -4931,6 +4985,7 @@ app.on("window-all-closed", async () => {
   flushLog();
   lagMonitor?.stop();
   if (remotePollTimer) clearInterval(remotePollTimer);
+  if (wslStatusTimer) clearInterval(wslStatusTimer);
   stopSessionsPoll();
   closeAllTabs();
   closeAllRpcSessions();
@@ -4945,6 +5000,7 @@ app.on("before-quit", async () => {
   flushLog();
   lagMonitor?.stop();
   if (remotePollTimer) clearInterval(remotePollTimer);
+  if (wslStatusTimer) clearInterval(wslStatusTimer);
   stopSessionsPoll();
   closeAllTabs();
   closeAllRpcSessions();
