@@ -30,10 +30,16 @@ function rowsOf(specs: NodeSpec[], activeId?: string, currentId?: string): TreeF
   return rows;
 }
 
-const graphFor = (specs: NodeSpec[], shown?: string[], activeId?: string, currentId?: string) => {
+const graphFor = (
+  specs: NodeSpec[],
+  shown?: string[],
+  activeId?: string,
+  currentId?: string,
+  highlightId?: string | null,
+) => {
   const rows = rowsOf(specs, activeId, currentId);
   const shownSet = new Set(shown ?? specs.map((s) => s.id));
-  const graph = computeTreeGraph(rows, shownSet);
+  const graph = computeTreeGraph(rows, shownSet, highlightId);
   return { rows, graph, g: (id: string) => graph.get(id)! };
 };
 
@@ -156,5 +162,105 @@ describe("computeTreeGraph", () => {
 
   it("returns an empty map when nothing is shown", () => {
     expect(computeTreeGraph(rowsOf([{ id: "a", parentId: null }]), new Set()).size).toBe(0);
+  });
+});
+
+describe("computeTreeGraph 点选点亮（highlightId）", () => {
+  it("linear chain: every row from root to the clicked one lights up", () => {
+    const { g } = graphFor([
+      { id: "a", parentId: null },
+      { id: "b", parentId: "a" },
+      { id: "c", parentId: "b" },
+    ], undefined, "c", "c", "b");
+    expect(g("a")).toMatchObject({ selPath: true, selIncoming: false, selOutgoing: true });
+    expect(g("b")).toMatchObject({ selPath: true, selIncoming: true, selOutgoing: false });
+    // c 在选中行之下：不是路径的一部分，不亮。
+    expect(g("c")).toMatchObject({ selPath: false, selIncoming: false, selOutgoing: false });
+    expect(g("c").selThrough).toEqual([]);
+    expect(g("c").selStarted).toEqual([]);
+  });
+
+  it("fork: the clicked sibling's lane lights through intermediates, not the first child's own line", () => {
+    // r → a（首子，留在 0 号道）、b（分叉到 1 号道）。点 b：
+    const { g } = graphFor([
+      { id: "r", parentId: null },
+      { id: "a", parentId: "r" },
+      { id: "b", parentId: "r" },
+    ], undefined, "a", "a", "b");
+    // 根行：路径从它的节点拐下去（肘形）——不是竖线直下（直下是 a 的线）。
+    expect(g("r")).toMatchObject({ selPath: true, selOutgoing: false });
+    expect(g("r").selStarted).toEqual([1]);
+    // a 不是路径，但通往 b 的泳道从 r 出发、要穿过 a 的行。
+    expect(g("a")).toMatchObject({ selPath: false });
+    expect(g("a").selThrough).toEqual([1]);
+    expect(g("a").selStarted).toEqual([]);
+    expect(g("a").selIncoming).toBe(false);
+    expect(g("b")).toMatchObject({ selPath: true, selIncoming: true, selOutgoing: false });
+  });
+
+  it("first child on the parent lane: the sibling row's same-lane line does NOT light", () => {
+    // 点首子 a：它的路径走 0 号道竖线；兄弟 b 不许被误亮（共享父道 ≠ 共享路径）。
+    const { g } = graphFor([
+      { id: "r", parentId: null },
+      { id: "a", parentId: "r" },
+      { id: "b", parentId: "r" },
+    ], undefined, "a", "a", "a");
+    expect(g("r")).toMatchObject({ selPath: true, selOutgoing: true });
+    expect(g("r").selStarted).toEqual([]);
+    expect(g("a")).toMatchObject({ selPath: true, selIncoming: true });
+    expect(g("b")).toMatchObject({ selPath: false, selIncoming: false, selOutgoing: false });
+    expect(g("b").selThrough).toEqual([]);
+    expect(g("b").selStarted).toEqual([]);
+  });
+
+  it("lane reuse across roots: another root on the same lane never lights", () => {
+    // r1→a→a1 与 r2→b 复用同一条显示泳道；点 a 不许把 r2/b 的线也点亮。
+    const { g } = graphFor([
+      { id: "r1", parentId: null },
+      { id: "a", parentId: "r1" },
+      { id: "a1", parentId: "a" },
+      { id: "r2", parentId: null },
+      { id: "b", parentId: "r2" },
+    ], undefined, "a1", "a1", "a");
+    expect(g("r2")).toMatchObject({ selPath: false, selIncoming: false, selOutgoing: false });
+    expect(g("b")).toMatchObject({ selPath: false, selIncoming: false, selOutgoing: false });
+    expect(g("r2").selThrough).toEqual([]);
+    expect(g("b").selThrough).toEqual([]);
+  });
+
+  it("highlight outside the visible rows: nothing lights up", () => {
+    const { g } = graphFor([
+      { id: "r", parentId: null },
+      { id: "a", parentId: "r" },
+    ], undefined, "a", "a", "ghost");
+    expect(g("r").selPath).toBe(false);
+    expect(g("a").selPath).toBe(false);
+  });
+
+  it("highlight null: same as no highlight (initial auto-selection)", () => {
+    const { g } = graphFor([
+      { id: "r", parentId: null },
+      { id: "a", parentId: "r" },
+    ], undefined, "a", "a", null);
+    expect(g("r").selPath).toBe(false);
+    expect(g("a").selPath).toBe(false);
+  });
+
+  it("deep chain through a fork point lights the vertical line, and the sibling lane does not carry sel marks", () => {
+    // r → a → a1；r → b。点 a1：路径是 r→a→a1（都在 0 号道）；b 的泳道 1
+    // 从 r 出发、穿过 a/a1 的行，但那条线不是路径，不亮。
+    const { g } = graphFor([
+      { id: "r", parentId: null },
+      { id: "a", parentId: "r" },
+      { id: "a1", parentId: "a" },
+      { id: "b", parentId: "r" },
+    ], undefined, "a1", "a1", "a1");
+    expect(g("r")).toMatchObject({ selPath: true, selOutgoing: true });
+    expect(g("r").selStarted).toEqual([]); // 直下是 a（同道），不是肘形
+    expect(g("a")).toMatchObject({ selPath: true, selIncoming: true, selOutgoing: true });
+    expect(g("a1")).toMatchObject({ selPath: true, selIncoming: true, selOutgoing: false });
+    expect(g("b")).toMatchObject({ selPath: false, selIncoming: false, selOutgoing: false });
+    expect(g("b").selThrough).toEqual([]);
+    expect(g("b").selStarted).toEqual([]);
   });
 });

@@ -11,8 +11,8 @@
  *    连续的线，不需要额外的缩进列；
  *  - 泳道会在一条分支结束后被复用（同 git log），宽度不会随会话变长而膨胀。
  *
- * 纯函数、无 DOM：输入是 `flattenTree` 的 preorder 行 + 可见 id 集合，输出
- * 行 id → 该行要画的线段。窗口化/滚动/选中都不影响几何。
+ * 纯函数、无 DOM：输入是 `flattenTree` 的 preorder 行 + 可见 id 集合（+ 可选的
+ * 「点选点亮」行 id），输出行 id → 该行要画的线段。窗口化/滚动/选中都不影响几何。
  */
 import type { TreeFlatRow } from "./tree-layout";
 
@@ -38,6 +38,16 @@ export interface TreeGraphRow {
   active: boolean;
   /** 本行需要多宽（泳道数）。 */
   width: number;
+  /** 本行在「选中路径」上（选中的行沿可见祖先链到根，含它自己）。 */
+  selPath: boolean;
+  /** 选中泳道在本行之上的线段（本行泳道就是选中泳道时才有）。 */
+  selIncoming: boolean;
+  /** 选中泳道在本行之下的线段（本行泳道就是选中泳道时才有）。 */
+  selOutgoing: boolean;
+  /** 从本行节点拐下去、通向选中行的分叉曲线（肘形）。 */
+  selStarted: number[];
+  /** 从上方穿过本行、通向选中行的选中泳道竖线。 */
+  selThrough: number[];
 }
 
 interface Interval {
@@ -55,13 +65,26 @@ const EMPTY: TreeGraphRow = {
   childCount: 0,
   active: false,
   width: 1,
+  selPath: false,
+  selIncoming: false,
+  selOutgoing: false,
+  selStarted: [],
+  selThrough: [],
 };
 
 /**
  * @param all   `flattenTree` 的完整 preorder 行（未过滤）。
  * @param shown 实际要渲染的 id（可见 + 折叠后）；其它行不占泳道，但仍是祖先链的一部分。
+ * @param highlightId 「点选点亮」的行（用户点中的那条）：从根到它的整条分支的线与
+ *   节点按「选中」样式亮起（`selPath`/`selIncoming`/`selOutgoing`/`selStarted`/
+ *   `selThrough`），其余分支不亮 —— 渲染层据此画白亮线、压暗非选中分支。
+ *   `null`/`undefined`/不在可见行里 = 什么都不亮（初始自动选中不算「点」）。
  */
-export function computeTreeGraph(all: readonly TreeFlatRow[], shown: ReadonlySet<string>): Map<string, TreeGraphRow> {
+export function computeTreeGraph(
+  all: readonly TreeFlatRow[],
+  shown: ReadonlySet<string>,
+  highlightId?: string | null,
+): Map<string, TreeGraphRow> {
   const out = new Map<string, TreeGraphRow>();
   if (shown.size === 0) return out;
 
@@ -165,6 +188,32 @@ export function computeTreeGraph(all: readonly TreeFlatRow[], shown: ReadonlySet
     return onPath ? displayOf.get(logicalOf.get(onPath.node.entry.id)!)! : undefined;
   })();
 
+  // 「选中路径」（点选点亮）：用户点中的行沿可见祖先链到根 —— 点哪条分支，整条
+  // 分支的线与节点亮起。有界：环形的 parentId 链不允许无限走（同
+  // nearestVisibleAncestor 的约束）。
+  const selId = highlightId != null && index.has(highlightId) ? highlightId : null;
+  const selAncestors = new Set<string>();
+  if (selId !== null) {
+    let cur: string | null = selId;
+    for (let guard = 0; cur !== null && guard <= rows.length; guard += 1) {
+      selAncestors.add(cur);
+      cur = parentOf.get(cur) ?? null;
+    }
+  }
+  const selLane = selId !== null ? displayOf.get(logicalOf.get(selId)!) : undefined;
+  // 链上行 → 它在链上的直接子行（路径从父行节点怎么继续：同泳道＝下段竖线，
+  // 跨泳道＝从父行节点拐下去的肘形曲线）。终点 selId 也在内 —— 否则最后一跳
+  // （父行→选中行）不亮。
+  const chainChildren = new Map<string, string[]>();
+  for (const cid of selAncestors) {
+    const p = parentOf.get(cid) ?? null;
+    if (p !== null && selAncestors.has(p)) {
+      const list = chainChildren.get(p) ?? [];
+      list.push(cid);
+      chainChildren.set(p, list);
+    }
+  }
+
   rows.forEach((row, i) => {
     const id = row.node.entry.id;
     const ownLogical = logicalOf.get(id)!;
@@ -177,6 +226,31 @@ export function computeTreeGraph(all: readonly TreeFlatRow[], shown: ReadonlySet
       .filter((it) => it.display !== lane && !started.includes(it.display) && it.start <= i && it.end >= i)
       .map((it) => it.display))];
     const width = Math.max(lane, ...through, ...started) + 1;
+    // 选中路径（点选点亮）的线段。只在链上行亮自己的线：链行的上段（朝最近的
+    // 可见祖先）属于路径；路径继续到下一个链行时，同泳道亮下段竖线、跨泳道亮
+    // 肘形分叉曲线。不在链上的行只在选中泳道穿过/从本行出发时亮那一根线 ——
+    // 特别注意：与选中行同泳道的兄弟行（首子继承父道）不在链上，它的线不亮，
+    // 否则兄弟分支会被误亮成路径。
+    const isChain = selAncestors.has(id);
+    const selStarted: number[] = [];
+    const selThrough: number[] = [];
+    let selIncoming = false;
+    let selOutgoing = false;
+    if (selLane !== undefined && isChain) {
+      const p = parentOf.get(id);
+      selIncoming = p != null && selAncestors.has(p);
+      for (const childId of chainChildren.get(id) ?? []) {
+        const childLane = displayOf.get(logicalOf.get(childId)!);
+        if (childLane === undefined) continue;
+        if (childLane === lane) selOutgoing = true;
+        else selStarted.push(childLane);
+      }
+    } else if (selLane !== undefined && selLane !== lane) {
+      const seg = intervals.find((it) => it.display === selLane && it.start <= i && it.end >= i);
+      // 选中泳道的起点行是链上的分叉父行（肘形已由链行自己画）；非链行只可能
+      // 被它穿过。
+      if (seg && seg.start !== i) selThrough.push(selLane);
+    }
     out.set(id, {
       lane,
       through,
@@ -186,13 +260,18 @@ export function computeTreeGraph(all: readonly TreeFlatRow[], shown: ReadonlySet
       childCount: (children.get(id) ?? []).length,
       active,
       width,
+      selPath: isChain,
+      selIncoming,
+      selOutgoing,
+      selStarted,
+      selThrough,
     });
   });
 
   return out;
 }
 
-/** 图谱行的缺省值（找不到时的安全回退：一条泳道、无连线）。 */
+/** 图谱行的缺省值（找不到时的安全回退：一条泳道、无连线、无选中路径）。 */
 export function emptyGraphRow(): TreeGraphRow {
-  return { ...EMPTY, through: [], started: [] };
+  return { ...EMPTY, through: [], started: [], selStarted: [], selThrough: [] };
 }

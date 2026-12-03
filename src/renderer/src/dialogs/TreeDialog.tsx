@@ -295,7 +295,30 @@ const TreeGraph = memo(function TreeGraph({ graph, width, rowHeight }: { graph: 
         {graph.outgoing && (
           <line className={`tree-edge${graph.active ? " active" : ""}`} x1={x} y1={mid} x2={x} y2={rowHeight} />
         )}
-        <circle className={`tree-node${graph.active ? " active" : ""}`} cx={x} cy={mid} r={graph.active ? 4 : 3.5} />
+        {/* 选中路径的线（点选点亮）叠在底线上层：白亮 = 你点的这条分支。 */}
+        {graph.selThrough.map((lane) => (
+          <line key={`st${lane}`} className="tree-edge sel" x1={laneX(lane)} y1={0} x2={laneX(lane)} y2={rowHeight} />
+        ))}
+        {graph.selStarted.map((lane) => {
+          const tx = laneX(lane);
+          const r = Math.min(5, Math.abs(tx - x) / 2);
+          const dir = tx > x ? 1 : -1;
+          return (
+            <path
+              key={`ss${lane}`}
+              className="tree-edge sel"
+              d={`M ${x} ${mid} H ${tx - dir * r} Q ${tx} ${mid} ${tx} ${mid + r} V ${rowHeight}`}
+            />
+          );
+        })}
+        {graph.selIncoming && <line className="tree-edge sel" x1={x} y1={0} x2={x} y2={mid} />}
+        {graph.selOutgoing && <line className="tree-edge sel" x1={x} y1={mid} x2={x} y2={rowHeight} />}
+        <circle
+          className={`tree-node${graph.active ? " active" : ""}${graph.selPath ? " sel" : ""}`}
+          cx={x}
+          cy={mid}
+          r={graph.active ? 4 : 3.5}
+        />
       </svg>
     </span>
   );
@@ -322,6 +345,7 @@ const TreeRow = memo(function TreeRow({
   folded,
   leafId,
   editPoint,
+  dimmed,
   onSelect,
   onToggleFold,
   onShowTools,
@@ -335,6 +359,8 @@ const TreeRow = memo(function TreeRow({
   folded: Set<string>;
   leafId: string | null;
   editPoint: { path?: string } | undefined;
+  /** 点选点亮激活时，本行不在选中路径上（当前行除外）→ 压暗。 */
+  dimmed: boolean;
   onSelect: (id: string) => void;
   onToggleFold: (id: string) => void;
   onShowTools: () => void;
@@ -359,7 +385,7 @@ const TreeRow = memo(function TreeRow({
       data-lane={graph.lane}
       data-indent={row.indent}
       data-selected={isSelected ? "1" : undefined}
-      className={`tree-row${isSelected ? " selected" : ""}${row.onActivePath ? " on-active-path" : ""}${row.isCurrent ? " current" : ""}${leafId && !row.onActivePath ? " off-path" : ""}`}
+      className={`tree-row${isSelected ? " selected" : ""}${row.onActivePath ? " on-active-path" : ""}${row.isCurrent ? " current" : ""}${leafId && !row.onActivePath ? " off-path" : ""}${graph.selPath ? " sel-path" : ""}${dimmed ? " sel-dim" : ""}`}
       onClick={() => onSelect(e.id)}
       onDoubleClick={() => canFold && onToggleFold(e.id)}
       title={d.text || e.id}
@@ -422,6 +448,10 @@ export function TreeDialog({
   const overlayDismiss = useOverlayDismiss(onClose);
   const [leafId, setLeafId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // 点选点亮：用户点中的那一行（不是自动选中的叶）。从根到它的整条分支在图谱上
+  // 白亮，其余分支压暗（computeTreeGraph 的 highlightId）。自动选中/键盘移动
+  // 不点亮 —— 只有真正的点击算「我要看这条」。
+  const [highlightId, setHighlightId] = useState<string | null>(null);
   const [folded, setFolded] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<TreeFilterMode>("default");
@@ -875,11 +905,15 @@ export function TreeDialog({
   }, [flat, visible, folds]);
 
   // 泳道几何：基于**实际渲染**的行（过滤 + 折叠之后）。Keyed by id；折叠掉的分支
-  // 不再占道，展开后重新计算。纯函数，见 shared/tree-graph.ts。
+  // 不再占道，展开后重新计算。纯函数，见 shared/tree-graph.ts。第三参 = 点选点亮
+  // 的行：只有它真的可见才传（被过滤/折叠掉就什么都不亮，也不压暗）。
   const graphById = useMemo(
-    () => computeTreeGraph(flat, new Set(filtered.map((f) => f.node.entry.id))),
-    [flat, filtered],
+    () => computeTreeGraph(flat, new Set(filtered.map((f) => f.node.entry.id)), highlightId),
+    [flat, filtered, highlightId],
   );
+  // 高亮是否生效：点中的行真的在可见行里（computeTreeGraph 只给可见行登记
+  // selPath）。不生效时不压暗任何行 —— 亮的不会是半条不存在的分支。
+  const highlightVisible = highlightId != null && (graphById.get(highlightId)?.selPath ?? false);
   // 泳道列宽 = 这一屏最宽的一行。所有行共用它，文字列才不会随分支深度左右跳
   // （旧设计为「缩进列共享一个宽度」正是同一个理由）。
   const graphWidth = useMemo(
@@ -941,6 +975,8 @@ export function TreeDialog({
    *  re-render all ~80 rows on every scroll event. */
   const selectRow = useCallback((id: string) => {
     setSelectedId(id);
+    // 点选点亮：这一次点击就是「亮这条分支」的指令。同行再点不重复计算。
+    setHighlightId((h) => (h === id ? h : id));
     // 等待中的选择**不清掉**「正在导航」那一相：那次等待还在跑，栏里要还能看到它和
     // 「不再等待」。其它相（选摘要 / 写提示词）一选行就作废（那是上一个目标的问答）。
     setNavPhase((p) => (p === "navigating" ? "navigating" : "idle"));
@@ -1843,6 +1879,7 @@ export function TreeDialog({
                         folded={folded}
                         leafId={leafId}
                         editPoint={cp}
+                        dimmed={highlightVisible && !f.isCurrent && !(graphById.get(e.id)?.selPath ?? false)}
                         onSelect={selectRow}
                         onToggleFold={toggleFold}
                         onShowTools={showTools}
