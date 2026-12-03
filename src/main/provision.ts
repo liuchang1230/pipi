@@ -3,9 +3,9 @@
  *
  * 为什么（2026-10-20，架构评审候选 #5）：这三条通道的铺装代码分别写在
  * `index.ts` 的三段里（密码 SFTP :1485、免密 ssh :864、WSL :1617），各自带自己的
- * 门（主题 TTL、扩展 digest、搜索配置 digest、官方包「本会话已 ensure」、用户包镜像
+ * 门（主题 TTL、扩展 digest、搜索配置 digest、精选包「本会话已 ensure」、用户包镜像
  * 开关），于是**哪条通道铺什么**只存在于读过那三段的人的脑子里。历史上已经因此
- * 漏过两次：官方包在密码服务器上「静默缺席」（注释记在 :1579-1586），用户包镜像
+ * 漏过两次：精选包在密码服务器上「静默缺席」（注释记在 :1579-1586），用户包镜像
  * 在 WSL 上从来没有接过（这次补上，见 ADR 0030）。
  *
  * 这里只做**决策**，不做传输：`provisionPlan(ctx)` 回答「对这台机器、这条通道，
@@ -20,7 +20,7 @@ export const PROVISION_CONTENTS = [
   "extensions",
   "skills",
   "webSearch",
-  "officialPackages",
+  "curatedPackages",
   "userPackages",
 ] as const;
 
@@ -74,9 +74,9 @@ export function provisionPlan(ctx: ProvisionContext): ProvisionStep[] {
       case "skills":
       case "webSearch":
         return standDownFiles ? skip(content, SKIP_AGENT_DIR) : run(content);
-      case "officialPackages":
-        // 三条通道都铺，但**机制不同**：密码/WSL 走一次 exec（`installOfficialPackagesViaExec`），
-        // 免密走铺装脚本里的 trailer（`buildOfficialPackagesClause`）。这是传输细节，
+      case "curatedPackages":
+        // 三条通道都铺，但**机制不同**：密码/WSL 走一次 exec（`installCuratedPackagesViaExec`），
+        // 免密走铺装脚本里的 trailer（`buildCuratedPackagesClause`）。这是传输细节，
         // 不属于这张表 —— 表只回答「铺不铺」。
         return run(content);
       case "userPackages":

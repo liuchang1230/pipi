@@ -4,7 +4,7 @@
 // call carrying both briefs as `tasks`, and `grilling` names `scout`. Those are
 // sub-agent runtimes, and after ADR 0013 the app no longer ships one: the
 // hand-written delegation extension (extensions/delegation/*.ts, ADR 0005) is
-// retired and replaced by the official `pi-subagents` package, which the app
+// retired and replaced by the curated `pi-subagents` package, which the app
 // ENSURES in every agent home it provisions (pi-settings.ts).
 //
 // So the halves the app still owns are: the three agent BRIEFS
@@ -23,7 +23,7 @@
 import { describe, expect, it } from "vitest";
 import { SHIPPED_SKILL_FILES } from "../skill-sync";
 import { SHIPPED_AGENT_FILES, SHIPPED_EXTENSION_FILES, SHIPPED_GLOBAL_FILES } from "../extension-sync";
-import { OFFICIAL_AGENT_PACKAGES, buildOfficialPackagesClause } from "../pi-settings";
+import { CURATED_AGENT_PACKAGES, buildCuratedPackagesClause } from "../pi-settings";
 
 const shipped = (files: { relPath: string; content: string }[], relPath: string): string => {
   const file = files.find((f) => f.relPath === relPath);
@@ -39,10 +39,10 @@ const SUBAGENT_NAMES = ["reviewer", "scout", "analyst"];
 
 describe("the shipped text and the shipped mechanism agree", () => {
   it("a shipped skill only names sub-agents the app can actually run", () => {
-    // After ADR 0013 the app does not ship the sub-agent TOOLS (the official
+    // After ADR 0013 the app does not ship the sub-agent TOOLS (the curated
     // `pi-subagents` package is ensured instead) and ships only the brief that has
     // no upstream counterpart (`analyst`). What a shipped skill may name is
-    // therefore: a role the official package provides, or the analyst brief we
+    // therefore: a role the curated package provides, or the analyst brief we
     // ship — and it must keep its "what if there is no tool" wording (next test).
     const shippedBriefs = new Set(SHIPPED_AGENT_FILES.map((f) => f.relPath.replace(/\.md$/, "")));
     const packageRoles = new Set(["reviewer", "scout", "analyst"]);
@@ -51,7 +51,7 @@ describe("the shipped text and the shipped mechanism agree", () => {
       for (const tool of SUBAGENT_NAMES) {
         if (!new RegExp(`\\b${tool}\\b`).test(file.content)) continue;
         if (!shippedBriefs.has(tool) && !packageRoles.has(tool)) {
-          offenders.push(`${file.relPath} names \`${tool}\` which neither ships nor comes from the official package`);
+          offenders.push(`${file.relPath} names \`${tool}\` which neither ships nor comes from the curated package`);
         }
       }
     }
@@ -69,11 +69,11 @@ describe("the shipped text and the shipped mechanism agree", () => {
     const text = shipped(SHIPPED_SKILL_FILES, CODE_REVIEW);
     expect(text).toContain("reviewer");
     expect(text).toMatch(/`tasks`/);
-    // Delivered by the official package: the app ensures it in every agent home it
+    // Delivered by the curated package: the app ensures it in every agent home it
     // provisions — locally one settings entry (pi installs it at startup), and on
     // WSL/remote the install trailer's clause.
-    expect([...OFFICIAL_AGENT_PACKAGES]).toContain("npm:pi-subagents");
-    expect(buildOfficialPackagesClause()).toContain("pi install npm:pi-subagents");
+    expect([...CURATED_AGENT_PACKAGES]).toContain("npm:pi-subagents");
+    expect(buildCuratedPackagesClause()).toContain("pi install npm:pi-subagents");
   });
 
   it("the code-review text says what to do when there is no sub-agent tool", () => {
@@ -149,7 +149,7 @@ describe("the shipped global instructions match the shipped mechanism (ADR 0018)
 
   it("every package the instructions lean on is one the app ensures", () => {
     const text = instructions();
-    const packageNames = OFFICIAL_AGENT_PACKAGES.map((s) => s.replace(/^npm:/, ""));
+    const packageNames = CURATED_AGENT_PACKAGES.map((s) => s.replace(/^npm:/, ""));
     // The instructions name `pi-subagents` behaviour (skills/agent briefs). If
     // that package ever left the ensure list, the text would promise a mechanism
     // that is not there — exactly the failure this file exists to catch.

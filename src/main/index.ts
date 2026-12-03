@@ -49,7 +49,7 @@ import { wslToWinPath, parseWslDistroList } from "./wsl";
 import { SessionIndex, localTarget, localAgentDirTarget, wslTarget, wslAgentDirTarget, type SessionTarget } from "./session-index";import { appendSessionNameOnDisk, resolveRenameAnchor, sanitizeSessionName } from "./session-rename";
 import { connectionOf, execOnConnection, parseSessionNameLookup, sessionNameLookupCommand, type SessionNameInfo } from "./session-name-lookup";
 import { ensureShippedAgentHome, syncAgentHomeViaSsh, syncExtensionsViaSftp, SHIPPED_EXTENSION_FILES, SHIPPED_AGENT_FILES, SHIPPED_GLOBAL_FILES, SHADOWED_CONTEXT_FILES, buildSshCatCommand } from "./extension-sync";
-import { ensureOfficialPackages, ensureSubagentModel, ensureSubagentToolSurface, installOfficialPackagesViaExec } from "./pi-settings";
+import { ensureCuratedPackages, ensureSubagentModel, ensureSubagentToolSurface, installCuratedPackagesViaExec } from "./pi-settings";
 import { runSsh2Command, runSsh2CommandWithAuth, type Ssh2AuthMaterial } from "./ssh2-exec";
 import { runWslCommand } from "./wsl-exec";
 import { inspectCapabilities } from "./capability-report";
@@ -1095,7 +1095,7 @@ async function syncWslSkills(distro: string): Promise<void> {
  *  upgrade changes the digest and re-syncs on the next connect. */
 const remoteKeyExtSyncHash = new Map<string, string>();
 
-/** Servers/distros whose official-package ensure already ran in this process.
+/** Servers/distros whose curated-package ensure already ran in this process.
  *  The clause is idempotent by itself (`test -d`), but asking costs a round
  *  trip — and a reconnect is exactly when round trips are scarce (ADR 0018 补记). */
 const remotePackagesEnsured = new Set<string>();
@@ -1584,14 +1584,15 @@ if (gotSingleInstanceLock) {
   // edited are kept and reported, and files we no longer ship are deleted.
   const shipped = ensureShippedAgentHome();
   pendingExtensionSync = [...shipped.extensions, ...shipped.agents];
-  // The packages the app itself needs (ADR 0013: the official `pi-subagents`,
-  // which replaced the retired hand-written delegation engine). One idempotent
+  // The packages the app itself needs (ADR 0013: `pi-subagents`, a curated
+  // community package — not pi-official — which replaced the retired hand-written
+  // delegation engine). One idempotent
   // entry in pi's own settings.json, and pi's package manager installs it while
   // it resolves settings at startup — so this has to land before any tab spawns
   // pi. Best-effort: a settings.json we cannot parse is left alone.
-  const officialPackages = ensureOfficialPackages();
-  if (officialPackages.length > 0) {
-    console.log(`[packages] ensured: ${officialPackages.join(", ")}`);
+  const curatedPackages = ensureCuratedPackages();
+  if (curatedPackages.length > 0) {
+    console.log(`[packages] ensured: ${curatedPackages.join(", ")}`);
   }
   // The keyless default for web search (ADR 0018): a brand-new install can
   // search before the user configures anything. Create-only — a config that
@@ -1600,7 +1601,7 @@ if (gotSingleInstanceLock) {
     console.log("[websearch] keyless default (anysearch) written");
   }
   // The 「子代理模型」 pin, in the same file and by the same rule (ADR 0013): the
-  // official pi-subagents package resolves a child's model from
+  // pi-subagents package resolves a child's model from
   // `subagents.agentOverrides.<role>.model`, and never from PI_MODEL/PI_PROVIDER.
   if (ensureSubagentModel(getSubagentModelSetting())) {
     console.log("[packages] subagent model pin written to pi settings");
@@ -2003,7 +2004,7 @@ if (gotSingleInstanceLock) {
               console.error(`[packages] remote mirror error (${syncKey}):`, e instanceof Error ? e.message : e);
             }
           }
-          // The official packages over the SAME one-shot exec (ADR 0018 补记):
+          // The curated packages over the SAME one-shot exec (ADR 0018 补记):
           // a password server has no key-auth install trailer, so before this
           // the promise "every install has pi-subagents + pi-web-access" was
           // silently missing exactly here — measured on 192.168.10.49, where
@@ -2014,7 +2015,7 @@ if (gotSingleInstanceLock) {
           if (!remotePackagesEnsured.has(syncKey)) {
             try {
               const run: CommandRunner = (options) => runSsh2Command({ remote, ...options });
-              const ensured = await installOfficialPackagesViaExec(run);
+              const ensured = await installCuratedPackagesViaExec(run);
               if (ensured.ok) {
                 remotePackagesEnsured.add(syncKey);
                 console.log(`[packages] ensure clause ran -> ${syncKey}`);
@@ -2069,7 +2070,7 @@ if (gotSingleInstanceLock) {
       }
       void syncWslExtensions(distro);
       void syncWslSkills(distro);
-      // The official packages in the distro (ADR 0018 补记): the UNC file sync
+      // The curated packages in the distro (ADR 0018 补记): the UNC file sync
       // above CANNOT install them, so before this a WSL tab had no web tools
       // and no subagents even though ADR 0013 claimed the trailer covered
       // "remote/WSL". wslArgv already runs `bash -ic` with ADR 0010's PATH
@@ -2080,7 +2081,7 @@ if (gotSingleInstanceLock) {
           const key = `wsl:${distro}`;
           if (remotePackagesEnsured.has(key)) return;
           const run: CommandRunner = (options) => runWslCommand({ distro, wslBin: findWslBin(), ...options });
-          const ensured = await installOfficialPackagesViaExec(run);
+          const ensured = await installCuratedPackagesViaExec(run);
           if (ensured.ok) {
             remotePackagesEnsured.add(key);
             console.log(`[packages] WSL ${distro}: ensure clause ran`);

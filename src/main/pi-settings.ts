@@ -4,7 +4,9 @@
  *
  * Two keys today, each covering one thing the app promises the user:
  *
- *   - `packages`: the official packages the app needs present. ADR 0013 retired
+ *   - `packages`: the curated packages the app needs present (Nico Bailon's
+ *     community packages — NOT pi-official; pi upstream ships no installable
+ *     extension packages). ADR 0013 retired
  *     the hand-written delegation extension and made `npm:pi-subagents` the
  *     runner for the shipped sub-agent briefs; ADR 0018 added `npm:pi-web-access`
  *     so web search/fetch exists on every install. pi's package manager installs
@@ -25,13 +27,13 @@
  * bytes aside and blocks the write), and a repeat call is a no-op.
  *
  * Scope: the LOCAL agent home. WSL/remote homes have their own settings.json,
- * which the app does not ferry (ADR 0009) — `buildOfficialPackagesClause` covers
+ * which the app does not ferry (ADR 0009) — `buildCuratedPackagesClause` covers
  * the package half on those machines via `pi install`; the sub-agent model pin
  * has no remote path yet (see ADR 0013).
  *
  * That remote half has two transports of its own (ADR 0018 补记): the key-auth
  * install trailer (extension-sync.ts) and, since a password/SFTP server has no
- * trailer at all, `installOfficialPackagesViaExec` over whatever exec channel
+ * trailer at all, `installCuratedPackagesViaExec` over whatever exec channel
  * the target has (index.ts: the one-shot ssh2 exec for SFTP remotes, wsl.exe for
  * distros). `buildPiResolutionLine` is the other half of the fix: every remote
  * `pi` invocation here goes through an INTERACTIVE shell, because that is where
@@ -54,8 +56,13 @@ import type { SubagentModelSettings } from "./settings";
  *     tool of the "开箱即用" collaboration layer — web tools need no per-user
  *     authorization, so presence IS the feature (fetch works keyless; search
  *     gets the keyless default or the user's BYOK preset, search-config.ts).
+ *
+ * "Curated", not "official": both packages are by Nico Bailon (maintainer
+ * `nicopreme`), distributed via npm and discoverable in pi's package index —
+ * the app's own picks, not pi upstream's. pi officially ships only its four
+ * built-in extensions (codemode/tool-search/mcp/llama.cpp) and no packages.
  */
-export const OFFICIAL_AGENT_PACKAGES = ["npm:pi-subagents", "npm:pi-web-access"] as const;
+export const CURATED_AGENT_PACKAGES = ["npm:pi-subagents", "npm:pi-web-access"] as const;
 
 /** The sub-agent roles the 「子代理模型」 pin applies to. */
 export const SUBAGENT_ROLES = ["analyst", "reviewer", "scout"] as const;
@@ -130,19 +137,19 @@ export function mergePackageSources(
 }
 
 /**
- * Best-effort: make sure pi's settings.json lists every official package.
+ * Best-effort: make sure pi's settings.json lists every curated package.
  * Returns the sources actually added (empty when the file already had them, when
  * it could not be parsed, or when `packages` holds something we do not own).
  * A missing settings.json is CREATED with just this key — the same posture
  * theme-sync takes for `theme`, and pi merges a partial file over its defaults.
  */
-export function ensureOfficialPackages(agentHome = agentHomeDir()): string[] {
+export function ensureCuratedPackages(agentHome = agentHomeDir()): string[] {
   let added: string[] = [];
   // Report `added` only when the file was really written: a blocked write (an
   // unparseable settings.json — json-store refuses and keeps the bytes) must not
   // claim the package is now configured.
   const written = updatePiSettings(agentHome, (settings) => {
-    const merged = mergePackageSources(settings, OFFICIAL_AGENT_PACKAGES);
+    const merged = mergePackageSources(settings, CURATED_AGENT_PACKAGES);
     added = merged.added;
     return { settings: merged.settings, changed: merged.added.length > 0 };
   });
@@ -379,8 +386,8 @@ export function ensureSubagentToolSurface(enabled: boolean, agentHome = agentHom
 
 /**
  * The remote/WSL half of the package guarantee: a shell clause that installs
- * every official package a machine is missing. Two callers, both over stdin
- * scripts (see installOfficialPackagesViaExec and extension-sync's trailer):
+ * every curated package a machine is missing. Two callers, both over stdin
+ * scripts (see installCuratedPackagesViaExec and extension-sync's trailer):
  *   - the key-auth install trailer (rides the content apply — same trip, zero
  *     extra round trips);
  *   - the SFTP/password and WSL paths (their own one-shot exec — ADR 0018 补记,
@@ -392,7 +399,7 @@ export function ensureSubagentToolSurface(enabled: boolean, agentHome = agentHom
  *     user-package mirror takes);
  *   - the install runs in an interactive shell (see interactiveShellCommand),
  *     and the retry uses npmmirror, the same fallback the user-package mirror
- *     uses (China networks time out on the official registry for hours);
+ *     uses (China networks time out on the npmjs registry for hours);
  *   - `|| true` on every clause: a machine without pi/node, a registry timeout,
  *     or a failed install is a normal state that must not fail the script
  *     carrying it.
@@ -401,8 +408,8 @@ export function ensureSubagentToolSurface(enabled: boolean, agentHome = agentHom
  * (`wslArgv`), so the inner shell inherits the cleaned PATH and can only ADD to
  * it — the distro's pi stays the one that gets used.
  */
-export function buildOfficialPackagesClause(agentHome = "$HOME/.pi/agent"): string {
-  const installs = OFFICIAL_AGENT_PACKAGES.map((source) => {
+export function buildCuratedPackagesClause(agentHome = "$HOME/.pi/agent"): string {
+  const installs = CURATED_AGENT_PACKAGES.map((source) => {
     const name = source.replace(/^npm:/, "").split("@")[0]!;
     const attempt = (extra = "") =>
       `${interactiveShellCommand(`PI_CODING_AGENT_DIR=${agentHome} pi install ${source}${extra}`)} >/dev/null 2>&1`;
@@ -421,15 +428,15 @@ export function buildOfficialPackagesClause(agentHome = "$HOME/.pi/agent"): stri
  *
  * Never throws: a failed install comes back as `{ ok: false, error }` so a
  * connect flow can log it and move on. The timeout covers a cold `npm install`
- * of every official package (minutes, not seconds).
+ * of every curated package (minutes, not seconds).
  */
-export async function installOfficialPackagesViaExec(
+export async function installCuratedPackagesViaExec(
   run: CommandRunner,
   opts: { agentHome?: string; timeoutMs?: number } = {},
 ): Promise<{ ok: boolean; error?: string }> {
   const result = await run({
     command: "sh -s",
-    stdin: buildOfficialPackagesClause(opts.agentHome),
+    stdin: buildCuratedPackagesClause(opts.agentHome),
     timeoutMs: opts.timeoutMs ?? 300_000,
   });
   return result.ok ? { ok: true } : { ok: false, error: result.error ?? "install clause failed" };

@@ -31,7 +31,7 @@ import {
 } from "../extension-sync";
 import { parseJournal, SHIPPED_SKILL_FILES, syncSkillsViaSsh, type CommandRunner } from "../skill-sync";
 import { syncSearchConfigViaSsh } from "../search-config-sync";
-import { installOfficialPackagesViaExec } from "../pi-settings";
+import { installCuratedPackagesViaExec } from "../pi-settings";
 import { TMP_SUFFIX } from "../content-sync";
 
 function pickDistro(): string | null {
@@ -269,7 +269,7 @@ describe.skipIf(!ENABLED || !DISTRO)("shipped content on real Linux (WSL)", () =
       expect(wsl(["env", ...env, "sh", "-c", "command -v pi || true"]).trim()).toBe("");
 
       // 2. The clause, driven exactly as production drives it: `sh -s` + stdin.
-      const result = await installOfficialPackagesViaExec(sshShapeRunner, {
+      const result = await installCuratedPackagesViaExec(sshShapeRunner, {
         agentHome: `${scratchHome}/.pi/agent`,
       });
       expect(result.ok).toBe(true);

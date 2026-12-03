@@ -28,7 +28,7 @@ import {
   syncSearchConfigViaSsh,
 } from "../search-config-sync";
 import { syncAgentHomeViaSsh, syncExtensionsViaSftp, SHIPPED_EXTENSION_FILES, SHIPPED_GLOBAL_FILES } from "../extension-sync";
-import { installOfficialPackagesViaExec } from "../pi-settings";
+import { installCuratedPackagesViaExec } from "../pi-settings";
 import { runSsh2Command } from "../ssh2-exec";
 import { describePackageDrift, planMirror, probeRemotePackages, readLocalPackages, reconcilePackages } from "../package-mirror";
 import type { CommandRunner } from "../runner";
@@ -393,7 +393,7 @@ describe.skipIf(!ENABLED || !PROFILE)("collaboration layer on a real remote serv
     }
     expect(await hasPackage()).toBe(false);
 
-    const result = await installOfficialPackagesViaExec(run, { timeoutMs: 300_000 });
+    const result = await installCuratedPackagesViaExec(run, { timeoutMs: 300_000 });
     expect(result.ok).toBe(true);
     expect(await hasPackage()).toBe(true);
 
@@ -404,7 +404,7 @@ describe.skipIf(!ENABLED || !PROFILE)("collaboration layer on a real remote serv
     console.log(`[e2e] pi-subagents on ${PROFILE!.host}: installed ${manifest.trim()}`);
 
     // The second pass is the cheap one: `test -d` short-circuits, still ok.
-    const again = await installOfficialPackagesViaExec(run, { timeoutMs: 120_000 });
+    const again = await installCuratedPackagesViaExec(run, { timeoutMs: 120_000 });
     expect(again.ok).toBe(true);
   }, 900_000);
 });

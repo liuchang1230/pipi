@@ -30,7 +30,7 @@
 1. 会话能开、能对话（今天已成立）；
 2. 目标机 `<agentDir>` 里**本 app 随包分发的内容**齐全且与 app 内的清单**逐字节一致**：
    `extensions/`（overwrite 策略）、`agents/analyst.md`（preserve 策略）、`skills/`（journal 策略）、`themes/`；
-3. `<agentDir>/settings.json` 里有官方包条目（`OFFICIAL_AGENT_PACKAGES`，今天 = `npm:pi-subagents`）与
+3. `<agentDir>/settings.json` 里有精选包条目（`CURATED_AGENT_PACKAGES`，今天 = `npm:pi-subagents` + `npm:pi-web-access`）与
    （若设置过）子代理模型 pin；
 4. 目标机上的 `pi` 版本与**捆绑版本**（`bundledPiVersion()`）一致或明确在允许的漂移态里（ADR 0008/0009）；
 5. 以上任一项缺失时，**用户看得见**（FailureCenter 条目 + 可执行建议），而不是只有 stdout。

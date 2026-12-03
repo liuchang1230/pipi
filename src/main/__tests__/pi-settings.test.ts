@@ -1,8 +1,8 @@
-// The keys the app manages in pi's OWN settings.json (ADR 0013): the official
+// The keys the app manages in pi's OWN settings.json (ADR 0013): the curated
 // packages it needs present, and the user's sub-agent model pin. What matters is
 // that both are honest and small: one idempotent entry each (pi's package manager
 // installs a configured-but-missing package while it resolves settings; the
-// official pi-subagents package resolves a child's model from
+// pi-subagents package (curated, not pi-official) resolves a child's model from
 // `subagents.agentOverrides.<role>.model`), a file we never clobber when it is
 // unreadable, and a remote clause that cannot fail the sync that carries it.
 //
@@ -19,15 +19,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  OFFICIAL_AGENT_PACKAGES,
+  CURATED_AGENT_PACKAGES,
   OWN_SUBAGENT_DISABLED_FEATURES,
   SUBAGENT_ROLES,
-  buildOfficialPackagesClause,
-  ensureOfficialPackages,
+  buildCuratedPackagesClause,
+  ensureCuratedPackages,
   ensureSubagentModel,
   ensureSubagentToolSurface,
   mergeSubagentToolSurface,
-  installOfficialPackagesViaExec,
+  installCuratedPackagesViaExec,
   interactiveShellCommand,
   mergePackageSources,
   mergeSubagentOverrides,
@@ -51,24 +51,24 @@ afterEach(() => {
 });
 
 describe("mergePackageSources", () => {
-  it("adds the official sources to a file that has no packages key", () => {
-    const { settings, added } = mergePackageSources({ theme: "dark" }, OFFICIAL_AGENT_PACKAGES);
-    expect(added).toEqual([...OFFICIAL_AGENT_PACKAGES]);
-    expect(settings).toEqual({ theme: "dark", packages: [...OFFICIAL_AGENT_PACKAGES] });
+  it("adds the curated sources to a file that has no packages key", () => {
+    const { settings, added } = mergePackageSources({ theme: "dark" }, CURATED_AGENT_PACKAGES);
+    expect(added).toEqual([...CURATED_AGENT_PACKAGES]);
+    expect(settings).toEqual({ theme: "dark", packages: [...CURATED_AGENT_PACKAGES] });
   });
 
-  it("keeps what the user already had, in their order, and adds only the missing official package", () => {
-    // The user already has one of the two official packages: the merge adds the
+  it("keeps what the user already had, in their order, and adds only the missing curated package", () => {
+    // The user already has one of the two curated packages: the merge adds the
     // missing one after THEIR entries and never re-adds what is there.
     const mine = ["npm:pi-rewind@0.5.0", "npm:pi-subagents"];
-    const { settings, added } = mergePackageSources({ packages: mine }, OFFICIAL_AGENT_PACKAGES);
+    const { settings, added } = mergePackageSources({ packages: mine }, CURATED_AGENT_PACKAGES);
     expect(added).toEqual(["npm:pi-web-access"]);
     expect(settings.packages).toEqual([...mine, "npm:pi-web-access"]);
   });
 
-  it("adds nothing when every official package is already listed", () => {
-    const mine = ["npm:pi-rewind@0.5.0", ...OFFICIAL_AGENT_PACKAGES];
-    const { settings, added } = mergePackageSources({ packages: mine }, OFFICIAL_AGENT_PACKAGES);
+  it("adds nothing when every curated package is already listed", () => {
+    const mine = ["npm:pi-rewind@0.5.0", ...CURATED_AGENT_PACKAGES];
+    const { settings, added } = mergePackageSources({ packages: mine }, CURATED_AGENT_PACKAGES);
     expect(added).toEqual([]);
     expect(settings.packages).toEqual(mine);
   });
@@ -77,17 +77,17 @@ describe("mergePackageSources", () => {
     // `packages: "npm:something-else"` is nonsense pi cannot load either, but it
     // is THEIR nonsense: spreading that string into `packages` would silently
     // replace their file with one entry per character.
-    const { settings, added } = mergePackageSources({ packages: "npm:something-else" }, OFFICIAL_AGENT_PACKAGES);
+    const { settings, added } = mergePackageSources({ packages: "npm:something-else" }, CURATED_AGENT_PACKAGES);
     expect(added).toEqual([]);
     expect(settings).toEqual({ packages: "npm:something-else" });
   });
 });
 
-describe("ensureOfficialPackages", () => {
+describe("ensureCuratedPackages", () => {
   it("creates the settings file on a fresh agent home", () => {
     const home = tempHome();
-    expect(ensureOfficialPackages(home)).toEqual([...OFFICIAL_AGENT_PACKAGES]);
-    expect(readSettings(home)).toEqual({ packages: [...OFFICIAL_AGENT_PACKAGES] });
+    expect(ensureCuratedPackages(home)).toEqual([...CURATED_AGENT_PACKAGES]);
+    expect(readSettings(home)).toEqual({ packages: [...CURATED_AGENT_PACKAGES] });
   });
 
   it("keeps every other key and is a no-op on the second run", () => {
@@ -97,16 +97,16 @@ describe("ensureOfficialPackages", () => {
       JSON.stringify({ model: "x/y", packages: ["npm:pi-rewind@0.5.0"], theme: "dark" }, null, 2),
       "utf8",
     );
-    expect(ensureOfficialPackages(home)).toEqual([...OFFICIAL_AGENT_PACKAGES]);
+    expect(ensureCuratedPackages(home)).toEqual([...CURATED_AGENT_PACKAGES]);
     const after = readSettings(home);
     expect(after).toEqual({
       model: "x/y",
-      packages: ["npm:pi-rewind@0.5.0", ...OFFICIAL_AGENT_PACKAGES],
+      packages: ["npm:pi-rewind@0.5.0", ...CURATED_AGENT_PACKAGES],
       theme: "dark",
     });
     // Idempotent: the second startup must not rewrite the file at all.
     const bytes = readFileSync(join(home, "settings.json"), "utf8");
-    expect(ensureOfficialPackages(home)).toEqual([]);
+    expect(ensureCuratedPackages(home)).toEqual([]);
     expect(readFileSync(join(home, "settings.json"), "utf8")).toBe(bytes);
   });
 
@@ -114,7 +114,7 @@ describe("ensureOfficialPackages", () => {
     const home = tempHome();
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, "settings.json"), "{ this is not json", "utf8");
-    expect(ensureOfficialPackages(home)).toEqual([]);
+    expect(ensureCuratedPackages(home)).toEqual([]);
     // The bytes are kept as a .corrupt-* sibling (json-store's contract), and
     // no fresh settings.json is written in their place.
     expect(existsSync(join(home, "settings.json"))).toBe(false);
@@ -122,22 +122,22 @@ describe("ensureOfficialPackages", () => {
     expect(kept).toHaveLength(1);
     expect(readFileSync(join(home, kept[0]!), "utf8")).toBe("{ this is not json");
     // Still refused on retry — a corrupt file must not be silently replaced.
-    expect(ensureOfficialPackages(home)).toEqual([]);
+    expect(ensureCuratedPackages(home)).toEqual([]);
   });
 
   it("ignores a packages key of the wrong shape without rewriting the file", () => {
     const home = tempHome();
     const weird = JSON.stringify({ packages: "npm:something-else" }, null, 2);
     writeFileSync(join(home, "settings.json"), weird, "utf8");
-    expect(ensureOfficialPackages(home)).toEqual([]);
+    expect(ensureCuratedPackages(home)).toEqual([]);
     expect(readFileSync(join(home, "settings.json"), "utf8")).toBe(weird);
   });
 });
 
-describe("buildOfficialPackagesClause (remote install half)", () => {
+describe("buildCuratedPackagesClause (remote install half)", () => {
   it("installs only when the package is missing, and never fails the script carrying it", () => {
-    const clause = buildOfficialPackagesClause();
-    for (const source of OFFICIAL_AGENT_PACKAGES) {
+    const clause = buildCuratedPackagesClause();
+    for (const source of CURATED_AGENT_PACKAGES) {
       const name = source.replace(/^npm:/, "");
       expect(clause).toContain(`test -d $HOME/.pi/agent/npm/node_modules/${name}`);
       // The install runs INSIDE an interactive shell, as one single-quoted
@@ -147,21 +147,21 @@ describe("buildOfficialPackagesClause (remote install half)", () => {
       expect(clause).toContain(`bash -ic 'PI_CODING_AGENT_DIR=$HOME/.pi/agent pi install ${source}'`);
     }
     // The npmmirror retry is the user-package mirror's own fallback (China
-    // networks time out on the official registry for hours).
+    // networks time out on the npmjs registry for hours).
     expect(clause).toContain("--registry=https://registry.npmmirror.com");
     // Every clause ends in `|| true`: a registry failure, or a machine with no
     // pi at all, must not abort the apply script the clause rides on.
-    expect(clause.match(/\|\| true \)/g)).toHaveLength(OFFICIAL_AGENT_PACKAGES.length);
-    expect(clause.trim().split("\n")).toHaveLength(OFFICIAL_AGENT_PACKAGES.length);
+    expect(clause.match(/\|\| true \)/g)).toHaveLength(CURATED_AGENT_PACKAGES.length);
+    expect(clause.trim().split("\n")).toHaveLength(CURATED_AGENT_PACKAGES.length);
   });
 
   it("invokes pi ONLY through the interactive shell — never a bare or absolute-path call", () => {
-    const clause = buildOfficialPackagesClause();
+    const clause = buildCuratedPackagesClause();
     // Measured failure this pins: `"$P" install …` with P resolved to
     // ~/.nvm/.../bin/pi still exits 127, because the shim is
     // `#!/usr/bin/env node` and node is on the same interactive-only PATH.
     const prefixes = clause.split("pi install").slice(0, -1);
-    expect(prefixes).toHaveLength(OFFICIAL_AGENT_PACKAGES.length * 2); // direct + npmmirror retry
+    expect(prefixes).toHaveLength(CURATED_AGENT_PACKAGES.length * 2); // direct + npmmirror retry
     for (const prefix of prefixes) {
       expect(prefix.endsWith("bash -ic 'PI_CODING_AGENT_DIR=$HOME/.pi/agent ")).toBe(true);
     }
@@ -170,8 +170,8 @@ describe("buildOfficialPackagesClause (remote install half)", () => {
   it("keeps the inner command free of single quotes (it is single-quoted)", () => {
     // interactiveShellCommand wraps the command in `'…'`, so a `'` inside would
     // break the script. Two quotes per package = the pair of open/close pairs.
-    const clause = buildOfficialPackagesClause();
-    expect(clause.match(/'/g)).toHaveLength(OFFICIAL_AGENT_PACKAGES.length * 4);
+    const clause = buildCuratedPackagesClause();
+    expect(clause.match(/'/g)).toHaveLength(CURATED_AGENT_PACKAGES.length * 4);
   });
 
   it("interactiveShellCommand wraps one command in a sourcing shell", () => {
@@ -186,7 +186,7 @@ describe("buildOfficialPackagesClause (remote install half)", () => {
       calls.push(options);
       return { ok: true, code: 0, stdout: "", stderr: "" };
     };
-    const result = await installOfficialPackagesViaExec(run, { agentHome: "/srv/pi", timeoutMs: 1000 });
+    const result = await installCuratedPackagesViaExec(run, { agentHome: "/srv/pi", timeoutMs: 1000 });
     expect(result.ok).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.command).toBe("sh -s");
@@ -197,7 +197,7 @@ describe("buildOfficialPackagesClause (remote install half)", () => {
 
   it("reports a failed install instead of throwing (the caller is a connect flow)", async () => {
     const run = async () => ({ ok: false, code: 1, stdout: "", stderr: "registry down", error: "exit 1" });
-    const result = await installOfficialPackagesViaExec(run);
+    const result = await installCuratedPackagesViaExec(run);
     expect(result).toEqual({ ok: false, error: "exit 1" });
   });
 
@@ -205,11 +205,11 @@ describe("buildOfficialPackagesClause (remote install half)", () => {
     // The list is data so the local merge and the remote install halves cannot
     // drift; pin the names, because a deletion here silently removes a capability
     // the shipped text and the 保守档 instructions assume exists.
-    expect([...OFFICIAL_AGENT_PACKAGES]).toEqual(["npm:pi-subagents", "npm:pi-web-access"]);
+    expect([...CURATED_AGENT_PACKAGES]).toEqual(["npm:pi-subagents", "npm:pi-web-access"]);
   });
 
   it("follows an agentDir override", () => {
-    expect(buildOfficialPackagesClause("/srv/pi")).toContain("test -d /srv/pi/npm/node_modules/pi-subagents");
+    expect(buildCuratedPackagesClause("/srv/pi")).toContain("test -d /srv/pi/npm/node_modules/pi-subagents");
   });
 });
 

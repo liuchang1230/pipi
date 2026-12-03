@@ -672,7 +672,7 @@ async function openTab(req: OpenRequest): Promise<void> {
   // The worker is long-lived and process.env is a per-thread copy: apply the
   // approval policy on every open so a settings change takes effect for new
   // sessions without respawning the worker. The sub-agent model pin and the
-  // official packages no longer travel here — they live in pi's own
+  // curated packages no longer travel here — they live in pi's own
   // settings.json, which the SDK reads itself (ADR 0013).
   if (req.policyEnv) Object.assign(process.env, req.policyEnv);
   try {

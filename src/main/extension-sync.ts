@@ -16,14 +16,15 @@
  *     tree does — see content-sync.ts.
  *
  * The hand-written delegation extension (extensions/delegation/*.ts) shipped
- * here with them until ADR 0013, and is now RETIRED: the official `pi-subagents`
- * package runs the same three agents and does not lose their results when a
+ * here with them until ADR 0013, and is now RETIRED: the curated `pi-subagents`
+ * package (Nico Bailon's, ensured by index.ts — not pi-official) runs the same
+ * three agents and does not lose their results when a
  * call is aborted — so the app ensures that package (index.ts) instead of
  * maintaining its own engine. The five files are in RETIRED_FILES below because
  * pi auto-loads every .ts under extensions/: merely not shipping them would
  * leave the old engine running on every machine that already had it.
  *
- * Only the `analyst` brief still ships. `reviewer` / `scout` are the official
+ * Only the `analyst` brief still ships. `reviewer` / `scout` are that
  * package's own, richer briefs, and shipping ours on top of them silently
  * shadowed upstream's copy (a user-scope agent wins over a builtin) — so
  * RETIRED_FILES removes them. The shipped `code-review` skill still names those
@@ -63,7 +64,7 @@ import {
   type ShippedFile,
 } from "./content-sync";
 import type { CommandRunner } from "./runner";
-import { buildOfficialPackagesClause } from "./pi-settings";
+import { buildCuratedPackagesClause } from "./pi-settings";
 import staticIndicatorSource from "./extensions/pipi-static-indicator.ts?raw";
 import treeNavSource from "./extensions/pipi-tree-nav.ts?raw";
 import modelSyncSource from "./extensions/pipi-model-sync.ts?raw";
@@ -108,8 +109,8 @@ export const SHIPPED_EXTENSION_FILES: ShippedFile[] = [
 ];
 
 /** Everything the app installs into <agentHome>/agents. Agent briefs are prompts
- *  people tune → `preserve`. Only `analyst` ships: the official `pi-subagents`
- *  package brings its own (richer, maintained) `reviewer`/`scout` briefs, and
+ *  people tune → `preserve`. Only `analyst` ships: the curated `pi-subagents`
+ *  package (community, not pi-official) brings its own (richer, maintained) `reviewer`/`scout` briefs, and
  *  shipping ours on top of them only meant silently shadowing upstream's — the
  *  duplication ADR 0013 removed. `analyst` has no counterpart there. */
 export const SHIPPED_AGENT_FILES: ShippedFile[] = [
@@ -162,7 +163,7 @@ export interface RetiredFile {
 }
 
 export const RETIRED_FILES: RetiredFile[] = [
-  // ADR 0013: the sub-agent briefs the official `pi-subagents` package ships
+  // ADR 0013: the sub-agent briefs the curated `pi-subagents` package ships
   // itself. Ours shadowed them silently (a user-scope agent wins over a builtin),
   // so an install kept running a five-day-old copy of a prompt upstream maintains
   // — and ours granted `bash` to a read-only reviewer, which is how such a run
@@ -183,7 +184,7 @@ export const RETIRED_FILES: RetiredFile[] = [
   },
   // ADR 0013: the extension that kept PI_MODEL/PI_PROVIDER equal to the live
   // session model. Only the retired hand-written delegation engine ever read
-  // those, and the app no longer injects them — the official package inherits the
+  // those, and the app no longer injects them — the curated package inherits the
   // session model natively and resolves a pinned one from pi's own settings.
   {
     dir: "extensions",
@@ -191,8 +192,8 @@ export const RETIRED_FILES: RetiredFile[] = [
     sha256: "be7904bffbe884261e44301e7820a632e8e381e4d744ac734ee9c197413fad06",
     markers: ["PIPI_SUBAGENT_MODEL_PINNED", "syncSubagentModelEnv"],
   },
-  // ADR 0013: the hand-written delegation engine, replaced by the official
-  // `pi-subagents` package. Markers match what we shipped, so a user's own edit
+  // ADR 0013: the hand-written delegation engine, replaced by the curated
+  // `pi-subagents` package (Nico Bailon's; not pi-official). Markers match what we shipped, so a user's own edit
   // of one of these files is still recognized as ours and removed; a file that
   // never was ours is left alone (see the interface comment above).
   {
@@ -390,7 +391,7 @@ export function buildSshInstallCommand(): string {
  * is wrapped in a subshell that always succeeds, so a retire miss can never
  * fail the install.
  *
- * The official packages (pi-settings.ts) ride the same trip for the same
+ * The curated packages (pi-settings.ts) ride the same trip for the same
  * reason: the remote's settings.json is the one file we never carry (ADR 0009),
  * so `pi install` run over there is the only way it learns about them.
  */
@@ -429,7 +430,7 @@ export async function syncAgentHomeViaSsh(
       remoteRoot: REMOTE_EXTENSIONS_DIR,
       label: "extensions",
       displayRoot: "~/.pi/agent/extensions",
-      trailer: buildSshRetireTrailer() + buildOfficialPackagesClause(),
+      trailer: buildSshRetireTrailer() + buildCuratedPackagesClause(),
     },
     SHIPPED_EXTENSION_FILES,
     timeoutMs,

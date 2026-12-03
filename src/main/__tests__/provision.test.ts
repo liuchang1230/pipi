@@ -50,7 +50,7 @@ describe("每条通道铺什么", () => {
     expect(p.extensions!.action).toBe("run");
     expect(p.skills!.action).toBe("run");
     expect(p.webSearch!.action).toBe("run");
-    expect(p.officialPackages!.action).toBe("run");
+    expect(p.curatedPackages!.action).toBe("run");
     expect(p.userPackages!.action).toBe("run");
   });
 
@@ -67,8 +67,8 @@ describe("每条通道铺什么", () => {
       expect(p[content]!.action).toBe("skip");
       expect((p[content] as { reason: string }).reason).toContain("agentDir");
     }
-    // 官方包与用户包是命令（不是文件落点），照旧
-    expect(p.officialPackages!.action).toBe("run");
+    // 精选包与用户包是命令（不是文件落点），照旧
+    expect(p.curatedPackages!.action).toBe("run");
     expect(p.userPackages!.action).toBe("run");
   });
 
