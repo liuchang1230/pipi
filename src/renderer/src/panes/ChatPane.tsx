@@ -26,7 +26,8 @@ import {
   updateResultText,
 } from "../pi-drift-text";
 import { piDriftAction } from "../../../shared/pi-drift";
-import { UiDialog, handleFireAndForget, type UiRequest } from "../dialogs/UiDialog";import {
+import { UiDialog, handleFireAndForget, type UiRequest } from "../dialogs/UiDialog";
+import {
   QuestionnaireDialog,
   buildFlushResponse,
   buildFlushSteps,
