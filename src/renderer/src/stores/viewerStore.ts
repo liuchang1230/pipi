@@ -14,6 +14,12 @@ import type { AutoFollowSettings } from "./types";
 
 /** Task key for "a file read is in flight" (viewer store + ViewerPane + FileViewer). */
 export const VIEWER_TASK = "viewer:open";
+/** Task key for an explicit refresh. Separate from VIEWER_TASK on purpose:
+ *  ViewerPane renders VIEWER_TASK as a full "读取中…" placeholder, which would
+ *  blank the preview (and lose scroll position) on every refresh. The refresh
+ *  task only drives the button's spinner; it is still registry-managed, so the
+ *  wait is bounded (no eternal spinner) and offers retry. */
+export const VIEWER_REFRESH_TASK = "viewer:refresh";
 
 /** Module-level open sequencing: every open gets a number; only the latest
  *  may render. `manualSeq` marks an in-flight MANUAL open so auto-follow
@@ -50,6 +56,12 @@ interface ViewerState {
    *  marks auto-follow opens (retried on ENOENT, never clobbering a manual
    *  open). Resolves reads against the TREE's origin, not the active tab. */
   openFile: (relPath: string, followed: boolean, originOverride?: { tabId?: string; remote?: RemoteProfileTarget; wsl?: WslProfileTarget; rootPath?: string }) => Promise<void>;
+  /** Re-read the CURRENTLY SHOWN file from where it was ORIGINALLY opened
+   *  (tab / profile / preview root recorded on the file itself), updating the
+   *  preview in place. Refresh must not re-resolve against the tree origin or
+   *  the active tab: the user may have switched either since opening. Keeps
+   *  the `followed` pin (a manual refresh never unpins auto-follow). */
+  refreshFile: () => Promise<void>;
 }
 
 export const useViewerStore = create<ViewerState>()((set, get) => ({
@@ -166,6 +178,63 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
       // Only the newest request owns the task (a superseded read must not clear
       // the spinner of the one that replaced it).
       if (seq === openReq.seq) useTasksStore.getState().settle(VIEWER_TASK);
+    }
+  },
+
+  refreshFile: async () => {
+    const cur = get().currentFile;
+    if (!cur) return;
+    // Re-read from the file's OWN origin, exactly as it was opened — including
+    // the preview root — so a refresh can never hop to another project.
+    const target: TargetRef | undefined = cur.remote ? { remote: cur.remote } : cur.wsl ? { wsl: cur.wsl } : cur.tabId;
+    const seq = ++openReq.seq;
+    openReq.manualSeq = seq;
+    const tasks = useTasksStore.getState();
+    tasks.begin(VIEWER_REFRESH_TASK, {
+      label: "刷新中…",
+      restart: true,
+      retry: () => void get().refreshFile(),
+    });
+    try {
+      const res = await window.api.file.read(target, cur.path, cur.rootPath);
+      if (seq !== openReq.seq) return; // a newer request already won
+      if (res.error) {
+        // The file vanished (or the channel broke): keep showing what we have,
+        // surface the failure as a toast instead of clobbering the preview.
+        useUiStore.getState().showToast(res.error.includes("ENOENT") ? "文件已不存在（可能已被移动或删除）" : `刷新失败：${res.error}`, "err");
+        return;
+      }
+      set({
+        // Rebuilt field-by-field, NOT spread from `cur`: a refresh that succeeds
+        // must also CLEAR a previous read's `error` (the retry path), and stale
+        // fields must never leak through.
+        currentFile: {
+          path: cur.path,
+          content: res.content,
+          bytes: res.bytes,
+          isBinary: res.isBinary,
+          image: res.image,
+          truncated: res.truncated,
+          // Keep the pin: refresh is the user re-reading, not a follow event.
+          followed: cur.followed,
+          tabId: cur.tabId,
+          remote: cur.remote,
+          wsl: cur.wsl,
+          rootPath: cur.rootPath,
+          source: cur.source,
+          sourceLabel: cur.sourceLabel,
+        },
+      });
+    } catch (error) {
+      if (seq === openReq.seq) {
+        useUiStore.getState().showToast(error instanceof Error ? error.message : "刷新文件失败", "err", {
+          failure: true,
+          retry: () => void get().refreshFile(),
+        });
+      }
+    } finally {
+      if (openReq.manualSeq === seq) openReq.manualSeq = null;
+      if (seq === openReq.seq) useTasksStore.getState().settle(VIEWER_REFRESH_TASK);
     }
   },
 }));

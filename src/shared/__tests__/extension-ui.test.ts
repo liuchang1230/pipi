@@ -3,17 +3,21 @@
 // 比假装收到强）。
 import { describe, expect, it } from "vitest";
 import {
+  CONTROL_STATUS_KEY,
+  CONTROL_TREE_NAV_FAILED,
   DEGRADED_UI_MEMBERS,
   DIALOG_UI_METHODS,
   HANDLED_UI_METHODS,
   SESSION_IDENTITY_COMMANDS,
   WIDGET_LINE_CAP,
   applySurfaceFrame,
+  controlSignalOf,
   emptySurface,
   isDialogUiMethod,
   isHandledUiMethod,
   isSurfaceMethod,
   startsNewSessionIdentity,
+  treeNavPromptMessage,
 } from "../extension-ui";
 
 const frame = (o: Record<string, unknown>): Record<string, unknown> => ({ type: "extension_ui_request", id: "r1", ...o });
@@ -159,5 +163,42 @@ describe("session identity", () => {
 
   it("keeps the widget cap identical to pi's own TUI limit", () => {
     expect(WIDGET_LINE_CAP).toBe(10);
+  });
+});
+
+// 会话树导航桥的命令行组装与失败回执（2026-12-03「摘要不好使」）：组装是纯函数，
+// 桥（src/main/extensions/pipi-tree-nav.ts，跨机器分发、不能 import 这里）按同一
+// 协议对称解析 —— 所以组装的形态在这里钉死，桥的解析靠真机验收。
+describe("treeNavPromptMessage / controlSignalOf — tree nav bridge", () => {
+  it("assembles the prompt with --request BEFORE --instructions", () => {
+    // 旧形态把 --request 排在最后，而桥对 --instructions 是「吃掉剩余全部 token」，
+    // requestId 被吞进提示词文本，取消/失败回执永远对不上号。
+    const msg = treeNavPromptMessage("abc-123", { summarize: true, instructions: "重点看报错", requestId: "tree-nav-9" });
+    const rest = msg.replace("/pipi-tree-nav abc-123 --summarize ", "");
+    expect(rest.startsWith("--request tree-nav-9 --instructions ")).toBe(true);
+    // 提示词 percent-encoding：含空格/中文也不拆散旗标序列。
+    expect(rest).not.toContain("重点看报错");
+    expect(decodeURIComponent(rest.slice("--request tree-nav-9 --instructions ".length))).toBe("重点看报错");
+  });
+
+  it("omits the summarize flag and the instructions segment when absent", () => {
+    expect(treeNavPromptMessage("e1", { requestId: "r1" })).toBe("/pipi-tree-nav e1 --request r1");
+    expect(treeNavPromptMessage("e1", { summarize: false, requestId: "r1" })).toBe("/pipi-tree-nav e1 --request r1");
+    expect(treeNavPromptMessage("e1", { instructions: "", requestId: "r1" })).toBe("/pipi-tree-nav e1 --request r1");
+  });
+
+  it("recognizes the failure signal (with and without a request id)", () => {
+    expect(controlSignalOf(frame({ method: "setStatus", statusKey: CONTROL_STATUS_KEY, statusText: CONTROL_TREE_NAV_FAILED }))).toEqual({
+      kind: CONTROL_TREE_NAV_FAILED,
+      requestId: null,
+    });
+    expect(controlSignalOf(frame({ method: "setStatus", statusKey: CONTROL_STATUS_KEY, statusText: `${CONTROL_TREE_NAV_FAILED}:tree-nav-7` }))).toEqual({
+      kind: CONTROL_TREE_NAV_FAILED,
+      requestId: "tree-nav-7",
+    });
+    // 保留 key 上未知的值依旧不是任何信号（只挡在面之外，不做动作）。
+    expect(controlSignalOf(frame({ method: "setStatus", statusKey: CONTROL_STATUS_KEY, statusText: "some-future-signal" }))).toBeNull();
+    // 非保留 key 即使值长得一样也不是控制信号。
+    expect(controlSignalOf(frame({ method: "setStatus", statusKey: "rewind", statusText: CONTROL_TREE_NAV_FAILED }))).toBeNull();
   });
 });

@@ -10,6 +10,8 @@ import { useMemo, useCallback, useState, useEffect, useRef } from "react";
 import hljs from "highlight.js/lib/common";
 import Markdown from "./Markdown";
 import { Icon } from "./components/Icon";
+import { useViewerStore, VIEWER_REFRESH_TASK } from "./stores/viewerStore";
+import { useTask } from "./stores/tasksStore";
 import type { RemoteProfileTarget, WslProfileTarget } from "./stores/remote-target";
 
 export interface CurrentFile {
@@ -124,6 +126,9 @@ export default function FileViewer({ file, loading, tabId, onSaved, onToast }: F
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const refreshFile = useViewerStore((s) => s.refreshFile);
+  const refreshPhase = useTask(VIEWER_REFRESH_TASK)?.phase;
+  const refreshing = refreshPhase === "running" || refreshPhase === "stalled";
   // Content the viewer was last seeded from. If the file changes underneath
   // (auto-follow / agent write) while editing, we bail out so a later Ctrl+S
   // can never overwrite newer content with a stale draft.
@@ -270,14 +275,24 @@ export default function FileViewer({ file, loading, tabId, onSaved, onToast }: F
           </button>
         </>
       ) : (
-        <button
-          className="btn btn-small"
-          onClick={startEdit}
-          disabled={!canEdit}
-          title={canEdit ? "编辑文件" : file?.truncated ? "文件过大（预览为截断内容），已锁定为只读" : "二进制文件或未打开文件，不可编辑"}
-        >
-          <Icon name="pencil" /> 编辑
-        </button>
+        <>
+          <button
+            className="btn btn-small"
+            onClick={() => void refreshFile()}
+            disabled={!file || loading || refreshing}
+            title="重新从磁盘读取此文件（按打开时的来源）"
+          >
+            <Icon name="refresh" /> 刷新
+          </button>
+          <button
+            className="btn btn-small"
+            onClick={startEdit}
+            disabled={!canEdit}
+            title={canEdit ? "编辑文件" : file?.truncated ? "文件过大（预览为截断内容），已锁定为只读" : "二进制文件或未打开文件，不可编辑"}
+          >
+            <Icon name="pencil" /> 编辑
+          </button>
+        </>
       )}
     </div>
   );

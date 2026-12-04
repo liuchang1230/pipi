@@ -8,7 +8,7 @@
 // consumption of surface frames so they cannot fall through to the dialog path.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
-import { CONTROL_STATUS_KEY, CONTROL_TREE_NAV_CANCELLED, DEGRADED_UI_MEMBERS } from "../../shared/extension-ui";
+import { CONTROL_STATUS_KEY, CONTROL_TREE_NAV_CANCELLED, CONTROL_TREE_NAV_FAILED, DEGRADED_UI_MEMBERS } from "../../shared/extension-ui";
 
 const sent: Array<{ channel: string; payload: unknown }> = [];
 
@@ -116,6 +116,23 @@ describe("observeUiRequest", () => {
         { channel: "tab:control:t1", payload: { kind: CONTROL_TREE_NAV_CANCELLED, requestId: "tree-nav-123" } },
       ]);
       // 关键：它没被当成扩展声明。否则「导航已取消」会变成一个挂在输入栏上的状态芯片。
+      expect(getUiSurface("t1").surface.status).toEqual({});
+      expect(getUiSurface("t1").seq).toBe(0);
+    });
+
+    it("forwards the failure signal the same way (2026-12-03: 桥 throw 时树窗口不再干等超时)", () => {
+      // 最典型场景：远端没配模型，「带摘要导航」必败（pi："No model available
+      // for summarization"）。以前只 notify，树窗口要干等 60/180s 兑底超时。
+      expect(observeUiRequest("t1", statusFrame(CONTROL_STATUS_KEY, CONTROL_TREE_NAV_FAILED))).toBe(true);
+      expect(sent).toEqual([
+        { channel: "tab:control:t1", payload: { kind: CONTROL_TREE_NAV_FAILED, requestId: null } },
+      ]);
+      sent.length = 0;
+      expect(observeUiRequest("t1", statusFrame(CONTROL_STATUS_KEY, `${CONTROL_TREE_NAV_FAILED}:tree-nav-45`))).toBe(true);
+      expect(sent).toEqual([
+        { channel: "tab:control:t1", payload: { kind: CONTROL_TREE_NAV_FAILED, requestId: "tree-nav-45" } },
+      ]);
+      // 同样不许漏成状态芯片。
       expect(getUiSurface("t1").surface.status).toEqual({});
       expect(getUiSurface("t1").seq).toBe(0);
     });

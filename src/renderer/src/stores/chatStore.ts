@@ -143,8 +143,15 @@ export interface ChatMessage {
   role: "user" | "assistant" | "summary";
   status: "streaming" | "done";
   blocks: ChatBlock[];
-  /** For role "summary": pi's context size before the compaction (header). */
+  /** For role "summary": pi's context size before the compaction (header). Only compaction summaries have it. */
   tokensBefore?: number;
+  /**
+   * Which context artifact a `summary` row carries: compaction (pi's /compact,
+   * the default shape) or branch (generated when you navigate the session tree
+   * 「带摘要」). Same artifact class — neither was typed by the user — but the
+   * header should say which one it is.
+   */
+  summaryKind?: "compaction" | "branch";
   /** Model stream error on this message (e.g. "Provider finish_reason: error"). */
   error?: string;
   /**
@@ -1011,12 +1018,22 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // (`get_messages` on a local tab) and as a `compactionSummary` message on
       // the file path. Rendering the first as a user bubble and DROPPING the
       // second are both wrong for the same reason (see shared/transcript.ts).
+      // A branch summary (created when you navigate the session tree with
+      // 「自动摘要」/自定义提示词) is the same kind of CONTEXT artifact — pi
+      // projects it as role:"branchSummary" (shared/transcript.ts) and both
+      // history paths carry it (get_messages on a local tab, the file path on
+      // remote/WSL). It used to be DROPPED here, so "generate a summary"
+      // navigation never showed anything in the transcript.
+      const branchSummary =
+        m.role === "branchSummary" && typeof m.summary === "string" && m.summary.trim().length > 0 ? m.summary : undefined;
       const summary =
-        m.role === "compactionSummary"
-          ? compactionSummaryOf(m.role, typeof m.summary === "string" ? m.summary : "")
-          : m.role === "user"
-            ? compactionSummaryOf(m.role, textOf(m.content))
-            : undefined;
+        branchSummary !== undefined
+          ? branchSummary
+          : m.role === "compactionSummary"
+            ? compactionSummaryOf(m.role, typeof m.summary === "string" ? m.summary : "")
+            : m.role === "user"
+              ? compactionSummaryOf(m.role, textOf(m.content))
+              : undefined;
       if (summary !== undefined) {
         chatMessages.push({
           id: m.id ?? `hist-${chatMessages.length}`,
@@ -1024,6 +1041,7 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
           status: "done",
           blocks: [{ kind: "text", contentIndex: 0, text: summary, done: true }],
           tokensBefore: typeof m.tokensBefore === "number" ? m.tokensBefore : undefined,
+          summaryKind: branchSummary !== undefined ? "branch" : undefined,
         });
         continue;
       }

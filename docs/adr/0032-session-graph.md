@@ -42,3 +42,11 @@
 - 交互语义：只有**点击**算「点」（`selectRow`）；自动选中、键盘移动、导航后选中都不点亮 —— 用户原话是「点击会话」，不是「点开会话」。
 - 不改数据获取：只亮已加载的行，`highlightId` 不在可见行时全部不亮（不读历史、不触发加载）。
 - 测试：`src/shared/__tests__/tree-graph.test.ts` 新增 7 例（线性链、分叉肘形、首子同泳道不误亮、跨根泳道复用不串亮、ghost/null 不亮、深链）。
+
+## 补记（2026-12-03）：稳定序
+
+用户：「不同的节点进入分支后，分支树的结构不一样……我希望从不同分支进去，整个树的结构，布局，顺序是一样的，不然容易乱。」
+
+- 根因不是数据，是 `flattenTree` 的**活动分支优先排序**（roots/children 两次 sort，`containsActive` 降序）：打开窗口的入口节点不同 → `leafId` 不同 → 包含它的分支被排到最前 → 兄弟分支的排列随入口漂移。定位当前位置本是「滚动 + 高亮」的职责（`focusCurrent` 早已把当前行滚到中间），不该用重排来付这笔账。
+- 决策：**行序 = 创建序**（`buildTreeFromEntries` 的天然 append 序，兄弟按分叉先后排），删掉两个 sort；顺序从此与入口无关，图谱泳道（按行首现顺序分配）随之稳定。`onActivePath`/`isCurrent`/点选点亮都不变 —— 亮的是路径，不动的是布局。
+- 测试：`tree-layout.test.ts`「keeps sibling order stable no matter which node the tree was opened from」（不同入口行序全等 + 等于创建序）；两处旧断言（活动分支优先、u2-first）改为稳定序口径。全量 2285 passed、typecheck 双绿、build 干净。

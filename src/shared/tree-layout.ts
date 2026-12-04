@@ -4,10 +4,14 @@
  * Extracted from TreeDialog.tsx (which cannot be unit-tested without a DOM) so
  * the two things users actually complain about are verifiable:
  *
- *  1. **"Where is the current conversation?"** `flattenTree` already computed
- *     `containsActive` (which subtree holds the leaf) but only used it to SORT
- *     the active branch first. It now also reports `onActivePath` / `isCurrent`
- *     per row, so the renderer can actually highlight the path and scroll to it.
+ *  1. **"Where is the current conversation?"** `flattenTree` computes
+ *     `containsActive` (which subtree holds the leaf) and reports it per row as
+ *     `onActivePath` / `isCurrent`, so the renderer can highlight the path and
+ *     scroll to it (focusCurrent). The rows themselves stay in CREATION order:
+ *     an earlier version sorted the active branch first, which made the whole
+ *     layout shift depending on which node you opened the tree from (2026-12-03
+ *     user report: 「从不同分支进去，整个树的结构，布局，顺序是一样的」). Locating
+ *     the current position is a scroll/highlight job, not a reordering job.
  *  2. **"Jumping between branches is flaky."** The dialog used to declare a
  *     navigation complete when the leaf ID *changed*, which never happens when
  *     the target IS the current leaf — a very common click (the bottom-most
@@ -220,7 +224,7 @@ export function conversationLevel(entry: TreeEntry): number {
   return 2; // compaction / branch_summary / model_change / label / session_info / custom
 }
 
-/** Pure geometry: rows to render, active branch first, with path flags set. */
+/** Pure geometry: rows in stable creation order, with path flags set. */
 export function flattenTree(roots: TreeNode[], leafId: string | null): { flat: TreeFlatRow[] } {
   const containsActive = new Map<string, boolean>();
   {
@@ -240,11 +244,12 @@ export function flattenTree(roots: TreeNode[], leafId: string | null): { flat: T
     }
   }
   const flat: TreeFlatRow[] = [];
-  const orderedRoots = [...roots].sort((a, b) => Number(containsActive.get(b.entry.id)) - Number(containsActive.get(a.entry.id)));
-  // Render order is pre-order DFS with the active branch first (the current
-  // position is found without scrolling far).
+  // Render order is pre-order DFS over the caller's child arrays. buildTreeFromEntries
+  // appends children in entry order (= creation order), so sibling layout is the
+  // same no matter which node the dialog was opened from; the current position is
+  // found by scrolling to it (focusCurrent), never by reordering (2026-12-03).
   const stack: TreeNode[] = [];
-  for (let i = orderedRoots.length - 1; i >= 0; i -= 1) stack.push(orderedRoots[i]!);
+  for (let i = roots.length - 1; i >= 0; i -= 1) stack.push(roots[i]!);
   while (stack.length) {
     const node = stack.pop()!;
     flat.push({
@@ -255,8 +260,7 @@ export function flattenTree(roots: TreeNode[], leafId: string | null): { flat: T
     });
     // The COLUMN comes from the child's own entry, never from the parent's
     // indent — that is what makes same-level rows line up (conversationLevel).
-    const orderedChildren = [...node.children].sort((a, b) => Number(containsActive.get(b.entry.id)) - Number(containsActive.get(a.entry.id)));
-    for (let i = orderedChildren.length - 1; i >= 0; i -= 1) stack.push(orderedChildren[i]!);
+    for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]!);
   }
   return { flat };
 }

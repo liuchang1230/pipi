@@ -598,15 +598,17 @@ function assistantCopyText(blocks: ChatBlock[]): string {
 
 export const MessageView = memo(function MessageView({ message, onLayoutChange, turnActive }: { message: ChatMessage; onLayoutChange?: () => void; turnActive?: boolean }) {
   if (message.role === "summary") {
-    // pi's compaction summary is a CONTEXT artifact: it was never typed by the
-    // user and never written by the model. Collapsed by default (a real summary
-    // is thousands of characters), and emphatically not a user bubble — see
-    // shared/transcript.ts for the two shapes this arrives in.
+    // Context artifacts: never typed by the user and never written by the
+    // model. Collapsed by default (a real summary is thousands of characters),
+    // and emphatically not a user bubble — see shared/transcript.ts for the
+    // shapes these arrive in. Two kinds: pi's compaction summary, and the
+    // branch summary generated when navigating the session tree with 「摘要」
+    // (used to be dropped, so that navigation looked like it did nothing).
     const text = message.blocks[0]?.kind === "text" ? message.blocks[0].text : "";
     return (
       <details className="chat-msg summary">
         <summary>
-          上下文摘要
+          {message.summaryKind === "branch" ? "分支摘要" : "上下文摘要"}
           {typeof message.tokensBefore === "number" ? `（压缩前约 ${fmtTokens(message.tokensBefore)} tokens）` : ""}
           {" "}
           <span className="chat-msg-summary-hint">点开查看</span>

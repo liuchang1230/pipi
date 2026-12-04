@@ -95,6 +95,31 @@ export const CONTROL_STATUS_KEY = "pipi-control";
 export const CONTROL_TREE_NAV_CANCELLED = "tree-nav-cancelled";
 
 /**
+ * 控制信号取值：会话树导航执行失败（`ctx.navigateTree` throw）。最典型的是
+ * 远端没配模型时「带摘要导航」必败（pi："No model available for summarization"）。
+ * 以前桥只发 notify（给人看），树窗口读不到，要干等满 60/180s 兑底超时才解锁 ——
+ * 用户看到的就是「点了摘要没反应」。对齐 SDK 路：那边 navigate_tree 响应帧
+ * error 立即 toast。
+ */
+export const CONTROL_TREE_NAV_FAILED = "tree-nav-failed";
+
+/**
+ * 把「会话树导航」装进远程桥命令行。RPC 的 prompt 走的是 pi 自己的命令解析
+ * （不是 shell），但它按空白拆 token，所以自定义提示词用 percent-encoding
+ * 装进来（桥里对称解码）——否则含空格/中文的提示词会把旗标序列拆散。
+ * `--request` 故意排在 `--instructions` **前面**：桥对 `--instructions`
+ * 是「吃掉剩余全部 token」的解析，参数排在它后面会被吞进提示词文本，
+ * 回执就再也对不上号（2026-12-03 实测的「摘要不好使」之一）。
+ * 旧版桥吃不解码 percent-encoding（提示词会变成原样编码串，导航本身仍成功），
+ * 目标机扩展落后时会有「同步扩展包」提示（ADR 0019），不另做兼容层。
+ */
+export function treeNavPromptMessage(targetId: string, opts: { summarize?: boolean; instructions?: string; requestId: string }): string {
+  const summarize = opts.summarize ? " --summarize" : "";
+  const instructions = opts.instructions ? ` --instructions ${encodeURIComponent(opts.instructions)}` : "";
+  return `/pipi-tree-nav ${targetId}${summarize} --request ${opts.requestId}${instructions}`;
+}
+
+/**
  * 一条控制信号。
  *
  * `requestId` 是我们发起那次导航时带的请求 id（桥命令 `--request <id>`，扩展原样回来）：
@@ -106,7 +131,7 @@ export const CONTROL_TREE_NAV_CANCELLED = "tree-nav-cancelled";
  * 宁可偶尔提前解锁（树照常 3s 刷新，叶子会自己更新），也不要照旧锁满 60s。
  */
 export interface ControlSignal {
-  kind: typeof CONTROL_TREE_NAV_CANCELLED;
+  kind: typeof CONTROL_TREE_NAV_CANCELLED | typeof CONTROL_TREE_NAV_FAILED;
   requestId: string | null;
 }
 
@@ -128,6 +153,13 @@ export function controlSignalOf(req: Record<string, unknown>): ControlSignal | n
   if (text === CONTROL_TREE_NAV_CANCELLED) return { kind: CONTROL_TREE_NAV_CANCELLED, requestId: null };
   if (text.startsWith(`${CONTROL_TREE_NAV_CANCELLED}:`)) {
     return { kind: CONTROL_TREE_NAV_CANCELLED, requestId: text.slice(CONTROL_TREE_NAV_CANCELLED.length + 1) || null };
+  }
+  // 失败回执（2026-12-03）：同取消回执的骨架 —— 主进程 observeUiRequest 对保留
+  // key 一律放行成控制帧，这里认出它，树窗口才能即时解锁报错，而不是干等满
+  // 60/180s 兑底超时（用户看到的「点了摘要没反应」）。
+  if (text === CONTROL_TREE_NAV_FAILED) return { kind: CONTROL_TREE_NAV_FAILED, requestId: null };
+  if (text.startsWith(`${CONTROL_TREE_NAV_FAILED}:`)) {
+    return { kind: CONTROL_TREE_NAV_FAILED, requestId: text.slice(CONTROL_TREE_NAV_FAILED.length + 1) || null };
   }
   return null;
 }

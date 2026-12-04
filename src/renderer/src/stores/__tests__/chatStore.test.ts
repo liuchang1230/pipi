@@ -1744,6 +1744,31 @@ describe("compaction summary in the transcript", () => {
     useChatStore.getState().initMessages(T, []);
     expect(useChatStore.getState().states[T]!.lastCompactionSummary).toBeUndefined();
   });
+
+  // 分支摘要（/tree 导航时「带摘要」生成的）与压缩摘要同属「上下文工件」：
+  // pi 把它投影为 role:"branchSummary" 的消息（shared/transcript.ts），历史路径
+  // （get_messages / 会话文件）都会带出来。initMessages 曾把它静默丢弃，导致
+  // 「导航时生成摘要」在转录里永远看不到 —— 功能看起来「不好使」。
+  it("renders a branchSummary message as a summary row instead of dropping it", () => {
+    useChatStore.getState().initMessages(T, [
+      { role: "user", content: [{ type: "text", text: "先看看 A 方案" }], timestamp: 1 },
+      { role: "assistant", content: [{ type: "text", text: "A 方案的分析" }], timestamp: 2 },
+      {
+        role: "branchSummary",
+        summary: "The user explored a different conversation branch before returning here.\n\n## Goal\n评估 A 方案",
+        fromId: "m2",
+        timestamp: 3,
+      },
+      { role: "user", content: [{ type: "text", text: "回到主线继续" }], timestamp: 4 },
+    ]);
+    const messages = useChatStore.getState().states[T]!.messages;
+    expect(messages.map((m) => m.role)).toEqual(["user", "assistant", "summary", "user"]);
+    expect(messages[2]!.blocks[0]).toMatchObject({ kind: "text" });
+    if (messages[2]!.blocks[0].kind !== "text") return;
+    expect(messages[2]!.blocks[0].text).toContain("评估 A 方案");
+    // 分支摘要没有 tokensBefore（那是压缩摘要的字段），不该编造数字
+    expect(messages[2]!.tokensBefore).toBeUndefined();
+  });
 });
 
 describe("extension errors are host faults, not model failures (2026-10-12)", () => {

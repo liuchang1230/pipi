@@ -46,10 +46,17 @@ describe("flattenTree", () => {
     expect(rows.filter((r) => r.isCurrent).map((r) => r.node.entry.id)).toEqual(["leaf"]);
   });
 
-  it("puts the active branch first so the current position is found without scrolling far", () => {
-    const rows = flat("leaf");
-    // Roots: r (contains the leaf) must precede x.
-    expect(rows[0]?.node.entry.id).toBe("r");
+  it("keeps sibling order stable no matter which node the tree was opened from", () => {
+    // 2026-12-03: the rows used to be re-sorted with the active branch first,
+    // so opening the dialog from a different node rearranged the siblings (the
+    // user: 「从不同分支进去，整个树的结构，布局，顺序是一样的，不然容易乱」).
+    // Order is now creation order for EVERY entry point; locating the current
+    // position is the renderer's scroll job (focusCurrent), never a reorder.
+    const rowsFromLeaf = flat("leaf").map((r) => r.node.entry.id);
+    const rowsFromOther = flat("y").map((r) => r.node.entry.id);
+    expect(rowsFromOther).toEqual(rowsFromLeaf); // same layout from any entry
+    // …and that stable order is the creation order of the entries themselves.
+    expect(rowsFromLeaf).toEqual(["r", "a", "b", "leaf", "x", "y"]);
   });
 
   it("marks nothing as active without a leaf (a fresh/empty session)", () => {
@@ -174,8 +181,8 @@ describe("conversationLevel (the column a row belongs in)", () => {
     const rows = flattenTree(tree, "a3").flat;
     expect(rows.find((r) => r.node.entry.id === "u2")?.indent).toBe(0);
     expect(rows.find((r) => r.node.entry.id === "u3")?.indent).toBe(0);
-    // The active branch is listed first, so u3 (which holds the leaf) is the
-    // non-last sibling here; the graph draws that fork (see tree-graph tests).
+    // Siblings stay in creation order (u2 before u3) regardless of which one is
+    // current; the graph draws that fork (see tree-graph tests).
   });
 
   it("gives every row at one level the same indent, mark or no mark", () => {
@@ -189,9 +196,9 @@ describe("conversationLevel (the column a row belongs in)", () => {
     const rows = flattenTree(tree, "a2").flat;
     expect(rows.map((r) => [r.node.entry.id, r.indent])).toEqual([
       ["r", 2],
-      ["u2", 0], // active branch first
+      ["u1", 0], // creation order — u1 was prompted first, even though u2 is current
+      ["u2", 0],
       ["a2", 1],
-      ["u1", 0],
     ]);
     // u2 is an open branch (u1 follows it), so its reply continues the │ — and
     // nothing inherits a line from u1, which has no children.

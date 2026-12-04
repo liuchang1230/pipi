@@ -57,7 +57,7 @@ import { isInternalProbeId } from "../../../shared/transcript";
 import { flattenTree, isAlreadyAtTarget, isNavigationSettled, nearestVisibleAncestor, type TreeFlatRow } from "../../../shared/tree-layout";
 import { computeTreeGraph, emptyGraphRow, GRAPH_LANE_W, type TreeGraphRow } from "../../../shared/tree-graph";
 import { activeFolds, applyVisibility, foldedAwayIds, formatEntryTime, type TreeFilterMode } from "../../../shared/tree-view";
-import { CONTROL_TREE_NAV_CANCELLED } from "../../../shared/extension-ui";
+import { CONTROL_TREE_NAV_CANCELLED, CONTROL_TREE_NAV_FAILED, treeNavPromptMessage } from "../../../shared/extension-ui";
 import { TreeDock, type DockSelection, type SummaryChoice } from "./TreeDock";
 import { canRollbackFiles, canStartNavigation, dockPhase, type NavPhase } from "./tree-dock";
 import type { UiRequest } from "./UiDialog";
@@ -1378,9 +1378,11 @@ export function TreeDialog({
           }
         : {
             type: "prompt",
-            // `--request <id>`：扩展取消这次导航时原样回传，app 据此分辨
-            // 「哪一次被取消了」（改主意时两次导航会重叠）。
-            message: `/pipi-tree-nav ${targetId}${summarize ? " --summarize" : ""}${instructions ? ` --instructions ${instructions}` : ""} --request ${requestId}`,
+            // `--request <id>`：扩展取消/失败时原样回传，app 据此分辨「哪一次没
+            // 走完」（改主意时两次导航会重叠）。组装在 shared（treeNavPromptMessage）：
+            // --request 排在 --instructions 前面（旧桥「吃掉剩余全部」的解析会把它
+            // 吞进提示词），提示词 percent-encoding（含空格/中文不再拆散旗标）。
+            message: treeNavPromptMessage(targetId, { summarize: !!summarize, instructions, requestId }),
           };
     void window.api.tab.rpcSend(tabId, cmd);
     // Poll get_tree until the leaf moves (or timeout) — navigateTree executes
@@ -1509,7 +1511,8 @@ export function TreeDialog({
    */
   useEffect(() => {
     const off = window.api.onControl(tabId, (control) => {
-      if (control.kind !== CONTROL_TREE_NAV_CANCELLED) return;
+      const kind = control.kind;
+      if (kind !== CONTROL_TREE_NAV_CANCELLED && kind !== CONTROL_TREE_NAV_FAILED) return;
       // 只认**自己那一次**的回执：改主意时（提问还停在栏里就换目标），上一次的
       // 取消回执会晚到，不能拿它把新一次的等待清掉 —— 否则新导航真的执行了，
       // 而 app 不再等它，窗口一直不关（2026-10-16 实测）。
@@ -1520,10 +1523,17 @@ export function TreeDialog({
       setNavigatingId(null);
       setNavStartedAt(null);
       // 只把「正在导航」那一相收回去：若用户已经点了新的「导航到这里」（正在选摘要 /
-      // 写提示词），这条信号是**上一次**导航的取消回执 —— 不能把它刚打开的问题关掉
+      // 写提示词），这条信号是**上一次**导航的回执 —— 不能把它刚打开的问题关掉
       // （用户报的「想重新选一个会话导航」正好走这条路）。
       setNavPhase((p) => (p === "navigating" ? "idle" : p));
-      useUiStore.getState().showToast("导航已取消", "ok");
+      // 失败回执（2026-12-03）：远端桥在 ctx.navigateTree throw 时发（最典型：
+      // 远端没配模型，带摘要导航必败）。以前只有 notify（给人看），树窗口读不到，
+      // 只能干等 60/180s 兑底超时 —— 用户看到的就是「点了摘要没反应」。
+      if (kind === CONTROL_TREE_NAV_FAILED) {
+        useUiStore.getState().showToast("导航失败（详见聊天区的错误提示）", "err");
+      } else {
+        useUiStore.getState().showToast("导航已取消", "ok");
+      }
     });
     return off;
     // eslint-disable-next-line react-hooks/exhaustive-deps
