@@ -68,7 +68,16 @@ function readProjects(): ProjectEntry[] {
   // Corrupt JSON used to return [] — and the next add() then wrote that empty
   // list back, destroying every project. Now the file is kept as .corrupt-<ts>,
   // writes to it are refused, and the problem is reported (json-store.ts).
-  return readJsonRecoverable<ProjectEntry[]>(projectsPath(), [], (raw) => (Array.isArray(raw) ? (raw as ProjectEntry[]) : null)).value;
+  const { value } = readJsonRecoverable<ProjectEntry[]>(projectsPath(), [], (raw) => (Array.isArray(raw) ? (raw as ProjectEntry[]) : null));
+  // 旧条目可能存着 `Ubuntu-22.04:agent` 这种带发行版前缀的项目名（2026-12-08
+  // 起不再生成，见 addWslProject / wslProjectName）：在读入口剥一次。名字从不
+  // 被反解析（去重键是 distro+path），剥前缀、保留前缀后的原名即可——用户
+  // 可能手改过名字，不按路径重推；下次任意写盘自然落成新形状。
+  return value.map((p) =>
+    p.type === "wsl" && p.name.startsWith(`${p.distro}:`)
+      ? { ...p, name: p.name.slice(p.distro.length + 1) }
+      : p,
+  );
 }
 
 function writeProjects(projects: ProjectEntry[]): void {
@@ -129,6 +138,15 @@ function projectNameFromPath(path: string): string {
   return clean.split("/").pop() || clean;
 }
 
+/** WSL 项目名 = 路径末段，不带发行版前缀（2026-12-08，用户「WSL 下的会话没
+ *  必要带 Ubuntu-22.04 这个前缀」）：发行版本身已是侧栏 WSL 连接节点与标签
+ *  企鹅图标的上下文，名字里再拼一遍是纯重复；本地/远程项目从来都是裸末段，
+ *  WSL 不该是例外。`~` 没有末段，退回发行版名。旧条目的前缀在读入口剥
+ *  （readProjects）。 */
+function wslProjectName(distro: string, path: string): string {
+  return path === "~" ? distro : projectNameFromPath(path);
+}
+
 export function listProjects(): ProjectEntry[] {
   return readProjects().sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -186,7 +204,8 @@ export function addWslProject(distro: string, path: string): ProjectEntry {
   const resolvedPath = path || "~";
   const existing = projects.find((p) => p.type === "wsl" && p.distro === distro && p.path === resolvedPath);
   if (existing) return existing;
-  const name = distro === resolvedPath || resolvedPath === "~" ? distro : `${distro}:${projectNameFromPath(resolvedPath)}`;
+  // 项目名 = 路径末段，不带发行版前缀（见 wslProjectName）。
+  const name = wslProjectName(distro, resolvedPath);
   const entry: ProjectEntry = {
     id: `wsl-${now}`,
     type: "wsl",

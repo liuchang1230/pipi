@@ -5,6 +5,7 @@
  * to the renderer are relative to the project root; reads resolve relative to
  * root with a containment check so the renderer can never escape cwd.
  */
+import { documentFormat, DOCUMENT_MAX_BYTES } from "../shared/document-preview";
 import { readdir, readFile, stat, mkdir, open as fspOpen } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 
@@ -45,6 +46,7 @@ export type PreviewPayload = {
   bytes: number;
   isBinary: boolean;
   image?: ImagePayload;
+  document?: import("../shared/document-preview").DocumentPreviewPayload;
   truncated?: boolean;
   error?: string;
 };
@@ -188,6 +190,12 @@ export async function readPreviewFromAbs(
   relPath: string
 ): Promise<PreviewPayload> {
   const st = await stat(abs);
+  const format = documentFormat(relPath);
+  if (format) {
+    if (st.size > DOCUMENT_MAX_BYTES) return { content: "", bytes: st.size, isBinary: true, error: "Office 文件超过 10MB 预览上限" };
+    const buf = await readFile(abs);
+    return { content: "", bytes: buf.length, isBinary: true, document: { format, base64: buf.toString("base64") } };
+  }
   if (st.size <= TEXT_PREVIEW_MAX_BYTES) {
     const buf = await readFile(abs);
     const isBinary = isBinaryBuffer(buf);

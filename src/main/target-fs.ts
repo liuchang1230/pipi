@@ -30,6 +30,7 @@
  * IPC boundary.
  */
 import { posix as posixPath, win32 as winPath } from "node:path";
+import { documentFormat, DOCUMENT_MAX_BYTES } from "../shared/document-preview";
 import { isBinaryBuffer, imagePayloadOf, rasterImageMimeOf, type FileNode, type PreviewPayload } from "./file-tree";
 import type { RemoteOpts } from "./pty";
 import { buildRemoteKey } from "./pty";
@@ -701,6 +702,12 @@ async function preview(relPath: string, native: string, channel: Channel): Promi
   const st = await statOrNull(channel, native);
   if (!st) throw notFound(relPath);
   const size = st.size;
+  const format = documentFormat(relPath);
+  if (format) {
+    if (size > DOCUMENT_MAX_BYTES) return { content: "", bytes: size, isBinary: true, error: "Office 文件超过 10MB 预览上限" };
+    const buf = await viaChannel(native, () => channel.readAll(native));
+    return { content: "", bytes: buf.length, isBinary: true, document: { format, base64: buf.toString("base64") } };
+  }
   if (size <= TEXT_PREVIEW_MAX_BYTES) {
     return payloadOf(await viaChannel(native, () => channel.readAll(native)), relPath);
   }

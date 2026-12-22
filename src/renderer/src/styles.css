@@ -86,7 +86,7 @@
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   border: 2px solid transparent;
   background-clip: content-box;
 }
@@ -132,7 +132,10 @@ html, body, #root {
    right:26px keeps it clear of the terminal's right-edge scrollbar so a
    scrollbar-thumb drag never hits the button. */
 .pane-resizer.right-resizer {
-  position: relative;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 69;
 }
 .viewer-expand-btn {
   position: absolute;
@@ -146,7 +149,7 @@ html, body, #root {
   justify-content: center;
   border: 1px solid var(--border);
   border-right: none;
-  border-radius: 8px 0 0 8px;
+  border-radius: var(--radius-md) 0 0 8px;
   background: var(--bg-panel);
   color: var(--text-dim);
   font-size: 11px;
@@ -252,7 +255,7 @@ html, body, #root {
   padding: 3px 6px;
   background: var(--bg-input);
   border: 1px solid var(--accent);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   color: var(--text);
   font-family: var(--mono);
   outline: none;
@@ -264,7 +267,7 @@ html, body, #root {
   color: var(--text);
   cursor: pointer;
   padding: 4px 6px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   font-size: 14px;
   display: inline-flex;
   align-items: center;
@@ -304,7 +307,7 @@ html, body, #root {
   /* line-height: 0 + a 1px box keeps the button (14px) no taller than the
      10px label's line box, so adding it does not change the panel label row. */
   padding: 1px 3px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   line-height: 0;
   font-size: 12px;
   display: inline-flex;
@@ -394,7 +397,7 @@ body.is-row-resizing * { cursor: inherit; }
    also used by the /tree dialog, which keeps its own flat row style. */
 .sidebar .tree-row {
   margin: 0 4px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
 }
 .sidebar .tree-row.previewed {
   background: var(--accent-dim, rgba(138, 190, 183, 0.14));
@@ -406,7 +409,7 @@ body.is-row-resizing * { cursor: inherit; }
   font-size: 10px;
   color: var(--accent, #8abeb7);
   border: 1px solid currentColor;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 0 5px;
   flex: 0 0 auto;
 }
@@ -421,7 +424,7 @@ body.is-row-resizing * { cursor: inherit; }
   margin: 8px 16px 0;
   padding: 8px 12px;
   border: 1px solid var(--border, #e2e8f0);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--surface-alt, #f8fafc);
   color: var(--muted, #64748b);
   font-size: 12px;
@@ -439,7 +442,7 @@ body.is-row-resizing * { cursor: inherit; }
   z-index: 201;
   background: var(--bg-panel);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
   padding: 4px;
   min-width: 140px;
@@ -455,7 +458,7 @@ body.is-row-resizing * { cursor: inherit; }
   padding: 7px 10px;
   background: transparent;
   border: none;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   color: var(--text);
   font-size: 12.5px;
   cursor: pointer;
@@ -490,7 +493,7 @@ body.is-row-resizing * { cursor: inherit; }
   border: 1px solid var(--border);
   background: transparent;
   color: var(--text-dim);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   width: 18px;
   height: 18px;
   line-height: 16px;
@@ -519,7 +522,7 @@ body.is-row-resizing * { cursor: inherit; }
   gap: 8px;
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--bg-input);
 }
 .model-row-main {
@@ -547,11 +550,11 @@ body.is-row-resizing * { cursor: inherit; }
 }
 .model-chip {
   max-width: 100%;
-  padding: 2px 6px;
+  padding: 2px var(--chip-pad-x);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--text-dim);
-  font-size: 11px;
+  font-size: var(--chip-fs);
   line-height: 16px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -616,7 +619,7 @@ body.is-row-resizing * { cursor: inherit; }
 }
 .model-edit-card {
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 8px 10px;
   background: var(--bg-panel);
 }
@@ -718,12 +721,6 @@ body.is-row-resizing * { cursor: inherit; }
   padding-left: 4px;
 }
 .wsl-connection > .project-row:not(.wsl-connected) {
-  opacity: 0.8;
-}
-.wsl-connect-hint {
-  color: var(--accent);
-  font-size: 11px;
-  margin-left: 2px;
   opacity: 0.8;
 }
 /* WSL distro dot: same readout as the remote servers' — green = distro
@@ -889,7 +886,7 @@ body.is-row-resizing * { cursor: inherit; }
   padding: 6px 10px;
   background: none;
   border: none;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   color: var(--text);
   font-size: 13px;
   text-align: left;
@@ -1010,7 +1007,7 @@ body.is-row-resizing * { cursor: inherit; }
  * with reduced motion. */
 .tab-status { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; background: var(--accent); }
 .tab-status.working { animation: tab-connection-pulse 1.2s ease-in-out infinite; }
-.tab-status.blocked { background: var(--warning, #d7a100); box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning, #d7a100) 28%, transparent); }
+.tab-status.blocked { background: var(--warning); box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning) 28%, transparent); }
 .tab-status.done { background: var(--success); }
 .tab-status.error { background: var(--danger); }
 .tab-status.idle { display: none; }
@@ -1059,7 +1056,7 @@ body.is-row-resizing * { cursor: inherit; }
   font-size: 14px;
   line-height: 1;
   padding: 0 2px;
-  border-radius: 2px;
+  border-radius: var(--radius-sm);
   /* Revealed on hover / on the active tab instead of always-on: a wall of ×
    * buttons competes with the labels. Keyboard focus still shows it. */
   opacity: 0;
@@ -1085,7 +1082,7 @@ body.is-row-resizing * { cursor: inherit; }
   max-width: 420px;
   padding: 6px 10px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--bg-panel);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   color: var(--text);
@@ -1185,6 +1182,13 @@ body.is-row-resizing * { cursor: inherit; }
 
 /* --- Right: file viewer --- */
 .viewer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  z-index: 68;
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
@@ -1194,6 +1198,36 @@ body.is-row-resizing * { cursor: inherit; }
   contain: layout paint;
   /* `will-change: width` 曾经配合 160ms 宽度动画存在。width 本来就不可合成，
      这个提示只换来一个常驻图层的显存；动画去掉后它没有任何收益。 */
+}
+/* One tinted material, not two stacked opaque surfaces. Blur removes the
+   underlying text detail; the tint preserves foreground reading contrast. */
+@supports (backdrop-filter: blur(18px)) {
+  .viewer:not(.collapsed),
+  .viewer.fullscreen {
+    background: color-mix(in srgb, var(--bg-panel) 52%, transparent);
+    backdrop-filter: blur(24px) saturate(1.15);
+  }
+  .viewer > .viewer-body,
+  .viewer > .viewer-content,
+  .viewer > .viewer-editing,
+  .viewer > .changes-panel {
+    background: transparent;
+  }
+}
+/* The imported GitHub highlight theme supplies a white code background in
+   light mode (and our dark override another solid one). The viewer owns its
+   reading surface; highlighted source must not paint a separate rectangle. */
+.viewer .viewer-content.code-view > code.hljs {
+  background: transparent;
+  color: var(--text);
+  padding: 0;
+}
+@media (prefers-reduced-transparency: reduce) {
+  .viewer:not(.collapsed),
+  .viewer.fullscreen {
+    background: var(--bg-panel);
+    backdrop-filter: none;
+  }
 }
 .viewer.collapsed {
   min-width: 0;
@@ -1456,7 +1490,7 @@ body.is-row-resizing * { cursor: inherit; }
   max-width: 100%;
   display: block;
   margin: 8px 0;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 .markdown-img-loading,
 .markdown-img-failed {
@@ -1467,6 +1501,26 @@ body.is-row-resizing * { cursor: inherit; }
 }
 .markdown-img-failed {
   color: var(--danger);
+}
+/* --- 数学（KaTeX，懒加载 chunk）---
+   块级公式居中可横向滚动（长公式不撑破气泡）；行内公式随文字流排。
+   katex-display 是 katex 自带的块容器，这里只补充滚动与边距。 */
+.markdown-body .math-katex-display {
+  display: block;
+  margin: 10px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.markdown-body .math-katex-display .katex-display {
+  margin: 0;
+}
+.markdown-body .math-katex-inline {
+  display: inline-block;
+}
+.markdown-body .math-raw {
+  font-family: var(--mono, monospace);
+  font-size: 12px;
+  color: var(--text-dim);
 }
 .markdown-body h1,
 .markdown-body h2,
@@ -1502,7 +1556,7 @@ body.is-row-resizing * { cursor: inherit; }
   background: var(--markdown-code-bg);
   color: var(--markdown-code-text);
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 /* 代码块：无边框悬浮卡片（percho 的 rounded-xl + shadow-soft，层次靠阴影不靠框）。 */
 .markdown-body pre {
@@ -1520,6 +1574,9 @@ body.is-row-resizing * { cursor: inherit; }
   padding: 0;
   font-size: 12px;
   line-height: 1.5;
+  /* 多行内容（代码 / ASCII 图）用带 CJK 等宽的栈：中文一墨等于拉丁两墨，
+     框线图列才能对齐（与终端同栈，见 theme-tokens 的 MONO_CJK_STACK）。 */
+  font-family: var(--mono-cjk);
 }
 .markdown-body table {
   border-collapse: collapse;
@@ -1543,6 +1600,14 @@ body.is-row-resizing * { cursor: inherit; }
   text-underline-offset: 2px;
 }
 .markdown-body a:hover { color: var(--markdown-link-hover); }
+/* 文件链接前置类型图标（link-icon.ts）：视觉上与正文文字同色系、略淡一档，
+   尺寸 1em 随字号，用 vertical-align 压回基线。 */
+.markdown-body a .markdown-link-icon {
+  font-size: 0.92em;
+  margin-right: 4px;
+  vertical-align: -0.09em;
+  opacity: 0.85;
+}
 .markdown-body hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
 .markdown-body img { max-width: 100%; }
 
@@ -1555,7 +1620,7 @@ body.is-row-resizing * { cursor: inherit; }
   font-size: 14px;
   padding: 4px 7px;
   line-height: 1;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1583,7 +1648,7 @@ textarea:focus-visible,
   cursor: pointer;
   font-size: 12px;
   padding: 4px 12px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   line-height: 1.2;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1613,7 +1678,7 @@ textarea:focus-visible,
   justify-content: center;
   z-index: 100;
 }
-/* Extension UI dialogs (pi-rewind's "Restore Options" on tree navigation,
+/* Extension UI dialogs (restore prompts on tree navigation,
    ask-user-question prompts, …) must stay ABOVE app dialogs like the tree
    dialog — otherwise they render behind it and navigation hangs waiting for
    an answer nobody can see. Below toasts (1000) so transient notices stay
@@ -1671,7 +1736,7 @@ textarea:focus-visible,
 .dialog-tab {
   padding: 6px 14px;
   border: 1px solid var(--border);
-  border-radius: 6px 6px 0 0;
+  border-radius: var(--radius-sm) 6px 0 0;
   background: var(--bg-input);
   color: var(--text-dim);
   font-size: 13px;
@@ -1700,7 +1765,7 @@ textarea:focus-visible,
   padding: 8px 10px;
   background: var(--bg-input);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--text);
   font-size: 13px;
   font-family: var(--mono);
@@ -1724,18 +1789,18 @@ textarea:focus-visible,
   margin-top: 12px;
   padding: 8px 10px;
   background: var(--bg-input);
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
 }
 .dialog-note code {
   font-family: var(--mono);
   background: var(--hover-strong);
   padding: 1px 4px;
-  border-radius: 2px;
+  border-radius: var(--radius-sm);
 }
 .dialog-error {
-  color: var(--danger, #e5534b);
+  color: var(--danger);
   background: transparent;
-  border: 1px solid var(--danger, #e5534b);
+  border: 1px solid var(--danger);
 }
 .dialog-status {
   font-size: 12px;
@@ -1804,7 +1869,7 @@ textarea:focus-visible,
 .onboarding-body p { color: var(--text-dim); line-height: 1.7; margin-bottom: 20px; }
 .onboarding-choice-row { display: flex; gap: 8px; margin-bottom: 14px; }
 .onboarding-text-action { display: block; padding: 0; margin-top: 14px; }
-.onboarding-tip { padding: 10px 12px; margin-bottom: 20px; color: var(--text-dim); background: var(--bg-input); border-radius: 6px; line-height: 1.6; }
+.onboarding-tip { padding: 10px 12px; margin-bottom: 20px; color: var(--text-dim); background: var(--bg-input); border-radius: var(--radius-sm); line-height: 1.6; }
 .onboarding-actions { justify-content: flex-end; }
 .onboarding-actions .btn:first-child { margin-right: auto; }
 
@@ -1818,7 +1883,7 @@ textarea:focus-visible,
   color: var(--accent);
   padding: 6px 10px;
   background: var(--bg-input);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   margin-bottom: 10px;
   overflow: hidden;
   white-space: nowrap;
@@ -1833,7 +1898,7 @@ textarea:focus-visible,
   max-height: 260px;
   overflow-y: auto;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
 }
 .picker-row {
   display: flex;
@@ -1860,7 +1925,7 @@ textarea:focus-visible,
   transform: translateX(-50%);
   max-width: min(560px, calc(100vw - 32px));
   padding: 10px 24px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   font-size: 13px;
   line-height: 1.45;
   z-index: 1000;
@@ -1913,10 +1978,10 @@ textarea:focus-visible,
   gap: 8px;
   max-width: min(520px, calc(100vw - 48px));
   padding: 8px 10px 8px 14px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--warning) 14%, transparent);
   border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
-  color: var(--warning, #f9e2af);
+  color: var(--warning);
   font-size: 12px;
   line-height: 1.4;
   z-index: 1000;
@@ -1980,7 +2045,7 @@ textarea:focus-visible,
   gap: 12px;
   max-width: min(520px, calc(100vw - 48px));
   padding: 12px 12px 12px 14px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--danger) 12%, transparent);
   border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
   color: var(--fg, #cdd6f4);
@@ -2006,7 +2071,7 @@ textarea:focus-visible,
 .failure-row-head { display: flex; align-items: baseline; gap: 8px; }
 .failure-code {
   flex: none; opacity: 0.75; text-transform: uppercase; font-size: 10px;
-  border: 1px solid currentColor; border-radius: 4px; padding: 0 4px;
+  border: 1px solid currentColor; border-radius: var(--radius-sm); padding: 0 4px;
 }
 .failure-row-title { flex: 1 1 auto; font-weight: 600; }
 .failure-time { flex: none; opacity: 0.6; font-size: 11px; }
@@ -2069,6 +2134,10 @@ textarea:focus-visible,
 }
 .chat-scroll {
   flex: 1;
+  /* Keep the original message line width behind the overlay, but expose a
+     narrower scrollport so its horizontal scrollbar stays reachable. */
+  width: calc(100% - var(--chat-preview-overlap, 0px));
+  overflow-x: auto;
   overflow-y: auto;
   min-height: 0;
   padding: var(--space-4) clamp(16px, 2vw, 32px) var(--space-2);
@@ -2089,7 +2158,7 @@ textarea:focus-visible,
   /* 满宽阅读：不再自设阅读栏（曾用 860px，三栏布局下两侧留白过大——用户
      2026-10-17 指出）。行宽由内边距控制，窗宽变化时留白随视口轻微伸缩
      （16–32px），永远不出现「中间一条、两边空半屏」。只改宽度，不动高度。 */
-  width: 100%;
+  width: calc(100% + var(--chat-preview-overlap, 0px));
 }
 /*
  * 状态浮层：钉在可见盒上（滚动容器的兄弟，不随内容滚动），底部堆栈贴着
@@ -2163,7 +2232,7 @@ textarea:focus-visible,
   margin: 8px 0;
   padding: 8px 12px;
   border: 1px solid var(--danger);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--danger);
   font-size: 12px;
 }
@@ -2178,7 +2247,7 @@ textarea:focus-visible,
   margin: 8px 0;
   padding: 8px 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--text-dim);
   font-size: 12px;
   animation: chat-banner-pulse 1.6s ease-in-out infinite;
@@ -2199,7 +2268,7 @@ textarea:focus-visible,
   margin: 8px 0;
   padding: 8px 12px;
   border: 1px solid color-mix(in srgb, var(--text-dim) 40%, transparent);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--accent) 6%, transparent);
   color: var(--text-dim);
   font-size: 12px;
@@ -2230,7 +2299,7 @@ textarea:focus-visible,
   cursor: pointer;
   padding: 6px 10px;
   border: 1px dashed var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--text-dim);
   font-size: 12px;
 }
@@ -2241,7 +2310,7 @@ textarea:focus-visible,
   margin-top: 6px;
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   max-height: 420px;
   overflow: auto;
 }
@@ -2249,7 +2318,7 @@ textarea:focus-visible,
   margin-top: 8px;
   padding: 6px 10px;
   border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--danger);
   font-size: 12px;
   background: color-mix(in srgb, var(--danger) 8%, transparent);
@@ -2266,7 +2335,7 @@ textarea:focus-visible,
   margin: 8px 0;
   padding: 6px 10px;
   border: 1px dashed var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--text-dim);
   font-size: 12px;
   text-align: center;
@@ -2285,9 +2354,10 @@ textarea:focus-visible,
   justify-content: flex-end;
 }
 .chat-bubble.user {
-  /* 中性气泡（percho）：不带强调色调——强调色只用在「可操作」上。
-     16px 圆角 + 右下 8px 的尾巴；层次用 shadow-soft，不用边框。 */
-  background: var(--bubble);
+  /* 用户气泡（2026-12-05）：--user-bg 带强调色调，与 AI 的中性气泡拉开。
+     文字仍是 --text：颜色区分靠底色，不靠把正文染成强调色。16px 圆角 +
+     右下 8px 的尾巴；层次用 shadow-soft，不用边框。 */
+  background: var(--user-bg);
   color: var(--text);
   padding: 10px 16px;
   border-radius: var(--radius-xl) var(--radius-xl) var(--radius-md) var(--radius-xl);
@@ -2404,7 +2474,7 @@ textarea:focus-visible,
   border-color: var(--danger);
 }
 .chat-tool.error .chat-tool-head {
-  background: color-mix(in srgb, var(--danger, var(--danger)) 7%, transparent);
+  background: color-mix(in srgb, var(--danger)) 7%, transparent);
 }
 .chat-tool-head {
   display: flex;
@@ -2468,8 +2538,8 @@ textarea:focus-visible,
 .chat-tool-chip.chip-fail {
   color: var(--danger);
 }
-.diffstat-add { color: var(--success, var(--success)); }
-.diffstat-del { color: var(--danger, var(--danger)); }
+.diffstat-add { color: var(--success)); }
+.diffstat-del { color: var(--danger)); }
 .chat-tool-status {
   flex: 0 0 auto;
   font-size: 12px;
@@ -2495,7 +2565,7 @@ textarea:focus-visible,
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-  font: 12px/1.5 var(--mono);
+  font: 12px/1.5 var(--mono-cjk);
 }
 .chat-tool-command-meta {
   margin-bottom: 5px;
@@ -2509,7 +2579,7 @@ textarea:focus-visible,
   border-top: 1px solid var(--border);
   max-height: 160px;
   overflow: auto;
-  font-family: var(--mono);
+  font-family: var(--mono-cjk);
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -2531,7 +2601,7 @@ textarea:focus-visible,
   padding: 8px 10px;
   max-height: 200px;
   overflow: auto;
-  font-family: var(--mono);
+  font-family: var(--mono-cjk);
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -2546,7 +2616,7 @@ textarea:focus-visible,
   margin: 0 10px 8px;
   padding: 5px 8px;
   border: 1px dashed var(--border);
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-dim);
   font-size: 11px;
@@ -2562,7 +2632,7 @@ textarea:focus-visible,
   margin: 8px 10px;
   padding: 7px 9px;
   border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   color: var(--warning);
   font-size: 11px;
   line-height: 1.45;
@@ -2627,7 +2697,7 @@ textarea:focus-visible,
   display: block;
   padding: 2px 6px;
   border: none;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-dim);
   font-size: 11px;
@@ -2635,6 +2705,116 @@ textarea:focus-visible,
 }
 .chat-ext-widget-more:hover { color: var(--accent); background: var(--hover-faint); }
 .chat-ext-widget-note { padding: 2px 6px; color: var(--text-dim); font-size: 11px; font-style: italic; }
+
+/* ---- pi-subagents 异步状态树（subagent-async widget 的结构化渲染） ---- */
+.chat-async-widget { white-space: normal; }
+.chat-async-head { padding: 2px 6px; color: var(--text-dim); }
+.chat-async-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-height: 1.5em;
+  overflow: hidden;
+}
+.chat-async-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 异步树的状态点已并入上方统一状态点块（.status-dot）。 */
+.chat-async-omitted { padding: 2px 6px; color: var(--text-dim); font-style: italic; }
+
+/* ---- pi-subagents 回实行（custom 消息投影，shared/subagent-notice.ts） ---- */
+.chat-msg.notice > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: 12px;
+  padding: 2px 0;
+}
+.chat-msg.notice > summary::-webkit-details-marker { display: none; }
+/* 回执的状态点已并入上方统一状态点块（.status-dot）。 */
+.chat-notice-label { color: var(--text-dim); font-weight: 600; }
+.chat-msg.notice.notice-fail > summary { color: var(--danger); }
+.chat-notice-body {
+  padding: 4px 0 4px 13px;
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* ---- `!命令` 折叠卡（bashExecution，与终端 BashExecutionComponent 同信息） ---- */
+.chat-msg.bash > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  padding: 2px 0;
+  font-size: 12px;
+}
+.chat-msg.bash > summary::-webkit-details-marker { display: none; }
+.chat-bash-label { flex: none; color: var(--text-dim); font-family: var(--mono); font-weight: 700; }
+.chat-bash-cmd {
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-bash-chip {
+  flex: none;
+  padding: 0 var(--chip-pad-x);
+  border-radius: var(--chip-radius);
+  background: var(--chip-bg);
+  color: var(--text-dim);
+  font-size: var(--chip-fs);
+}
+.chat-bash-chip.fail { color: var(--danger); }
+.chat-msg.bash.bash-fail > summary { color: var(--danger); }
+.chat-bash-output {
+  margin: 4px 0 4px 16px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--hover-faint);
+  color: var(--text-dim);
+  font-family: var(--mono-cjk);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* ---- skill 调用折叠块（`<skill>` user 消息，与终端 SkillInvocationMessageComponent 同信息） ---- */
+.chat-msg.skillblock { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.chat-skill-block > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  padding: 2px 0;
+  font-size: 12px;
+}
+.chat-skill-block > summary::-webkit-details-marker { display: none; }
+.chat-skill-name { color: var(--accent); font-weight: 600; }
+.chat-skill-loc { color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-skill-content {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--hover-faint);
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+}
 .chat-ext-editor-hint {
   display: flex;
   align-items: center;
@@ -2642,7 +2822,7 @@ textarea:focus-visible,
   margin: 0 0 6px;
   padding: 5px 8px;
   border: 1px dashed var(--border);
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   color: var(--text-dim);
   font-size: 11px;
 }
@@ -2676,7 +2856,7 @@ textarea:focus-visible,
  * "no response" is a suspicion (the reconnect button resolves it), not a
  * confirmed exit like the bar above. */
 .chat-unresponsive-bar {
-  background: color-mix(in srgb, var(--warning, #d69e2e) 12%, transparent);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
   color: var(--text);
 }
 .chat-unresponsive-bar span {
@@ -2688,9 +2868,49 @@ textarea:focus-visible,
   flex: 0 0 auto;
   border-top: 1px solid var(--border);
   padding: var(--space-3) clamp(16px, 2vw, 32px) var(--space-3);
-  background: var(--bg-panel);
+  background: var(--bg);
   position: relative;
 }
+.chat-composer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-soft);
+}
+.chat-composer-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+}
+.chat-header-left .chat-header-btn {
+  max-width: min(240px, 50vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-add-attachment {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 23px;
+  cursor: pointer;
+  flex: none;
+}
+.chat-add-attachment:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.chat-add-attachment:disabled { opacity: 0.45; cursor: default; }
+.chat-attachments { display: flex; flex-wrap: wrap; gap: var(--space-3); padding: var(--space-4) var(--space-4) 0; }
+.chat-attachment { display: flex; align-items: center; gap: var(--space-2); max-width: 230px; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); font-size: var(--fs-label); }
+.chat-attachment img { width: 36px; height: 36px; object-fit: cover; border-radius: var(--radius-sm); }
+.chat-attachment span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-attachment button { border: 0; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 18px; }
 .chat-textarea {
   /* percho 的输入框：surface + **0.5px** 边框 + shadow-soft + 大圆角（20px）。
      半边像素的框在 Retina/缩放屏上是一条极细的线，比 1px 更像「浮起来的纸」；
@@ -2699,29 +2919,30 @@ textarea:focus-visible,
      内容能放下时这个 auto 不会再被 1px 的舍入溢出触发。 */
   width: 100%;
   resize: none;
-  border: 0.5px solid var(--border);
-  border-radius: 20px;
-  background: var(--bg-panel);
+  border: 0;
+  border-radius: var(--radius-xl);
+  background: transparent;
   color: var(--text);
   padding: 10px 16px;
   font-size: var(--fs-chat);
   font-family: inherit;
   line-height: 1.6;
   outline: none;
-  min-height: 40px;
+  min-height: 64px;
   max-height: 180px;
   box-sizing: border-box;
   display: block;
-  box-shadow: var(--shadow-soft);
+  box-shadow: none;
   /* 输入框高只有 ~40–180px：全局 9px 条在这里占 1/4 宽。到顶需要滚动时用细档
      （视觉 3px：5px 轨内缩），圆角盒里不再顶着一条「灰色竖块」。 */
   &::-webkit-scrollbar { width: 5px; }
   &::-webkit-scrollbar-thumb { border-width: 1px; }
 }
-.chat-textarea:focus {
-  /* 焦点只抬边框一档 + 一圈极淡的强调色环——强调色是紫，画粗环会抢注意力。 */
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-soft), 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+/* The global textarea:focus-visible outline must not add a blue ring here. */
+.chat-textarea:focus,
+.chat-textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 .chat-textarea:disabled {
   opacity: 0.6;
@@ -2730,7 +2951,8 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-top: 7px;
+  margin-top: 0;
+  margin-left: auto;
   /* One type style for the whole info row — mixed fonts (mono vs sans) have
      different baselines and made stats/hint look vertically misaligned. */
   font-size: 11px;
@@ -2752,7 +2974,7 @@ textarea:focus-visible,
   border: 1px solid var(--border);
   background: var(--bg-input);
   color: var(--text);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 4px 14px;
   font-size: 12px;
   cursor: pointer;
@@ -2773,8 +2995,23 @@ textarea:focus-visible,
   border-color: var(--accent);
   /* Contrast on both themes: dark theme = light-blue bg + dark text,
      light theme = blue bg + white text (--bg flips with the theme). */
-  color: var(--bg);
+  color: #fff;
   font-weight: 600;
+}
+.chat-composer .chat-btn.send {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  font-size: 22px;
+  box-shadow: none;
+}
+.chat-composer .chat-btn.send:disabled {
+  background: var(--hover-strong);
+  border-color: transparent;
+  color: var(--text-dim);
+  opacity: 1;
 }
 .chat-btn.stop {
   color: var(--danger);
@@ -2813,6 +3050,7 @@ textarea:focus-visible,
 }
 .chat-header-right {
   flex: 0 0 auto;
+  margin-left: auto;
 }
 .chat-model-switch-wrap {
   position: relative;
@@ -2829,7 +3067,7 @@ textarea:focus-visible,
   overflow-y: auto;
   background: var(--bg-panel);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 6px;
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
 }
@@ -2840,7 +3078,7 @@ textarea:focus-visible,
 }
 .chat-model-item {
   padding: 6px 8px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
   cursor: pointer;
   overflow: hidden;
@@ -2862,7 +3100,7 @@ textarea:focus-visible,
   max-height: 260px;
   overflow-y: auto;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 .ui-select-item {
   padding: 8px 12px;
@@ -2925,7 +3163,7 @@ textarea:focus-visible,
   overflow-y: auto;
   background: var(--bg-panel);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 6px;
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
 }
@@ -2951,7 +3189,7 @@ textarea:focus-visible,
   align-items: baseline;
   gap: 6px;
   padding: 6px 8px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
   cursor: pointer;
 }
@@ -2986,7 +3224,7 @@ textarea:focus-visible,
   font-size: 10px;
   color: var(--text-dim);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   padding: 0 4px;
 }
 
@@ -2999,9 +3237,9 @@ textarea:focus-visible,
   padding: 0 2px 8px;
 }
 .skill-chip {
-  font-size: 11px;
-  padding: 2px 9px;
-  border-radius: 10px;
+  font-size: var(--chip-fs);
+  padding: 2px var(--chip-pad-x);
+  border-radius: var(--chip-radius);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
   border: 1px solid var(--border);
   color: var(--text-dim);
@@ -3019,7 +3257,7 @@ textarea:focus-visible,
   font-size: 12px;
   color: var(--text-dim);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--accent) 6%, transparent);
   white-space: nowrap;
   overflow: hidden;
@@ -3081,7 +3319,7 @@ textarea:focus-visible,
 .tree-error {
   padding: 8px 12px;
   border: 1px solid var(--danger);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--danger);
   font-size: 12px;
   margin-bottom: 8px;
@@ -3122,7 +3360,7 @@ textarea:focus-visible,
   font-size: 10px;
   color: var(--accent);
   border: 1px solid var(--accent);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 0 6px;
 }
 .tree-preview {
@@ -3166,12 +3404,6 @@ textarea:focus-visible,
   gap: 8px;
   flex-wrap: wrap;
   justify-content: flex-end;
-}
-/* pi-rewind 回退选项（Restore Options）按钮化后的排版：与「导航/摘要」同款
-   按钮行，但选项多（2–4 个）且语义并排（不是主/次），靠左排列更像一组选项。 */
-.ui-rewind-actions {
-  justify-content: flex-start;
-  padding: 2px 0;
 }
 .tree-dock-row-actions > .tree-dock-hint {
   margin-right: auto;
@@ -3290,7 +3522,7 @@ textarea:focus-visible,
   max-height: 180px;
   overflow: auto;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--bg-input, rgba(0, 0, 0, 0.18));
   font-family: var(--mono);
   font-size: 11px;
@@ -3303,7 +3535,7 @@ textarea:focus-visible,
 .ui-select-list-lg .ui-select-item {
   padding: 9px 12px;
   font-size: 13px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 1px solid transparent;
 }
 .ui-select-list-lg .ui-select-item:hover,
@@ -3352,7 +3584,7 @@ textarea:focus-visible,
   width: 22px;
   height: 22px;
   line-height: 1;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: transparent;
   color: var(--text-dim);
@@ -3401,9 +3633,9 @@ textarea:focus-visible,
   flex-wrap: wrap;
 }
 .tree-chip {
-  font-size: var(--fs-meta);
+  font-size: var(--chip-fs);
   padding: 2px 10px;
-  border-radius: 999px;
+  border-radius: var(--chip-radius);
   border: 1px solid var(--border);
   background: transparent;
   color: var(--text-dim);
@@ -3434,7 +3666,7 @@ textarea:focus-visible,
 }
 .tree-earlier-btn {
   border: 1px dashed var(--border);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-dim);
   font-size: 11px;
@@ -3462,7 +3694,7 @@ textarea:focus-visible,
   max-height: 46vh;
   overflow-y: auto;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 4px 0;
   font-family: var(--mono);
   font-size: 12px;
@@ -3558,7 +3790,7 @@ textarea:focus-visible,
   height: 20px;
   line-height: 20px;
   padding: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   font-size: 11px;
 }
 .tree-fold:hover {
@@ -3614,7 +3846,7 @@ textarea:focus-visible,
   flex: 0 0 auto;
   margin-left: 6px;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent);
   color: var(--bg);
   font-size: 10px;
@@ -3640,7 +3872,7 @@ textarea:focus-visible,
   flex: 0 0 auto;
   margin-right: 4px;
   padding: 0 5px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   color: var(--accent);
   font-size: 10px;
@@ -3677,13 +3909,13 @@ textarea:focus-visible,
 .tree-entrytext.muted { color: var(--text-dim); }
 .tree-entrytext.error { color: var(--danger); }
 .tree-entrytext.compaction { color: var(--text-dim); }
-.tree-entrytext.summary { color: var(--warning, #f9e2af); }
+.tree-entrytext.summary { color: var(--warning); }
 .tree-branch-tag {
   flex: 0 0 auto;
   font-size: 10px;
-  color: var(--warning, #f9e2af);
+  color: var(--warning);
   border: 1px solid currentColor;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 0 5px;
 }
 .tree-leaf-tag {
@@ -3699,7 +3931,7 @@ textarea:focus-visible,
 .tree-snapshot-note {
   margin-top: 4px;
   font-size: 11px;
-  color: var(--warning, #e6b450);
+  color: var(--warning);
 }
 .tree-empty {
   padding: 16px;
@@ -3709,7 +3941,7 @@ textarea:focus-visible,
 .tree-error {
   padding: 8px 12px;
   border: 1px solid var(--danger);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--danger);
   font-size: 12px;
   margin-bottom: 8px;
@@ -3725,7 +3957,7 @@ textarea:focus-visible,
   align-items: center;
   justify-content: space-between;
   padding: 7px 10px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
   cursor: pointer;
   transition: background 0.08s ease;
@@ -3757,7 +3989,7 @@ textarea:focus-visible,
 /* --- Model pill: the current value itself is the button --- */
 .chat-model-btn {
   background: var(--bg-panel);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 3px 12px;
   max-width: 300px;
   overflow: hidden;
@@ -3776,7 +4008,7 @@ textarea:focus-visible,
   align-items: center;
   gap: 5px;
   background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 3px 12px;
   max-width: 220px;
   overflow: hidden;
@@ -3801,7 +4033,7 @@ textarea:focus-visible,
   font-size: 11px;
   color: var(--text-dim);
   padding: 4px 8px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: color-mix(in srgb, var(--text-dim) 8%, transparent);
   white-space: nowrap;
   flex: 0 0 auto;
@@ -3810,13 +4042,18 @@ textarea:focus-visible,
 
 /* --- Usage stats under the input box --- */
 .chat-input-stats {
-  flex: 0 1 auto;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 52%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  cursor: help;
 }
+.chat-context-track { stroke: var(--border-strong); }
+.chat-context-value { stroke: var(--text-dim); stroke-linecap: round; }
+.chat-input-stats:hover .chat-context-value { stroke: var(--accent); }
 
 /* --- pi update banner (bottom-right, above toasts) --- */
 .update-banner {
@@ -3829,7 +4066,7 @@ textarea:focus-visible,
   gap: 8px;
   background: var(--bg-panel);
   border: 1px solid var(--accent);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 10px 14px;
   font-size: 12px;
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
@@ -3876,7 +4113,7 @@ textarea:focus-visible,
   align-items: center;
   gap: 10px;
   border: 1px solid var(--accent);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 8px 12px;
   font-size: 12px;
 }
@@ -3946,7 +4183,7 @@ textarea:focus-visible,
   color: var(--text-dim);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
 }
 .diff-close {
   background: none;
@@ -3986,7 +4223,7 @@ textarea:focus-visible,
   flex: 0 0 auto;
   font-size: 10px;
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   color: var(--text-dim);
   background: color-mix(in srgb, var(--text) 10%, transparent);
 }
@@ -4017,9 +4254,9 @@ textarea:focus-visible,
 .diff-sig { flex: 0 0 18px; text-align: center; user-select: none; }
 .diff-code { flex: 1; min-width: 0; }
 .diff-add { background: color-mix(in srgb, var(--success) 13%, transparent); color: var(--success); }
-.diff-add mark { background: color-mix(in srgb, var(--success) 55%, transparent); color: #fff; padding: 0 1px; border-radius: 2px; }
+.diff-add mark { background: color-mix(in srgb, var(--success) 55%, transparent); color: #fff; padding: 0 1px; border-radius: var(--radius-sm); }
 .diff-del { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--danger); }
-.diff-del mark { background: color-mix(in srgb, var(--danger) 55%, transparent); color: #fff; padding: 0 1px; border-radius: 2px; }
+.diff-del mark { background: color-mix(in srgb, var(--danger) 55%, transparent); color: #fff; padding: 0 1px; border-radius: var(--radius-sm); }
 .diff-ctx { color: var(--text); opacity: 0.75; }
 .diff-header { color: var(--accent); padding: 4px 12px; font-weight: 600; }
 .diff-hunk { color: #d29922; padding: 2px 12px; }
@@ -4052,7 +4289,7 @@ textarea:focus-visible,
   color: var(--text-dim);
   font-size: var(--fs-meta);
   padding: 3px 11px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .viewer-mode:hover { color: var(--text); }
@@ -4139,7 +4376,7 @@ textarea:focus-visible,
   background: color-mix(in srgb, #2ea043 75%, transparent);
   color: #fff;
   padding: 0 1px;
-  border-radius: 2px;
+  border-radius: var(--radius-sm);
 }
 .diff-del mark { background: color-mix(in srgb, #da3633 75%, transparent); }
 .diff-add mark { background: color-mix(in srgb, #238636 75%, transparent); }
@@ -4156,7 +4393,7 @@ textarea:focus-visible,
   color: var(--text);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 4px 8px;
   font-size: 12px;
   font-family: var(--mono);
@@ -4173,7 +4410,19 @@ textarea:focus-visible,
   color: var(--success);
   background: color-mix(in srgb, var(--success) 14%, transparent);
   border: 1px solid color-mix(in srgb, var(--success) 40%, transparent);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
+  padding: 0 6px;
+  margin-left: 6px;
+  flex-shrink: 0;
+}
+
+/* --- tree: 哪些回合改了文件（回合所有者行上的聚合标记，shared/tree-edits.ts） --- */
+.tree-turn-edit {
+  font-size: 10px;
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--success) 40%, transparent);
+  border-radius: var(--radius-pill);
   padding: 0 6px;
   margin-left: 6px;
   flex-shrink: 0;
@@ -4199,7 +4448,7 @@ textarea:focus-visible,
 }
 .pi-install-bar {
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--bg-input);
   overflow: hidden;
   margin-bottom: 10px;
@@ -4207,7 +4456,7 @@ textarea:focus-visible,
 .pi-install-bar-fill {
   height: 100%;
   width: 40%;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent);
   animation: pi-install-slide 1.2s ease-in-out infinite;
 }
@@ -4225,7 +4474,7 @@ textarea:focus-visible,
   font-size: 11px;
   background: var(--bg-input);
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   word-break: break-all;
 }
 .pi-install-result {
@@ -4239,7 +4488,7 @@ textarea:focus-visible,
   font-size: 11px;
   background: var(--bg-input);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 8px 10px;
   margin-bottom: 10px;
   max-height: 120px;
@@ -4280,7 +4529,7 @@ textarea:focus-visible,
   justify-content: center;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--bg-input);
   color: var(--text-dim);
   font-size: 13px;
@@ -4310,7 +4559,7 @@ textarea:focus-visible,
   gap: 12px;
   padding: 8px 18px;
   border: 1px solid var(--accent);
-  border-radius: 20px;
+  border-radius: var(--radius-xl);
   background: var(--bg-panel);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
   font-size: 13px;
@@ -4329,7 +4578,7 @@ textarea:focus-visible,
   margin-left: 8px;
   padding: 1px 8px;
   border: 1px solid var(--accent);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   font-size: 11px;
   color: var(--accent);
   vertical-align: middle;
@@ -4345,7 +4594,7 @@ textarea:focus-visible,
 .qq-tab {
   padding: 4px 12px;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   background: var(--bg-input);
   color: var(--text-dim);
   font-size: 12px;
@@ -4390,7 +4639,7 @@ textarea:focus-visible,
   gap: 9px;
   padding: 9px 12px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   margin-bottom: 8px;
   cursor: pointer;
   transition: border-color 0.12s, background 0.12s;
@@ -4429,7 +4678,7 @@ textarea:focus-visible,
   flex: 1 1 40%;
   min-width: 0;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 10px 12px;
   background: var(--bg-input);
   max-height: 340px;
@@ -4453,7 +4702,7 @@ textarea:focus-visible,
 }
 .qq-submit {
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
 }
 .qq-summary-row {
@@ -4464,7 +4713,7 @@ textarea:focus-visible,
   font-size: 13px;
 }
 .qq-summary-row:last-child { border-bottom: none; }
-.qq-summary-row.unanswered { background: color-mix(in srgb, var(--warning, #e5c07b) 8%, transparent); }
+.qq-summary-row.unanswered { background: color-mix(in srgb, var(--warning) 8%, transparent); }
 .qq-summary-q {
   flex-shrink: 0;
   min-width: 44px;
@@ -4509,7 +4758,7 @@ textarea:focus-visible,
   max-width: 620px;
   width: 100%;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--bg-panel);
   padding: 20px 22px;
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
@@ -4533,7 +4782,7 @@ textarea:focus-visible,
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: rgba(127, 127, 127, 0.12);
   color: var(--text-dim);
 }
@@ -4545,7 +4794,7 @@ textarea:focus-visible,
 .crash-btn {
   padding: 6px 14px;
   font-size: 12px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--accent);
   background: var(--accent);
   color: #fff;
@@ -4556,121 +4805,6 @@ textarea:focus-visible,
   color: var(--text);
   border-color: var(--border);
 }
-
-/* --- Capability doctor (能力体检) ---------------------------------------
-   一份报表：目标 / 运行时 / 工具面 / 技能 / 模型 / 搜索。
-   颜色只表达状态（ok=success, warn=warning, fail=danger, unknown=虚线中性），
-   因为「读不到」不是「不存在」—— 它不该和红色失败长得一样。 */
-.cap-dialog { width: 680px; }
-.cap-target {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--fs-label);
-  color: var(--text-dim);
-  padding: 0 0 var(--space-3);
-  min-width: 0;
-}
-.cap-target-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--mono);
-}
-/* 健康时只留一行：图标 + 「能力齐全」 + 事实摘要。 */
-.cap-healthy {
-  border: 1px solid color-mix(in srgb, var(--success) 35%, var(--border));
-  background: color-mix(in srgb, var(--success) 7%, transparent);
-  border-radius: var(--radius-md);
-  padding: var(--space-3) var(--space-4);
-}
-.cap-healthy-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-weight: 600;
-  font-size: var(--fs-body);
-}
-.cap-healthy-head .cap-dot { margin-top: 0; }
-.cap-healthy-summary {
-  margin-top: 2px;
-  padding-left: 16px;
-  font-size: var(--fs-label);
-  color: var(--text-dim);
-}
-.cap-all {
-  margin-top: var(--space-3);
-  font-size: var(--fs-label);
-  color: var(--text-dim);
-}
-.cap-all > summary {
-  cursor: pointer;
-  user-select: none;
-  padding: var(--space-1) 0;
-}
-.cap-all > summary:hover { color: var(--text); }
-.cap-list-all { margin-top: var(--space-2); }
-.cap-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  margin: var(--space-3) 0 var(--space-2);
-}
-.cap-row {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-input);
-}
-.cap-row-ok { background: transparent; }
-.cap-row-warn {
-  border-color: color-mix(in srgb, var(--warning) 42%, var(--border));
-  background: color-mix(in srgb, var(--warning) 7%, transparent);
-}
-.cap-row-fail {
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
-  background: color-mix(in srgb, var(--danger) 7%, transparent);
-}
-.cap-row-unknown {
-  border-style: dashed;
-  background: transparent;
-}
-.cap-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  margin-top: 5px;
-  flex: 0 0 auto;
-  background: var(--text-dim);
-}
-.cap-dot-ok { background: var(--success); }
-.cap-dot-warn { background: var(--warning); }
-.cap-dot-fail { background: var(--danger); }
-.cap-dot-unknown { background: transparent; border: 1px solid var(--text-dim); }
-.cap-main { flex: 1 1 auto; min-width: 0; }
-.cap-head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-}
-.cap-label { font-weight: 600; font-size: var(--fs-body); }
-.cap-detail {
-  color: var(--text-dim);
-  font-size: var(--fs-label);
-  overflow-wrap: anywhere;
-}
-.cap-hint {
-  margin-top: 3px;
-  font-size: var(--fs-label);
-  line-height: 1.55;
-  color: var(--text-dim);
-}
-.cap-row > .btn { flex: 0 0 auto; align-self: center; }
-
 
 /* --- Chat hierarchy v2（2026-10-17）-----------------------------------------
    聊天是读得最久的地方，这一层把「正文 / 工具 / 气泡」的层级拉开：
@@ -4786,23 +4920,60 @@ textarea:focus-visible,
   align-items: center;
   gap: var(--space-2);
   padding: 3px 4px;
-  border-radius: 5px;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-label);
   min-width: 0;
 }
 .chat-lane:hover { background: var(--hover); }
-.chat-lane-dot {
+/* ---- Chip 基准（统一散落的 chip 视觉）：一处定义，各 chip 类引用。
+    percho 的 chip 语言：meta 字号 + 6px 水平 padding + 浅底/pill，不重描边。 */
+:root {
+  --chip-fs: var(--fs-meta);
+  --chip-pad-x: 6px;
+  --chip-bg: var(--hover-faint);
+  --chip-radius: var(--radius-pill);
+}
+
+/* 统一状态点（泳道 / 异步树 / 回执三处共用）：同一个 7px 圆点、同一套语义色、
+   同一个 pulse 动画。旧实现各自定义（chat-dot-pulse / chat-async-pulse），语义色
+   带两份 fallback；归一到这一个块，新增状态面直接挂 .status-dot 或对应类名。 */
+.status-dot,
+.chat-lane-dot,
+.chat-async-dot,
+.chat-notice-dot {
+  flex: none;
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  flex: 0 0 auto;
+  align-self: center;
   background: var(--text-dim);
 }
-.chat-lane-dot.running { background: var(--accent); animation: chat-dot-pulse 1s ease-in-out infinite; }
-.chat-lane-dot.completed { background: var(--success); }
-.chat-lane-dot.failed { background: var(--danger); }
-.chat-lane-dot.detached { background: var(--warning); }
-@media (prefers-reduced-motion: reduce) { .chat-lane-dot.running { animation: none; } }
+.status-dot.ok,
+.chat-lane-dot.completed,
+.chat-async-dot.ok,
+.chat-notice-dot.ok { background: var(--success); }
+.status-dot.fail,
+.chat-lane-dot.failed,
+.chat-async-dot.fail,
+.chat-notice-dot.fail { background: var(--danger); }
+.status-dot.warn,
+.chat-lane-dot.detached,
+.chat-async-dot.warn,
+.chat-notice-dot.warn { background: var(--warning); }
+.status-dot.run,
+.chat-lane-dot.running,
+.chat-async-dot.run {
+  background: var(--accent);
+  animation: chat-dot-pulse 1.4s ease-in-out infinite;
+}
+.status-dot.wait,
+.chat-async-dot.wait { background: var(--text-dim); }
+.chat-notice-dot.info { background: var(--accent); }
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.run,
+  .chat-lane-dot.running,
+  .chat-async-dot.run { animation: none; }
+}
 .chat-lane-agent {
   flex: 0 0 auto;
   font-family: var(--mono);
@@ -4819,11 +4990,11 @@ textarea:focus-visible,
 .chat-lane-chip {
   flex: 0 0 auto;
   font-family: var(--mono);
-  font-size: var(--fs-meta);
+  font-size: var(--chip-fs);
   color: var(--text-dim);
   background: var(--bg-input);
-  border-radius: 4px;
-  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  padding: 0 var(--chip-pad-x);
 }
 .chat-lane-state {
   flex: 0 0 auto;
@@ -5009,7 +5180,7 @@ textarea:focus-visible,
   cursor: pointer;
   padding: 3px 10px;
   border: 1px solid var(--hairline);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: 11px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
@@ -5118,7 +5289,7 @@ textarea:focus-visible,
   transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
 }
 .copy-btn:hover { background: var(--hover-strong); color: var(--text); }
-.copy-btn.is-copied { color: var(--success, var(--accent)); }
+.copy-btn.is-copied { color: var(--success)); }
 .copy-btn .icon { font-size: 13px; }
 
 /* 代码块：复制键浮在右上角，hover 代码块时出现（键盘焦点也出现）。 */
@@ -5215,3 +5386,13 @@ textarea:focus-visible,
   padding: 4px 10px;
   border-radius: var(--radius-sm);
 }
+
+/* Read-only Office and delimited-table preview. */
+.document-preview { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: auto; }
+.document-text { margin: 0; padding: var(--space-5); white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.8; }
+.document-sheet-tabs { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3); }
+.document-sheet-tabs .active { color: var(--accent); border-color: var(--accent); }
+.document-table-wrap { overflow: auto; flex: 1; }
+.document-table { border-collapse: collapse; font-size: var(--fs-label); }
+.document-table td, .document-table th { border: 1px solid var(--border); padding: var(--space-2) var(--space-3); max-width: 320px; overflow-wrap: anywhere; white-space: pre-wrap; min-width: 60px; }
+.document-table th { color: var(--text-dim); background: var(--bg-panel); position: sticky; left: 0; min-width: 35px; }

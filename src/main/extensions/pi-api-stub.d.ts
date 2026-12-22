@@ -272,7 +272,6 @@ declare module "@earendil-works/pi-coding-agent" {
         | { description?: string; type: "boolean"; default?: boolean }
     ): void;
     getFlag(name: string): boolean | string | undefined;
-    getActiveTools(): string[];
     setActiveTools(toolNames: string[]): void;
     appendEntry(customType: string, data?: unknown): void;
     /** Session-tree label (pi 1.5.0 types.d.ts:1301). `undefined` clears.

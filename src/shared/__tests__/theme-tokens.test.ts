@@ -13,10 +13,10 @@ describe("themeCssVars (generated CSS custom properties)", () => {
     // Dark values present in :root, light values in the override.
     // （2026-10-20 起为 percho 调色板，见 ADR 0025）
     expect(css).toContain("--bg: #17171a");
-    expect(css).toContain("--accent: #8b5cf6");
+    expect(css).toContain("--accent: #2563eb");
     expect(css).toContain("--hover: #2b2b31");
     expect(css).toContain('--bg: #f5f5f4');
-    expect(css).toContain("--accent: #7c3aed");
+    expect(css).toContain("--accent: #2563eb");
     expect(css).toContain("--hover: #e7e6e3");
     expect(css).toContain(`--mono: ${MONO_STACK}`);
   });

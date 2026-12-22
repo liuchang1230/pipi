@@ -35,3 +35,12 @@ Status: **accepted**（2026-10-17）。实施：`src/shared/capabilities.ts`、`
 - 后续：子代理调用渲染成 lane（外观评审候选 4）、失败→下一步（候选 5）都应读这份 report 的词汇，而不是再造一套状态。
 
 **2026-11-05 补充（入口从聊天头搬进设置）**：能力体检是**诊断**（回答「缺什么」），不是每会话都会用到的动作。聊天头上每个永久按钮都该是动作，所以它从聊天头挪到 **设置 → 高级** 的一行动作（`ModelConfigDialog` 的 `.dialog-action-row`），仍按**当前活动页签**读那份清单（`activeTab`），弹层作为设置对话框的兄弟模态叠在上面。默认只列需要处理的行、全绿只有一行摘要这些契约一个字没改。
+
+**2026-12-06 补充（清单退役，报表收窄为模型/搜索两行）**：用户裁定**能力清单三行是无人读的被动计数**——工具面/技能行只陈述事实，唯一修复按钮（同步扩展包）只在缺能力族时出现，而本地与远端都装齐精选包时永远不亮；与 2026-11-05 撤掉的「27 扩展」徽标同罪（无动作、无消费）。决策：
+
+1. **随包扩展 `pipi-capabilities.ts` 退役**，进 `extension-sync.ts` 的 `RETIRED_FILES`（sha256 + markers 双识别）：本机 `retireShippedFiles` 升级时删除；远端走 pre-journal 一行式（`markers` 无空格，可过 `base64 -d`）。早期版本写出的 `pipi-capabilities.json` 不再有人写、也不再有人读，留在目标机上无害。
+2. **报表收窄**：`buildCapabilityReport` 只折三行——会话目标 / 模型配置 / 联网搜索。models/search 本来就各有独立动作（打开模型与搜索设置），满足「每行一个动作、无动作则删」的标尺；「读不到 ≠ 不存在」与三条传输同一 `readPreview` 缝不变。
+3. **独立面板删除**：`CapabilitiesDialog.tsx`、设置→高级的入口行、`.cap-*` CSS 全部移除；`capabilities:inspect` IPC 保留（两行事实仍走同一条缝），没有 UI 再调它时才彻底退役。
+4. **工具面事实的权威出口回到** `scripts/tools-inventory.mjs`（开发期审计，探针扩展同一条 `getAllTools()` 路）。
+
+验证：全量 2320 passed、typecheck 双绿；`shipped-text-capabilities.test.ts` 钉住随包清单不再分发，`extension-sync.test.ts` 钉住退役登记。 Glossary：「能力清单」转已退役词条，「能力体检」改写为收窄后的形状。

@@ -1,9 +1,9 @@
-// 能力体检的主进程半边：三份文件 → 一份报表，三条传输共用同一个缝。
-// 重点是失败路径：读不到 / 坏了 / 被截断 都必须留下原因，绝不许折成「0 个工具」。
+// 能力体检的主进程半边：两份文件 → 一份报表，三条传输共用同一个缝。
+// 重点是失败路径：读不到 / 坏了 / 被截断 都必须留下原因，绝不许折成「没有模型」。
+// 2026-12-06 收窄：能力清单（pipi-capabilities.json）退役，只读模型与搜索两份。
 import { describe, expect, it } from "vitest";
 import { countModels, describeSearch, inspectCapabilities, readTargetJson, type CapabilityFileReader } from "../capability-report";
 import { TargetFsError } from "../target-fs";
-import { CAPABILITY_INVENTORY_VERSION } from "../../shared/capabilities";
 
 function fakeFs(files: Record<string, string | { content: string; truncated?: boolean; isBinary?: boolean }>): CapabilityFileReader {
   return {
@@ -15,15 +15,6 @@ function fakeFs(files: Record<string, string | { content: string; truncated?: bo
     },
   };
 }
-
-const inventoryJson = JSON.stringify({
-  v: CAPABILITY_INVENTORY_VERSION,
-  at: 1_700_000_000_000,
-  cwd: "/work",
-  tools: [{ name: "read", source: "builtin" }, { name: "subagent", source: "pi-subagents" }],
-  activeTools: ["read", "subagent"],
-  commands: [{ name: "skill:code-review", source: "skill" }],
-});
 
 const modelsJson = JSON.stringify({ providers: { a: { models: [{ id: "m1" }, { id: "m2" }] } } });
 const searchJson = JSON.stringify({ provider: "bocha", bochaApiKey: "k" });
@@ -67,46 +58,45 @@ describe("countModels / describeSearch", () => {
 });
 
 describe("inspectCapabilities", () => {
-  it("folds the three files into one report", async () => {
+  it("folds the two files into one report", async () => {
     const report = await inspectCapabilities({
       target: { kind: "local", label: "/home/u/.pi/agent" },
-      fs: fakeFs({ "pipi-capabilities.json": inventoryJson, "models.json": modelsJson, "web-search.json": searchJson }),
-      now: 1_700_000_000_000,
+      fs: fakeFs({ "models.json": modelsJson, "web-search.json": searchJson }),
     });
     expect(report.target.kind).toBe("local");
-    expect(report.inventory?.tools.map((t) => t.name)).toEqual(["read", "subagent"]);
     expect(report.items.find((i) => i.id === "models")!.detail).toContain("2 个模型");
     expect(report.items.find((i) => i.id === "search")!.detail).toContain("博查");
   });
 
   it("behaves identically across transports (only the target differs)", async () => {
-    const fs = fakeFs({ "pipi-capabilities.json": inventoryJson, "models.json": modelsJson, "web-search.json": searchJson });
-    const local = await inspectCapabilities({ target: { kind: "local", label: "a" }, fs, now: 1 });
-    const remote = await inspectCapabilities({ target: { kind: "remote", label: "b" }, fs, now: 1 });
-    const wsl = await inspectCapabilities({ target: { kind: "wsl", label: "c" }, fs, now: 1 });
+    const fs = fakeFs({ "models.json": modelsJson, "web-search.json": searchJson });
+    const local = await inspectCapabilities({ target: { kind: "local", label: "a" }, fs });
+    const remote = await inspectCapabilities({ target: { kind: "remote", label: "b" }, fs });
+    const wsl = await inspectCapabilities({ target: { kind: "wsl", label: "c" }, fs });
     const rest = (items: typeof local.items) => items.filter((item) => item.id !== "target");
     expect(rest(remote.items)).toEqual(rest(local.items));
     expect(rest(wsl.items)).toEqual(rest(local.items));
   });
 
-  it("keeps a broken inventory as 'unreadable', not 'zero tools'", async () => {
+  it("a broken models file fails only its own row", async () => {
     const report = await inspectCapabilities({
       target: { kind: "remote", label: "u@h" },
-      fs: fakeFs({ "pipi-capabilities.json": "{not json", "models.json": modelsJson, "web-search.json": searchJson }),
+      fs: fakeFs({ "models.json": "{not json", "web-search.json": searchJson }),
     });
-    expect(report.inventory).toBeNull();
-    const runtime = report.items.find((i) => i.id === "runtime")!;
-    expect(runtime.status).toBe("warn");
-    expect(runtime.hint).toContain("pipi-capabilities.json");
-    // 模型/搜索两行不受影响：一份坏文件不许污染其它事实。
-    expect(report.items.find((i) => i.id === "models")!.status).toBe("ok");
+    const models = report.items.find((i) => i.id === "models")!;
+    expect(models.status).toBe("fail");
+    expect(models.detail).toContain("解析失败");
+    // 搜索行不受影响：一份坏文件不许污染其它事实。
+    expect(report.items.find((i) => i.id === "search")!.status).toBe("ok");
   });
 
-  it("surfaces a missing inventory with the file name", async () => {
+  it("a missing models file says so with the file name", async () => {
     const report = await inspectCapabilities({
       target: { kind: "wsl", label: "Ubuntu" },
-      fs: fakeFs({ "models.json": modelsJson, "web-search.json": searchJson }),
+      fs: fakeFs({ "web-search.json": searchJson }),
     });
-    expect(report.items.find((i) => i.id === "runtime")!.hint).toContain("还没有生成");
+    const models = report.items.find((i) => i.id === "models")!;
+    expect(models.status).toBe("fail");
+    expect(models.detail).toContain("还没有生成");
   });
 });

@@ -11,6 +11,8 @@ import { cancellationSource, type CancellationSource } from "../../../shared/abo
 import { compactionSummaryOf } from "../../../shared/transcript";
 import { useFailureStore } from "./failureStore";
 import { projectSubagentLanes, type SubagentLane } from "../../../shared/subagent-lane";
+import { projectSubagentNotice, type SubagentNotice } from "../../../shared/subagent-notice";
+import { projectBashExecution, parseSkillBlockView, type BashExecutionView, type SkillBlockView } from "../../../shared/session-content";
 import { decodePiEvent, streamKeyOf } from "../../../shared/pi-events";
 import { isStalePiBundleError } from "../../../shared/stale-pi";
 /**
@@ -139,8 +141,11 @@ export interface ChatMessage {
    * `summary` is pi's compaction summary (see shared/transcript.ts): a context
    * artifact, NOT something the user typed — it is neither a user bubble nor an
    * assistant reply, so it gets its own row and its own renderer.
+   * `notice` is a pi-subagents custom message (completion receipt / supervisor
+   * request / watchdog warning) projected into one line by
+   * shared/subagent-notice.ts — same artifact class: neither typed nor written.
    */
-  role: "user" | "assistant" | "summary";
+  role: "user" | "assistant" | "summary" | "notice" | "bash" | "skillBlock";
   status: "streaming" | "done";
   blocks: ChatBlock[];
   /** For role "summary": pi's context size before the compaction (header). Only compaction summaries have it. */
@@ -152,6 +157,14 @@ export interface ChatMessage {
    * header should say which one it is.
    */
   summaryKind?: "compaction" | "branch";
+  /** For role "notice": the projected pi-subagents receipt (shared/subagent-notice.ts). */
+  notice?: SubagentNotice;
+  /** For role "bash": the projected `!` command execution (shared/session-content.ts). */
+  bash?: BashExecutionView;
+  /** For role "skillBlock": the `<skill>` block parsed from a user message (shared/session-content.ts).
+   *  Historical path only: at send time the composer shows the short text and pi echoes the
+   *  expanded form — the realtime path keeps the display-safe bubble (pendingUserText). */
+  skillBlock?: SkillBlockView;
   /** Model stream error on this message (e.g. "Provider finish_reason: error"). */
   error?: string;
   /**
@@ -833,9 +846,9 @@ function attachToolResults(messages: ChatMessage[], toolResults: ToolResultLike[
   }
 }
 
-function messageOf(raw: unknown): { id?: string; role?: string; content?: unknown; summary?: unknown; tokensBefore?: number } | null {
+function messageOf(raw: unknown): { id?: string; role?: string; content?: unknown; summary?: unknown; tokensBefore?: number; customType?: unknown; display?: unknown; details?: unknown } | null {
   if (!raw || typeof raw !== "object") return null;
-  const m = raw as { id?: string; role?: string; content?: unknown; summary?: unknown; tokensBefore?: number };
+  const m = raw as { id?: string; role?: string; content?: unknown; summary?: unknown; tokensBefore?: number; customType?: unknown; display?: unknown; details?: unknown };
   return m;
 }
 
@@ -1046,11 +1059,26 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
         continue;
       }
       if (m.role === "user") {
+        const text = collapseFileAttachments(textOf(m.content));
+        // 终端对 `<skill name="…">…</skill>` 形态的 user 消息显示折叠的 skill
+        // 块（parseSkillBlock，agent-session.js:63）而不是整段 XML。发送时输入框
+        // 里只有短命令，重开后若还显示完整 XML 就是同一条内容两种样子。
+        const skillBlock = parseSkillBlockView(textOf(m.content));
+        if (skillBlock) {
+          chatMessages.push({
+            id: m.id ?? `hist-${chatMessages.length}`,
+            role: "skillBlock",
+            status: "done",
+            blocks: [],
+            skillBlock,
+          });
+          continue;
+        }
         chatMessages.push({
           id: m.id ?? `hist-${chatMessages.length}`,
           role: "user",
           status: "done",
-          blocks: [{ kind: "text", contentIndex: 0, text: collapseFileAttachments(textOf(m.content)), done: true }],
+          blocks: [{ kind: "text", contentIndex: 0, text, done: true }],
         });
       } else if (m.role === "assistant") {
         const raw = m as { errorMessage?: string; stopReason?: string };
@@ -1077,6 +1105,39 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
         });
       } else if (m.role === "toolResult") {
         toolResults.push(m as ToolResultLike);
+      } else if (m.role === "bashExecution") {
+        // 终端的 `!命令` 行（BashExecutionComponent）：折叠卡，命令 + 退出码 +
+        // 输出预览。pi 以 message entry 持久化（agent-session.js recordBashResult），
+        // 聊天页此前整类丢弃 —— 切回聊天视图后命令记录凭空消失。
+        const bash = projectBashExecution((m as unknown as Record<string, unknown>) ?? {});
+        if (bash) {
+          chatMessages.push({
+            id: m.id ?? `hist-${chatMessages.length}`,
+            role: "bash",
+            status: "done",
+            blocks: [],
+            bash,
+          });
+        }
+      } else if (m.role === "custom") {
+        // pi-subagents 的回执/请求/告警（终端里的 `[subagent] …` 块）。门槛与
+        // pi 的交互模式一致：display 为真才进聊天（interactive-mode.js:2841）。
+        // 不认识的 customType 投影返回 null，保持「不显示」的现状。
+        if (!m.display) continue;
+        const notice = projectSubagentNotice(
+          typeof m.customType === "string" ? m.customType : undefined,
+          m.content,
+          m.details,
+        );
+        if (notice) {
+          chatMessages.push({
+            id: m.id ?? `hist-${chatMessages.length}`,
+            role: "notice",
+            status: "done",
+            blocks: [],
+            notice,
+          });
+        }
       }
     }
     attachToolResults(chatMessages, toolResults);
@@ -1142,6 +1203,25 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     // `if (type === "…")` 都会把它窄化成对应变体。
     const event = decodePiEvent(rawEvent);
     if (!event) return;
+    // **块内终结事件也是排序屏障**（2026-12-05 用户报告「运行命令上方整段文字
+    // 重复、命令结束后又恢复」的根因）：queued 的 text_delta 与同帧到达的
+    // text_end 全文竞速 —— text_end 先落地（t.text = 全文），rAF flush 再把
+    // 队列里的 delta 追加到**已经完整的文本尾部**，同一段话就在屏上出现两遍；
+    // 直到 message_end 用权威快照覆盖才“恢复正确”。OpenAI-completions 的
+    // text_end/toolcall_end 在 provider 流结束时才发，恰好和最后一帧 delta
+    // 挤在同一窗口；远程链路的 IPC 抖动把这个窗口拉长到肉眼可见。先 flush
+    // 再应用终结事件，线上顺序就与真实顺序一致：delta 先追加、终结事件用
+    // 全文覆盖 —— 追加的那份永远被权威文本吃掉，不再露出。
+    if (event.type === "message_update") {
+      const sub = event.assistantMessageEvent?.type;
+      if (
+        sub === "text_start" || sub === "text_end" ||
+        sub === "thinking_start" || sub === "thinking_end" ||
+        sub === "toolcall_start" || sub === "toolcall_end"
+      ) {
+        flushQueuedStreamEvents(tabId);
+      }
+    }
     // Authoritative/lifecycle events are ordering barriers. Commit every
     // preceding visual delta before they replace a final snapshot, finish a
     // tool, advance to another assistant message, or settle the agent.
@@ -1467,6 +1547,28 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
     if (type === "message_start") {
       const m = messageOf(event.message);
       if (!m) return;
+      if (m.role === "bashExecution") {
+        // `!命令` 的实时回显（recordBashResult 在流式中会入队，agent_end 后
+        // flush 成 message entry —— 这里直接按终态渲染，输出不再逐字更新）。
+        const bash = projectBashExecution((m as unknown as Record<string, unknown>) ?? {});
+        if (!bash) return;
+        patchMessages((msgs) => [...msgs, { id: m.id ?? `bash-${localSeq++}`, role: "bash", status: "done" as const, blocks: [], bash }]);
+        return;
+      }
+      if (m.role === "custom") {
+        // pi-subagents 的完成回执/supervisor 请求/watchdog 告警。pi 在空闲时把
+        // custom 消息以 message_start+message_end 成对发出（agent-session.js
+        // _appendCustomMessage），门槛同样是 display 为真。
+        if (!m.display) return;
+        const notice = projectSubagentNotice(
+          typeof m.customType === "string" ? m.customType : undefined,
+          m.content,
+          m.details,
+        );
+        if (!notice) return;
+        patchMessages((msgs) => [...msgs, { id: m.id ?? `notice-${localSeq++}`, role: "notice", status: "done" as const, blocks: [], notice }]);
+        return;
+      }
       if (m.role === "user") {
         // The optimistic bubble already shows the authored @path form. When
         // pi echoes the full expanded prompt back, keep the display version
@@ -1639,17 +1741,16 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
       // 条件不是「判成了 interrupted」，而是**「这一轮什么都没产出、又不是用户按的」**：
       // 上游超时/断流按上一轮的决定要显示成真失败（`interruptedSource === null` + `error`），
       // 而那种回合同样需要能一键重试 —— 挂在 `"interrupted"` 上就会漏掉最常见的那种。
-      const producedNothing = contentLengthOf(m.content) === 0;
-      const retryText =
-        interruptedSource !== "user" && producedNothing && (interruptedSource !== null || error !== undefined)
-          ? [...st.messages].reverse().find((x) => x.role === "user")?.blocks.find((b) => b.kind === "text")?.text
-          : undefined;
+      // 2026-12-05 用户决定：**运行出错不再把上一条提问自动填回输入框**。
+      // 原行为（上游超时/断流且本轮零产出时回填，用 `producedNothing` 判定）
+      // 已删 —— 要重试就自己从历史里复制，或者直接重新说。restoreInput 只
+      // 保留两处**发送失败**场景（pi 拒收 / 断线时正在发送的那条），因为那
+      // 两种情况下文本还没进过对话，不回填就真的丢了。
       patch({
         lastError: error,
         liveAssistantId: undefined,
         // A retry-success may withdraw this exact record (see turnFailureId).
         ...(failureId ? { turnFailureId: failureId } : {}),
-        ...(retryText && retryText.trim() ? { restoreInput: retryText } : {}),
         ...(cancelled ? { abortResolved: true } : {}),
         ...(cancelled && !stale
           ? {

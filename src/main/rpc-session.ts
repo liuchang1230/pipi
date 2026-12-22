@@ -28,6 +28,7 @@ import { isSshAuthError } from "./sftp-failure";
 import { piEnv, piShellPrefix } from "./pi-env";
 import { isStalePiBundleError } from "../shared/stale-pi";
 import { buildRemoteKey } from "../shared/remote-key";
+import { decodeBackendState } from "../shared/backend-state";
 import { emitTabEventObserved } from "./tab-events";
 import { wslInnerCommand } from "./wsl-shell";
 import {
@@ -790,7 +791,7 @@ export class RpcSession {
     const id = this.id;
     const remote = this.opts.remote;
     const tab = getTab(id);
-    this.request<{ sessionFile?: string; sessionName?: string; thinkingLevel?: string | null; model?: { id?: string; name?: string; provider?: string } | null }>(
+    this.request<unknown>(
       { type: "get_state" },
       // WSL/remote pi boots slowly (wsl.exe chain + pi startup). Measured p50
       // 3.5s / max 16.2s; the budget below is the ceiling, not the expectation.
@@ -799,8 +800,11 @@ export class RpcSession {
       // docs/adr/0002-remote-rpc-process-pool.md §结案).
       remote || this.opts.wsl ? 40000 : 15000
     ).then((res) => {
-      const data = res.data;
-      if (!res.success || !data) {
+      // Wire shape owner: shared/backend-state.ts（ADR 0028 后半刀）。失败判定
+      // 保留旧语义：success=false / 缺 data 一律按「pi 没答」处理；decode 对
+      // 非 record 回执返回 null，下方字段读取全部退化为「缺席」——与旧的内联
+      // 读取在垃圾回执上的结果一致。
+      if (!res.success || !res.data) {
         console.warn(`[rpc] tab ${id} get_state failed:`, res.error ?? "no data");
         if (remote && !this.authFailed) {
           // A reconnect that cannot even boot is a FAILED attempt, not a dead
@@ -815,15 +819,16 @@ export class RpcSession {
         }
         return;
       }
-      if (data.sessionFile) {
+      const state = decodeBackendState(res.data);
+      if (state?.sessionFile) {
         // Remote/WSL included: pi's reported session file lives on the SERVER
         // (or inside the distro) — that path is exactly what the SFTP / ssh /
         // UNC file-read paths need (tree:from-file). The local file watcher is
         // a no-op for remote/wsl tabs, so linking is safe there.
-        this.sessionFile = data.sessionFile;
-        if (!tab?.sessionPath) linkTabSession(id, data.sessionFile);
+        this.sessionFile = state.sessionFile;
+        if (!tab?.sessionPath) linkTabSession(id, state.sessionFile);
       }
-      if (data.sessionName) setTabTitle(id, data.sessionName);
+      if (state?.sessionName) setTabTitle(id, state.sessionName);
       forwardEvent(id, { type: "app_phase", phase: "ready" });
       // Genuine connectivity proof: pi booted and answered. Flipping this tab
       // (and its server node) from "connecting" to "connected".
@@ -833,9 +838,9 @@ export class RpcSession {
       }
       forwardEvent(id, {
         type: "state_ready",
-        model: data.model ?? null,
-        sessionName: data.sessionName ?? null,
-        thinkingLevel: data.thinkingLevel ?? null,
+        model: state?.model ?? null,
+        sessionName: state?.sessionName ?? null,
+        thinkingLevel: state?.thinkingLevel ?? null,
         // A reconnect re-opens a session the renderer already has on screen:
         // the pane re-reads the transcript only when it knows this boot was
         // one (main can tell; the renderer cannot — see chatStore

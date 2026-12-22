@@ -20,6 +20,7 @@
  * backend dialogs is ChatPane's job (it owns `rpcUiResponse` and the UI
  * request stream).
  */
+import { modalOwnsElement, useModalScope } from "../components/modal-scope";
 import { useEffect, useRef, useState } from "react";
 
 interface QOption {
@@ -225,6 +226,7 @@ export function QuestionnaireDialog({ questions, submitting, active, sentinelLab
     return null;
   });
   const [minimized, setMinimized] = useState(false);
+  const modalRef = useModalScope(() => { if (!submitting) onCancel(); }, active && !minimized);
   const [dragging, setDragging] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; startY: number; origLeft: number; origTop: number } | null>(null);
@@ -393,7 +395,7 @@ export function QuestionnaireDialog({ questions, submitting, active, sentinelLab
     const onKey = (e: KeyboardEvent) => {
       // A hidden tab's questionnaire must never capture keys from the visible
       // tab (Esc there would silently cancel this walker).
-      if (!active || submitting) return;
+      if (!active || submitting || !modalOwnsElement(dialogRef.current)) return;
       // While typing (incl. IME composition) leave arrows/Esc to the input:
       // arrow keys move the caret / composition cursor, Esc cancels composition.
       const target = e.target as HTMLElement | null;
@@ -465,7 +467,7 @@ export function QuestionnaireDialog({ questions, submitting, active, sentinelLab
   }
 
   return (
-    <div className="dialog-overlay ui-dialog-overlay">
+    <div ref={modalRef} className="dialog-overlay ui-dialog-overlay">
       <div
         ref={dialogRef}
         className={`dialog ui-dialog qq-dialog${dragPos ? " positioned" : ""}${dragging ? " dragging" : ""}`}

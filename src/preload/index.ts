@@ -351,8 +351,8 @@ const api: AppApi = {
     ): Promise<{ ok: boolean; error?: string; file?: string; changed?: boolean }> => ipcRenderer.invoke("websearch:push-target", input),
   },
 
-  /** 能力体检：读该 target 的 agent 目录（清单 / 模型 / 搜索）并折成报表。
-   *  传 tabId 时按那个标签的目标读，不传则跟活动标签。 */
+  /** 能力体检：读该 target 的 agent 目录（模型 / 搜索）并折成报表。
+   *  传 tabId 时按那个标签的目标读，不传则跟活动标签。清单已退役（2026-12-06）。 */
   capabilities: {
     inspect: (ref?: string | { tabId?: string; remote?: unknown; wsl?: unknown }): Promise<CapabilityReport> =>
       ipcRenderer.invoke("capabilities:inspect", ref),

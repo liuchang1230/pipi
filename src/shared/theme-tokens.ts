@@ -10,7 +10,7 @@
  *    apart again (they already agreed — by coincidence, not by contract).
  *
  * 2026-10-20 起取 percho 的设计 token（ADR 0025）：**中性锌灰**（canvas / surface /
- * hover / border 三阶，不带蓝调）、一枚紫强调色（light #7c3aed / dark #8b5cf6）、
+ * hover / border 三阶，不带蓝调）、一枚蓝强调色（light #2563eb / dark #2563eb）、
  * 三层阴影（soft / pop / dialog）、以及一套内容层 token（bubble / rule /
  * markdown-* / scrollbar-*）—— percho 的层次靠「阴影 + hairline」，不靠粗边框，
  * 所以每一条都带对应的浅深两份值。
@@ -95,6 +95,17 @@ export interface AppThemeTokens {
 export const MONO_STACK =
   '"SF Mono", "SFMono-Regular", "Cascadia Code", "JetBrains Mono", "Consolas", "Courier New", monospace';
 
+/** 多行等宽内容（代码块 / 工具输出 / ASCII 图）用的栈：**CJK 等宽字体放最前**。
+ *  为什么不是终端那个顺序：终端有字符网格（宽字符占两格），拉丁与中文由不同字体
+ *  画也能对齐；CSS 的 pre 没有网格，每个字按**自己字体的 advance** 走 —— 若拉丁
+ *  来自 Cascadia（0.6em）而中文来自另一家（1.0em），2×0.6 ≠ 1.0，框线图的右缘
+ *  竖线照样错位（2026-12-21 用户报告）。CJK 等宽字体（Sarasa / Noto CJK Mono /
+ *  YaHei Mono）自身就是拉丁 0.5em、中文 1.0em，一个字体服务两种字才严格对齐；
+ *  它们的框线字形也按同一度量设计。都没装时才落到 Cascadia/YaHei（此时只能
+ *  保证不含中文的图对齐）。 */
+export const MONO_CJK_STACK =
+  '"Sarasa Mono SC", "Noto Sans Mono CJK SC", "Microsoft YaHei Mono", "Cascadia Code", "Microsoft YaHei", "Consolas", monospace';
+
 /**
  * DESIGN_SCALE — the measuring stick that is NOT theme-dependent.
  *
@@ -127,7 +138,7 @@ function designScaleCssVars(): string {
 
 export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
   dark: {
-    // percho dark（ADR 0025）：canvas / surface / hover 三阶中性灰，强调色是紫。
+    // percho dark（ADR 0025）：canvas / surface / hover 三阶中性灰，强调色是蓝。
     bg: "#17171a",
     bgPanel: "#212126",
     bgInput: "#2b2b31",
@@ -142,13 +153,16 @@ export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
     borderStrong: "#4b4b53",
     bubble: "#38383f",
     rule: "#34343c",
-    accent: "#8b5cf6",
-    accentStrong: "#a78bfa",
+    accent: "#2563eb",
+    accentStrong: "#93c5fd",
     success: "#34d399",
     danger: "#f87171",
     warning: "#f0b84a",
     info: "#6e6e77",
-    userBg: "#38383f",
+    // 用户气泡（2026-12-05）：带强调色调的深蓝底，与 AI 的中性气泡区分开。
+    // 强调色不落在文字上（文字仍是 --text），只落在底色——「可操作才用强调色」
+    // 的 percho 规范管的是交互件，气泡是身份标识。
+    userBg: "#223454",
     assistantBg: "transparent",
     terminalBg: "#17171a",
     shadowSoft: "0 0 14px -2px rgba(255, 255, 255, 0.10)",
@@ -166,8 +180,8 @@ export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
     markdownQuoteText: "#9a9aa3",
     markdownTableBorder: "#38383f",
     markdownTableHeadBg: "#212126",
-    markdownLinkDecoration: "#6d28d9",
-    markdownLinkHover: "#a78bfa",
+    markdownLinkDecoration: "#1d4ed8",
+    markdownLinkHover: "#93c5fd",
     scrollbarThumb: "#4b4b53",
     scrollbarThumbHover: "#5d5d66",
     lgOutline: "#5f5f66",
@@ -178,7 +192,7 @@ export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
   light: {
     // 2026-11-29 用户反馈：纯白画布太刺眼 → 暖灰纸感（stone 系）。画布降到
     // #f5f5f4，面板是微妙白仍靠阴影分层；层级关系不变（canvas < surface），
-    // 只是整体降一档亮度。正文/强调紫不动（ADR 0025 的层级与强调色保留）。
+    // 只是整体降一档亮度。正文层级不动，强调色改蓝（ADR 0025 的层级与强调色保留）。
     bg: "#f5f5f4",
     // 阅读隐喻：纸（画布 #f5f5f4）比桌面（面板 #edece9）亮一档——侧栏/顶栏/查看器
     // 是桌面，中间会话区是纸。首版把面板设成 #fbfbfa 近白，画布降灰后反而显得
@@ -196,13 +210,14 @@ export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
     borderStrong: "#c8c7c2",
     bubble: "#e3e2df",
     rule: "#d4d3cf",
-    accent: "#7c3aed",
-    accentStrong: "#6d28d9",
+    accent: "#2563eb",
+    accentStrong: "#1d4ed8",
     success: "#059669",
     danger: "#d6352c",
     warning: "#c2740a",
     info: "#a1a1aa",
-    userBg: "#ebebe8",
+    // 用户气泡（2026-12-05）：浅主题用更淡的蓝灰底，与纸色 AI 气泡区分。
+    userBg: "#e0ebfc",
     assistantBg: "transparent",
     terminalBg: "#f5f5f4",
     shadowSoft: "0 0 14px -2px rgba(28, 25, 23, 0.10)",
@@ -220,8 +235,8 @@ export const THEME_TOKENS: Record<ThemeMode, AppThemeTokens> = {
     markdownQuoteText: "#6b6b64",
     markdownTableBorder: "#dbdad6",
     markdownTableHeadBg: "#e7e6e3",
-    markdownLinkDecoration: "#c4b5fd",
-    markdownLinkHover: "#6d28d9",
+    markdownLinkDecoration: "#93c5fd",
+    markdownLinkHover: "#1d4ed8",
     scrollbarThumb: "#c4c3be",
     scrollbarThumbHover: "#aeada8",
     lgOutline: "#a1a1aa",
@@ -288,5 +303,5 @@ export function themeCssVars(): string {
     const lines = TOKEN_VAR_MAP.map(([key, varName]) => `  ${varName}: ${tokens[key]};`);
     return lines.join("\n");
   };
-  return `:root {\n  --mono: ${MONO_STACK};\n${designScaleCssVars()}\n${block(THEME_TOKENS.dark)}\n}\n[data-theme="light"] {\n${block(THEME_TOKENS.light)}\n}`;
+  return `:root {\n  --mono: ${MONO_STACK};\n  --mono-cjk: ${MONO_CJK_STACK};\n${designScaleCssVars()}\n${block(THEME_TOKENS.dark)}\n}\n[data-theme="light"] {\n${block(THEME_TOKENS.light)}\n}`;
 }

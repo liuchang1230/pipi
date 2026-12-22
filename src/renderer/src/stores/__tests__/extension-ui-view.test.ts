@@ -35,10 +35,11 @@ describe("statusEntries", () => {
   });
 
   it("strips the theme's colour codes — an extension writes for the TUI, not for a DOM", () => {
-    // 用户报的原字符串：输入框上方显示 [38;5;241m◆ [39m[38;5;244m3 checkpoints[39m
+    // 用户报的原字符串：输入框上方显示 [38;5;241m◆ [39m[38;5;244m3 checkpoints[39m。
+    // 剥 ANSI 对任意扩展的任意 key 照旧测。
     const ESC = "\u001b";
     const raw = `${ESC}[38;5;241m◆ ${ESC}[39m${ESC}[38;5;244m3 checkpoints${ESC}[39m`;
-    const [entry] = statusEntries(surface({ status: { rewind: raw } }));
+    const [entry] = statusEntries(surface({ status: { someext: raw } }));
     expect(entry.text).toBe("◆ 3 checkpoints");
     expect(entry.full).toBe("◆ 3 checkpoints"); // tooltip 也不能带转义码
   });

@@ -34,9 +34,10 @@ export function fmtTokens(n: number): string {
 const THINKING_INLINE_MAX_CHARS = 3000;
 
 function ThinkingBlock({ block, onLayoutChange, turnActive }: { block: Extract<ChatBlock, { kind: "thinking" }>; onLayoutChange?: () => void; turnActive?: boolean }) {
-  // Expanded by default: the reasoning is content, not noise, and the summary
-  // line stays on as the collapse affordance.
-  const [open, setOpen] = useState(true);
+  // Collapsed by default (2026-12-05 用户反馈): 展开是显式动作，折叠态的
+  // summary 行（“思考过程 · N 字”）就是展开入口。流式期间同样折叠——想看
+  // 的读者点一下即可，不受影响。
+  const [open, setOpen] = useState(false);
   const [showFull, setShowFull] = useState(false);
   const streaming = !block.done;
   // Truncate only a FINISHED block — cutting a live stream short would hide the
@@ -55,6 +56,10 @@ function ThinkingBlock({ block, onLayoutChange, turnActive }: { block: Extract<C
   useLayoutEffect(() => {
     onLayoutChange?.();
   }, [onLayoutChange, open, truncated, showFull]);
+  // Match pi's terminal: a thinking block may carry only a signature or be
+  // an empty streaming placeholder. No visible text means no thinking card.
+  // Keep this after the hooks so text arriving later does not change hook order.
+  if (!block.text.trim()) return null;
   return (
     <details className="chat-thinking" open={open} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
       <summary>{streaming ? "思考中…" : `思考过程 · ${block.text.length.toLocaleString()} 字`}</summary>
@@ -597,6 +602,62 @@ function assistantCopyText(blocks: ChatBlock[]): string {
 }
 
 export const MessageView = memo(function MessageView({ message, onLayoutChange, turnActive }: { message: ChatMessage; onLayoutChange?: () => void; turnActive?: boolean }) {
+  if (message.role === "bash") {
+    // 终端的 `!命令` 折叠卡（BashExecutionComponent 同款信息）：命令 + 退出码 /
+    // 取消 / 截断标记 + 输出预览。不是气泡：用户没在聊天里说这句话。
+    const bash = message.bash;
+    if (!bash) return null;
+    const failed = !bash.cancelled && bash.exitCode !== undefined && bash.exitCode !== 0;
+    return (
+      <details className={`chat-msg bash${failed ? " bash-fail" : ""}`} title={bash.fullOutputPath ? `完整输出：${bash.fullOutputPath}` : undefined}>
+        <summary>
+          <span className="chat-bash-label">!</span>
+          <span className="chat-bash-cmd">{bash.command}</span>
+          {bash.cancelled ? <span className="chat-bash-chip">已取消</span> : bash.exitCode !== undefined && bash.exitCode !== 0 && <span className="chat-bash-chip fail">exit {bash.exitCode}</span>}
+          {bash.truncated && <span className="chat-bash-chip">输出已截断</span>}
+          {bash.excludeFromContext && <span className="chat-bash-chip" title="这条命令的结果不进模型上下文">不入上下文</span>}
+          {bash.output && <span className="chat-msg-summary-hint">点开查看输出</span>}
+        </summary>
+        {bash.output && <div className="chat-bash-output">{bash.output}</div>}
+      </details>
+    );
+  }
+  if (message.role === "skillBlock") {
+    // 终端的 skill 调用折叠块（SkillInvocationMessageComponent 同款）：名称 +
+    // 来源 + 可展开正文；用户随命令输入的正文单独一个气泡（顺序同终端）。
+    const skill = message.skillBlock;
+    if (!skill) return null;
+    return (
+      <div className="chat-msg skillblock">
+        <details className="chat-skill-block" title={skill.location}>
+          <summary>
+            <span className="chat-skill-name">skill:{skill.name}</span>
+            <span className="chat-skill-loc">{skill.location}</span>
+            <span className="chat-msg-summary-hint">点开查看</span>
+          </summary>
+          <div className="chat-skill-content">{skill.content}</div>
+        </details>
+        {skill.userMessage && <div className="chat-bubble user">{skill.userMessage}</div>}
+      </div>
+    );
+  }
+  if (message.role === "notice") {
+    // pi-subagents 的回执/请求/告警（custom 消息投影，shared/subagent-notice.ts）。
+    // 终端里是 `[subagent] ✓ …` 一行可展开块；这里同行样式：一行摘要 + 可展开正文，
+    // 状态点颜色随 tone。不是气泡：既不是用户说的也不是模型说的。
+    const notice = message.notice;
+    if (!notice) return null;
+    return (
+      <details className={`chat-msg notice notice-${notice.tone}`}>
+        <summary>
+          <span className={`chat-notice-dot ${notice.tone}`} />
+          <span className="chat-notice-label">[subagent]</span> {notice.headline}
+          {notice.body && <span className="chat-msg-summary-hint">点开查看</span>}
+        </summary>
+        {notice.body && <div className="chat-notice-body">{notice.body}</div>}
+      </details>
+    );
+  }
   if (message.role === "summary") {
     // Context artifacts: never typed by the user and never written by the
     // model. Collapsed by default (a real summary is thousands of characters),
@@ -650,7 +711,7 @@ export const MessageView = memo(function MessageView({ message, onLayoutChange, 
         {/* 只在**能证明**是用户按的时候才这么说：pi 自己的 15s 超时抛出的文案与
             「用户按了停止」逐字相同，把它说成「你中断了本轮」正是 2026-10-13 那次误报。 */}
         {message.interrupted && (
-          <div className="chat-msg-interrupted" title={message.interruptedBy === "user" ? "你按了停止" : "本轮被中断（上游超时/断流；上一条已放回输入框，回车即可重试）"}>
+          <div className="chat-msg-interrupted" title={message.interruptedBy === "user" ? "你按了停止" : "本轮被中断（上游超时/断流；需要重试就从历史里复制或重新说一遍）"}>
             {message.interruptedBy === "user" ? "■ 已停止（你中断了本轮）" : "■ 本轮被中断"}
           </div>
         )}

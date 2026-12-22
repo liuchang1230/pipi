@@ -27,7 +27,7 @@ import { ensureLocalSettingsTheme, ensureLocalThemeFiles, syncThemesViaSftp, age
 import type { ThemeMode } from "../shared/terminal-theme";
 import type { TabSpawnOpts } from "../shared/tab-spawn";
 import type { ModelEditorSpec, PiApi, ProviderEditorConfig } from "../shared/model-config-types";
-import { encodeCwd, listLocalProjects, parseSessionTextAsync, type SessionEntry } from "./session-list";
+import { listLocalProjects, type SessionEntry } from "./session-list";
 import type { SessionListItem } from "../shared/api";
 import { parseTreeFileAsync } from "./tree-from-file";
 import { createSessionPages, targetFsByteSource } from "./session-pages";
@@ -38,20 +38,18 @@ import { requestedMinMessages, resolveTranscriptAttempt, transcriptFromContent, 
 import { describeReadBudget, planRead, recordRead } from "./read-budget";
 import { parseRawEntry, rawCodec } from "../shared/session-page";
 import { sameSessionPaths } from "../shared/session-paths";
-import { hydratedCountOf, needsHydration, nextHydrationBatch } from "../shared/session-hydration";
-import { entryFromScan, parseSessionScan, sessionScanCommand, type ScanRecord } from "./remote-session-scan";
 import { sessionModelFromTailText, sessionModelOf, type SessionModelInfo } from "../shared/session-model";
-import { applyCachedLabels, loadHydrationCache, pruneLabels, rememberLabels, saveHydrationCache, touchDir, type HydrationCacheFile } from "./remote-hydration-cache";
 import { sessionLabelOf } from "../shared/session-label";
 import { decideSessionLabel } from "./session-label-source";
 import { pickWslEventTab } from "./wsl-event-tab";
 import { wslToWinPath, parseWslDistroList } from "./wsl";
 import { SessionIndex, localTarget, localAgentDirTarget, wslTarget, wslAgentDirTarget, type SessionTarget } from "./session-index";import { appendSessionNameOnDisk, resolveRenameAnchor, sanitizeSessionName } from "./session-rename";
-import { connectionOf, execOnConnection, parseSessionNameLookup, sessionNameLookupCommand, type SessionNameInfo } from "./session-name-lookup";
 import { ensureShippedAgentHome, syncAgentHomeViaSsh, syncExtensionsViaSftp, SHIPPED_EXTENSION_FILES, SHIPPED_AGENT_FILES, SHIPPED_GLOBAL_FILES, SHADOWED_CONTEXT_FILES, buildSshCatCommand } from "./extension-sync";
 import { ensureCuratedPackages, ensureSubagentModel, ensureSubagentToolSurface, installCuratedPackagesViaExec } from "./pi-settings";
 import { runSsh2Command, runSsh2CommandWithAuth, type Ssh2AuthMaterial } from "./ssh2-exec";
 import { runWslCommand } from "./wsl-exec";
+import { localSessionDir, remoteSessionDir, resolveRemotePath, wslSessionDir } from "./pi-dirs";
+import { RemoteSessionStore, stableRemoteKey } from "./remote-session-store";
 import { inspectCapabilities } from "./capability-report";
 import { buildCapabilityReport, type CapabilityReport } from "../shared/capabilities";
 import { ensureDefaultSearchConfig, getWebSearchStatus, applySearchPreset, type WebSearchStatus } from "./search-config";
@@ -104,7 +102,6 @@ import {
 import { INTERNAL_RPC_ID_PREFIX } from "../shared/transcript";
 import { startsNewSessionIdentity } from "../shared/extension-ui";
 import { clearUiSurface, forgetUiSurface, getUiSurface, observeUiRequest } from "./extension-ui";
-import { isSftpMissingPathError } from "./sftp-errors";
 import { describeConnectFailure, isSftpPathError, isSshAuthError } from "./sftp-failure";
 import { keyAuthAttempts, shouldShortCircuit, authShapeOf, type AuthAttempt, type AuthShape, type BreakerFailure } from "./sftp-auth";
 import { setUnattendedEnvOverride } from "./pi-env";
@@ -312,21 +309,6 @@ let wslStatusTimer: NodeJS.Timeout | null = null;
 /** App-bundled extension files re-shipped at startup; drained by the renderer via update:extensions-synced. */
 let pendingExtensionSync: string[] = [];
 
-type RemoteSessionCacheEntry = {
-  expiresAt: number;
-  sessions: SessionEntry[];
-  hydrating: boolean;
-  /** 派生的「已水合行数」——只给日志/进度用，**不是**调度判据（2026-11-05）。
-   *  调度判据是 `needsHydration`：集合怎么增删都不会冲掉别人的进度。 */
-  hydratedCount: number;
-  hydrationPaused: boolean;
-  priority: number;
-  lastRequestedAt: number;
-  /** 本次缓存生命周期里水合失败过的路径：失败行三样都空着，不排除就会变成热循环。
-   *  随条目过期一起消失（瞬断自愈、坏行不烧链路）。 */
-  attempted: Set<string>;
-};
-
 type SftpLease = {
   key: string;
   client: SftpClient;
@@ -354,7 +336,6 @@ const POLL_RPC_COMMANDS = new Set<string>([
   "get_messages",
 ]);
 
-const REMOTE_SESSION_CACHE_TTL_MS = 12_000;
 // Idle TTL for the shared SFTP lease. 20s was too aggressive: every lease
 // expiry destroys the connection (client-side clean close → sshd logs
 // "Received disconnect :11"), and the next poll re-creates it — a fresh
@@ -370,17 +351,6 @@ const TRANSCRIPT_STATE_TIMEOUT_MS = 12_000;
 /** Budget for the tail reader's `get_entries {since}` tip probe: a tiny response, but it
  *  queues behind pi's boot on a fresh tab, so it gets the same budget as `get_state`. */
 const TRANSCRIPT_TIP_TIMEOUT_MS = 12_000;
-const REMOTE_SESSION_EAGER_PARSE_LIMIT = 0;
-const REMOTE_SESSION_HEAD_HYDRATE_LIMIT = 5;
-// Batch of 8 (up from 4): OpenSSH sftp-server serializes requests on one
-// connection, so a batch of N files ≈ N×(head+tail) RTTs either way — bigger
-// batches only cut the per-batch bookkeeping (lease round-trip, IPC emit,
-// renderer map churn), not the wire time. 50 sessions ≈ 6 passes instead of
-// 12. The 2-global-concurrent cap still bounds total in-flight reads.
-/** 一次 exec 扫描整批带走（成本与批大小无关）：真正的上限只剩 4 MB 的输出截断。 */
-const REMOTE_SESSION_HYDRATE_BATCH_SIZE = 400;
-const REMOTE_SESSION_MAX_CONCURRENT_HYDRATIONS = 2;
-const REMOTE_SESSION_READ_BYTE_LIMIT = 128 * 1024;
 /** Tail window for oversize session files: pi appends session_info (rename)
  *  entries to the END of the JSONL — mirror pty.ts's local head+tail read.
  *  FALLBACK ONLY (2026-10-20): a rename entry can be megabytes away from EOF
@@ -388,51 +358,6 @@ const REMOTE_SESSION_READ_BYTE_LIMIT = 128 * 1024;
  *  25 MB session), so the name is read on the server instead — see
  *  `session-name-lookup.ts`. This window only runs when that exec is refused. */
 const REMOTE_SESSION_TAIL_READ_BYTES = 64 * 1024;
-const remoteSessionCache = new Map<string, RemoteSessionCacheEntry>();
-/** 盘上的标签缓存（按 (path, size) 复用）：一次冷启水合之后，重启不再重读内容。 */
-let hydrationLabelCache: HydrationCacheFile | null = null;
-let hydrationSaveTimer: NodeJS.Timeout | null = null;
-function hydrationCacheFile(): string {
-  return join(app.getPath("userData"), "remote-hydration-cache.json");
-}
-function labelsFor(dirKey: string): HydrationCacheFile["dirs"][string] | undefined {
-  hydrationLabelCache ??= loadHydrationCache(hydrationCacheFile());
-  return hydrationLabelCache.dirs[dirKey];
-}
-/** 记住一批刚水合的行，并（节流）落盘：一次冷启 9 批只写一两次。 */
-function rememberHydrationLabels(dirKey: string, rows: SessionEntry[]): void {
-  hydrationLabelCache ??= loadHydrationCache(hydrationCacheFile());
-  hydrationLabelCache = touchDir(hydrationLabelCache, dirKey);
-  hydrationLabelCache.dirs[dirKey] = rememberLabels(hydrationLabelCache.dirs[dirKey], rows);
-  scheduleHydrationCacheSave();
-}
-/** 节流落盘：一次冷启 9 批只写一两次（写不进去只是下次多读一遍，不影响正确性）。 */
-function scheduleHydrationCacheSave(): void {
-  if (hydrationSaveTimer) clearTimeout(hydrationSaveTimer);
-  hydrationSaveTimer = setTimeout(() => {
-    hydrationSaveTimer = null;
-    if (!hydrationLabelCache) return;
-    try {
-      saveHydrationCache(hydrationCacheFile(), hydrationLabelCache);
-    } catch {
-      /* see above */
-    }
-  }, 300);
-  hydrationSaveTimer.unref?.();
-}
-/** 退出前把还没写的标签刷一次（节流窗口内关窗不该丢掉这次冷启的成果）。 */
-function flushHydrationCacheNow(): void {
-  if (!hydrationLabelCache) return;
-  if (hydrationSaveTimer) {
-    clearTimeout(hydrationSaveTimer);
-    hydrationSaveTimer = null;
-  }
-  try {
-    saveHydrationCache(hydrationCacheFile(), hydrationLabelCache);
-  } catch {
-    /* ignore */
-  }
-}
 const sftpLeases = new Map<string, SftpLease>();
 /** Latest connection profile seen per remoteKey. Background session
  *  hydration is keyed by remoteKey, so it needs the profile even when no tab
@@ -623,125 +548,18 @@ function syncRemoteTabTitles(tabId: string, remoteCwd: string, sessions: Session
   }
 }
 
-function stableRemoteKey(remote: RemoteOpts): string {
-  return createHash("sha1")
-    .update(JSON.stringify({
-      host: remote.host,
-      user: remote.user,
-      port: remote.port ?? 22,
-      path: remote.path ?? "~",
-      // Different agentDir = different data space (shared-account isolation):
-      // caches, leases and title links must not cross-contaminate.
-      agentDir: remote.agentDir ?? "",
-    }))
-    .digest("hex");
-}
-
-function remoteSessionCacheKey(remote: RemoteOpts, remoteCwd: string): string {
-  return `${stableRemoteKey(remote)}::sessions::${remoteCwd}`;
-}
-
-function getCachedRemoteSessions(key: string): RemoteSessionCacheEntry | null {
-  const hit = remoteSessionCache.get(key);
-  if (!hit) return null;
-  if (hit.expiresAt <= Date.now()) {
-    remoteSessionCache.delete(key);
-    return null;
-  }
-  return hit;
-}
-
-function setCachedRemoteSessions(
-  key: string,
-  sessions: SessionEntry[],
-  opts: {
-    hydrating?: boolean;
-    hydrationPaused?: boolean;
-    priority?: number;
-    lastRequestedAt?: number;
-    /** 失败行集合：写回水合结果时必须带上，否则失败行会被反复重试。 */
-    attempted?: Set<string>;
-  } = {},
-): SessionEntry[] {
-  remoteSessionCache.set(key, {
-    expiresAt: Date.now() + REMOTE_SESSION_CACHE_TTL_MS,
-    sessions,
-    hydrating: opts.hydrating ?? false,
-    // 派生值：不为「水合到第几行」单独记状态（那正是集合一变就归零的水位线）。
-    hydratedCount: hydratedCountOf(sessions),
-    hydrationPaused: opts.hydrationPaused ?? false,
-    priority: opts.priority ?? 0,
-    lastRequestedAt: opts.lastRequestedAt ?? Date.now(),
-    attempted: opts.attempted ?? new Set<string>(),
-  });
-  return sessions;
-}
-
-/** Remove ONE deleted session from the remote caches, keeping every other row's
- *  hydration.
- *
- *  水合进度是**按行**的（`needsHydration` 只看行自己的数据），所以这里删一行就完事：
- *  既不需要搬水位，也不需要动 `attempted`。
- */
-function dropRemoteSession(remote: RemoteOpts, path: string): void {
-  const prefix = stableRemoteKey(remote);
-  for (const [key, entry] of remoteSessionCache.entries()) {
-    if (!key.startsWith(prefix)) continue;
-    if (!entry.sessions.some((s) => s.path === path)) continue;
-    entry.sessions = entry.sessions.filter((s) => s.path !== path);
-    entry.hydratedCount = hydratedCountOf(entry.sessions);
-    entry.attempted.delete(path);
-  }
-}
-
-/** Rewrite one session's hydrated name in the remote caches after a rename.
- *
- * A re-list is metadata-only (name/firstMessage come from a later hydration),
- * and `mergeRemoteSessionEntries` carries a previous name forward — so without
- * this the sidebar would snap back to the OLD name until the file was
- * re-hydrated (or, on a big session, until the tail window happened to cover
- * the appended entry again). No connection work: this is the cache we own. */
-function patchRemoteSessionName(remote: RemoteOpts, path: string, name: string): void {
-  const prefix = stableRemoteKey(remote);
-  for (const [key, entry] of remoteSessionCache.entries()) {
-    if (!key.startsWith(prefix)) continue;
-    if (!entry.sessions.some((s) => s.path === path && s.name !== name)) continue;
-    entry.sessions = entry.sessions.map((s) => (s.path === path ? { ...s, name } : s));
-  }
-}
-
-function setRemoteSessionHydrationPaused(key: string, paused: boolean): void {
-  const hit = remoteSessionCache.get(key);
-  if (!hit) return;
-  hit.hydrationPaused = paused;
-}
-
-/** Only the project the user is actually looking at should hydrate.
- *
- * Background hydration of OTHER projects starves the focused one: the scheduler
- * runs only 2 hydrations at a time and sorts entries that still need their
- * "head" pass first, so a project the user merely expanded earlier keeps taking
- * the slots — on a slow link that is most of the perceived "打开远程项目很慢".
- * Focusing pauses every other entry; focusing AGAIN self-heals, because
- * markRemoteSessionPriority clears the pause for the matching key. */
-function focusRemoteSessionHydration(key: string): void {
-  for (const [cacheKey, entry] of remoteSessionCache.entries()) {
-    if (cacheKey !== key) entry.hydrationPaused = true;
-  }
-}
-
-function markRemoteSessionPriority(key: string, priority: number): void {
-  const now = Date.now();
-  for (const [cacheKey, entry] of remoteSessionCache.entries()) {
-    if (cacheKey === key) {
-      entry.priority = priority;
-      entry.lastRequestedAt = now;
-      entry.hydrationPaused = false;
-    } else if (entry.priority > priority) {
-      entry.priority = priority;
-    }
-  }
-}
+// --- Remote session cache + hydration pipeline -----------------------------
+// Everything about the SSH remote session list — the 12s TTL cache, the
+// hydration scheduler (2 concurrent, priority-sorted), the per-row failure
+// set, the server-side scan with SFTP fallback, the on-disk label cache —
+// is owned by `RemoteSessionStore` (remote-session-store.ts). This file only
+// wires it: handler-side target resolution, tab decisions, lease discipline.
+// The ordering trap that used to be two IMPORTANT comments here ("read
+// previous BEFORE getCachedRemoteSessions — it deletes on expiry") is now a
+// mechanical guarantee inside the store's snapshot().
+// The instance is created inside whenReady (withSftp's lease discipline lives
+// there); handlers and the quit hooks below read it.
+let remoteSessionStore: RemoteSessionStore;
 
 async function destroySftpLease(lease: SftpLease): Promise<void> {
   if (lease.idleTimer) {
@@ -3013,14 +2831,14 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     if (tab.wsl) {
       const home = await getWslHomeAsync(tab.wsl.distro);
       const cwd = await resolveWslPath(tab.wsl.distro, tab.wsl.path || "~");
-      const dir = join(wslToWinPath(tab.wsl.distro, home), ".pi", "agent", "sessions", encodeCwd(cwd));
+      const dir = wslSessionDir(tab.wsl.distro, home, cwd);
       return await latestJsonlInDir(dir);
     }
     if (tab.remote) {
       if (!tab.remote.password) return null; // key-auth: no SFTP lease
       const lease = await getSftpLease(tab.remote);
       const cwd = resolveRemotePath(tab.remote.path ?? "~", lease.homeDir);
-      const sessionDir = posixPath.join(remoteAgentDir(tab.remote, lease.homeDir), "sessions", encodeCwd(cwd));
+      const sessionDir = remoteSessionDir(tab.remote.agentDir, lease.homeDir, cwd);
       const list = (await lease.client.list(sessionDir)) as Array<{ name: string; type: string; modifyTime: number }>;
       lease.lastUsedAt = Date.now();
       scheduleSftpLeaseCleanup(lease);
@@ -3029,7 +2847,7 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         .sort((a, b) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0))[0];
       return newest ? posixPath.join(sessionDir, newest.name) : null;
     }
-    return await latestJsonlInDir(join(agentDir(), "sessions", encodeCwd(tab.cwd)));
+    return await latestJsonlInDir(localSessionDir(agentDir(), tab.cwd));
   } catch (e) {
     console.error("[tree] findRecentSessionFile failed:", e instanceof Error ? e.message : String(e));
     return null;
@@ -3539,9 +3357,8 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
       };
       const password = findSavedPassword({ host: record.territory.host, user: record.territory.user, port: record.territory.port, agentDir: record.territory.agentDir });
       if (password) remote.password = password;
-      const result = await remoteListSessionsSoft(remote, cwd);
-      if (!result.ok) return [];
-      return mergeRemoteSessionEntries(result.sessions, undefined) as unknown as SessionListItem[];
+      const result = await remoteSessionStore.listForEmployee(remote, cwd);
+      return result as unknown as SessionListItem[];
     } catch (e) {
       console.warn(`[employee] sessions(${record.name}):`, e instanceof Error ? e.message : e);
       return [];
@@ -3932,18 +3749,15 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
   ipcMain.handle("session:set-remote-hydration-paused", (_e, ref: string | TargetRef, remoteCwd: string, paused: boolean) => {
     const t = resolveTarget(toTargetRef(ref), false);
     if (!t?.remote) return false;
-    setRemoteSessionHydrationPaused(remoteSessionCacheKey(t.remote, remoteCwd), paused);
+    remoteSessionStore.setHydrationPaused(t.remote, remoteCwd, paused);
     return true;
   });
   ipcMain.handle("session:prioritize-remote", (_e, ref: string | TargetRef, remoteCwd: string, priority = 2) => {
     const t = resolveTarget(toTargetRef(ref), false);
     if (!t?.remote) return false;
-    const key = remoteSessionCacheKey(t.remote, remoteCwd);
-    // Focusing is exclusive: see focusRemoteSessionHydration.
-    focusRemoteSessionHydration(key);
-    markRemoteSessionPriority(key, priority);
-    debugLog("remote", `hydrate focus ${remoteCwd} (${remoteSessionCache.size} cache entr${remoteSessionCache.size === 1 ? "y" : "ies"}, others paused)`);
-    void scheduleRemoteHydrationWork();
+    // Focus + priority + drain, one call inside the store (exclusive pause of
+    // other entries included — see RemoteSessionStore.prioritize).
+    remoteSessionStore.prioritize(t.remote, remoteCwd, priority);
     return true;
   });
   ipcMain.handle("session:list-remote", async (_e, ref: string | TargetRef, remoteCwd?: string) => {
@@ -3952,7 +3766,6 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     const targetDir = remoteCwd ?? t.remoteBrowsePath ?? t.remote?.path ?? t.wsl?.path ?? "~";
     // Instrumentation for "是不是在加载所有项目": every listing names its project,
     // so pipi-debug.log shows exactly which ones are being fetched.
-    const listStartedAt = Date.now();
     debugLog("remote", `list-remote ${t.wsl ? `wsl:${t.wsl.distro}` : t.remote?.host} ${targetDir}`);
     if (t?.wsl) {
       // WSL sessions are plain files under \\wsl$\<distro>\… — same
@@ -3967,43 +3780,11 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         return { sessions: [], error: e instanceof Error ? e.message : String(e) };
       }
     }
+    // SSH remote: cache short-circuit, soft list, label-cache fill/prune and
+    // hydration scheduling are one store call (previous-capture ordering is
+    // internalized there — see RemoteSessionStore.listRemoteWithCache).
     const remote = t.remote as RemoteOpts;
-    const cacheKey = remoteSessionCacheKey(remote, targetDir);
-    // Capture the entry BEFORE getCachedRemoteSessions (which deletes it on
-    // expiry) so hydrated fields survive a re-list instead of resetting the
-    // sidebar to "0 条" while re-hydration runs.
-    const previous = remoteSessionCache.get(cacheKey);
-    const cached = getCachedRemoteSessions(cacheKey);
-    if (cached) {
-      markRemoteSessionPriority(cacheKey, 2);
-      if (!cached.hydrating) {
-        void scheduleRemoteHydrationWork();
-      }
-      // Soft diagnostics: a missing session dir is routine and must not tear
-      // down the shared SFTP lease (that would kill in-flight file ops).
-      const diagnostics = await remoteSessionDiagnosticsSoft(remote, targetDir);
-      return { sessions: cached.sessions, diagnostics };
-    }
-    const initial = await remoteListSessionsSoft(remote, targetDir);
-    if (!initial.ok) {
-      return { sessions: [], error: initial.error };
-    }
-    const merged = mergeRemoteSessionEntries(initial.sessions, previous);
-    // 盘上的标签：`size` 没变就等于「这个文件的内容不会变」（append-only），
-    // 命中就跳过水合 —— 重启后第二次打开同一个项目因此是 0 次读。
-    const sessions = applyCachedLabels(merged, labelsFor(cacheKey)) as SessionEntry[];
-    // 按当前列表裁剪（删掉的会话不留假名字）。裁剪不改就返回同一个对象。
-    const pruned = pruneLabels(labelsFor(cacheKey), sessions.map((row) => row.path));
-    if (hydrationLabelCache && pruned && pruned !== hydrationLabelCache.dirs[cacheKey]) {
-      hydrationLabelCache.dirs[cacheKey] = pruned;
-      scheduleHydrationCacheSave();
-    }
-    // 水合进度**不需要**在这里搬：`needsHydration` 只看行自己的数据，
-    // `mergeRemoteSessionEntries` 又已按 path 把已水合的字段搬了过来 ——
-    // 所以「新建/删除一个会话」不会再把其余行的进度冲掉（改前是水位线归零）。
-    setCachedRemoteSessions(cacheKey, sessions, { priority: 2 });
-    void scheduleRemoteHydrationWork();
-    return { sessions, diagnostics: initial.diagnostics };
+    return remoteSessionStore.listRemoteWithCache(remote, targetDir);
   });
   ipcMain.handle("session:delete", async (_e, payload: TargetRef & { path: string }) => {
     // 本地文件优先：路径在本机存在就直接本地删除，
@@ -4041,8 +3822,8 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         await withSftp(t.remote, async (client) => {
           await client.delete(payload.path);
         });
-        // 只剔这一行：整份失效会让**所有**会话重新水合（见 dropRemoteSession）。
-        dropRemoteSession(t.remote, payload.path);
+        // 只剔这一行：整份失效会让**所有**会话重新水合（store 内化这个纪律）。
+        remoteSessionStore.dropSession(t.remote, payload.path);
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -4099,7 +3880,7 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         });
         // The sidebar's hydrated name comes from the remote cache, which would
         // otherwise carry the OLD name over the next metadata-only re-list.
-        patchRemoteSessionName(t.remote, path, clean);
+        remoteSessionStore.patchName(t.remote, path, clean);
         debugLog("session", `rename remote ${t.remote.host} ${path}`);
         return { ok: true };
       } catch (err) {
@@ -4259,8 +4040,6 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
         ?? (t?.remote ? `${t.remote.user}@${t.remote.host}` : agentDir());
       return buildCapabilityReport({
         target: { kind, label },
-        inventory: null,
-        inventoryProblem: `读取能力清单失败：${error instanceof Error ? error.message : String(error)}`,
         models: null,
         search: null,
       });
@@ -4432,92 +4211,16 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     return { fs: targetFsFor(target), target, dir: "." };
   }
 
-  function resolveRemotePath(inputPath: string | undefined, homeDir: string): string {
-    const raw = (inputPath || "~").trim();
-    if (raw === "~") return homeDir;
-    if (raw.startsWith("~/")) return posixPath.join(homeDir, raw.slice(2));
-    if (raw.startsWith("/")) return posixPath.normalize(raw);
-    return posixPath.normalize(posixPath.join(homeDir, raw));
-  }
-
-  async function hydrateRemoteSessionsInBackground(
-    remoteKey: string,
-    remote: RemoteOpts,
-    remoteCwd: string,
-    cacheKey: string,
-    currentSessions: SessionEntry[],
-  ): Promise<void> {
-    const cacheEntry = remoteSessionCache.get(cacheKey);
-    if (!cacheEntry || cacheEntry.hydrating || cacheEntry.hydrationPaused) return;
-    // 只挑「这一行还没有内容」的行（`needsHydration`），而不是"从第 N 行往下读"：
-    // 集合增删（新建/删除会话）再也不会把其余行的进度冲掉。
-    // 每批大小：首选路径是**一次 exec 的单遍扫描**（成本与批大小无关，输出有 4MB 截断），
-    // 所以一批把整个目录带走；批与批之间是渲染层的一次列表刷新（~150ms），不是链路等待。
-    // SFTP 兜底（扫描不可用 / 个别 B 行）回到小批 —— 那才是一条链路分摊的形状。
-    const batch = nextHydrationBatch(currentSessions, {
-      headLimit: REMOTE_SESSION_HEAD_HYDRATE_LIMIT,
-      batchSize: REMOTE_SESSION_HYDRATE_BATCH_SIZE,
-      attempted: cacheEntry.attempted,
-    });
-    if (batch.length === 0) return;
-    cacheEntry.hydrating = true;
-    activeRemoteHydrations += 1;
-    // 日志搬到这里（调度器里那行会在空跑时也打）：每一批说清是哪个项目、哪些行。
-    debugLog(
-      "remote",
-      `hydrate batch ${remoteCwd} ${hydratedCountOf(currentSessions) + batch.length}/${currentSessions.length} prio=${cacheEntry.priority}`,
-    );
-    try {
-      const hydrated = await hydrateRemoteSessionRows(remote, remoteCwd, batch);
-      const latest = remoteSessionCache.get(cacheKey);
-      if (!latest) return;
-      // 按 path 合并回**最新**列表：读完期间可能有一条新列表落地（标题探针、
-      // 渲染层 listRemote），改前那种「集合不同就整份放弃」会让刚读到的一批作废。
-      const byPath = new Map(hydrated.map((row) => [row.path, row]));
-      const merged = latest.sessions.map((row) => byPath.get(row.path) ?? row);
-      // 这一批的结论落盘：下次冷启同一个 `size` 就命中，不再读。
-      rememberHydrationLabels(cacheKey, hydrated);
-      setCachedRemoteSessions(cacheKey, merged, {
-        hydrating: false,
-        hydrationPaused: latest.hydrationPaused,
-        priority: latest.priority,
-        lastRequestedAt: latest.lastRequestedAt,
-        attempted: latest.attempted,
-      });
-      // Emit the READABLE profile key (pty.buildRemoteKey), not the internal
-      // sha1 cache key: the renderer keys its remote session caches by the
-      // same readable identity it builds from the sidebar's project rows.
-      emitRemoteSessionsUpdated({
-        remoteKey: buildRemoteKey(remote),
-        remoteCwd,
-        sessions: merged,
-        hydratedCount: hydratedCountOf(merged),
-        totalCount: merged.length,
-      });
-    } catch (error) {
-      // 失败可能只是这一批（一个坏文件不该拖住整个项目）：把它记进 `attempted`，
-      // 调度就会跳过它继续别批次；集合过期后重试。认证/权限这种**整体性**失败仍然
-      // 会让每一批都失败 —— 那就靠 `attempted` 把整份列表逐批吃掉，不会热循环。
-      console.error(`[remote] session hydration failed (${cacheKey}):`, error instanceof Error ? error.message : String(error));
-      const latest = remoteSessionCache.get(cacheKey);
-      if (latest) {
-        latest.hydrating = false;
-        for (const row of batch) latest.attempted.add(row.path);
-        latest.hydratedCount = hydratedCountOf(latest.sessions);
-      }
-    } finally {
-      activeRemoteHydrations = Math.max(0, activeRemoteHydrations - 1);
-      const latest = remoteSessionCache.get(cacheKey);
-      if (latest) latest.hydrating = false;
-      void scheduleRemoteHydrationWork();
-    }
-  }
+  // resolveRemotePath lives in pi-dirs.ts now (one owner of remote path
+  // semantics); the remote branch of findRecentSessionFile below still uses
+  // it against the lease's homeDir.
 
   /** 会话文件最后 64KB（本机/WSL 都是普通 fs）——「这个会话上次用的哪个模型」就读这里。
    *
    *  改前模型芯片只认 `get_state`：远端要等 pi 启动（实测首屏「模型 ▾」4.58s），本机要等
    *  SDK worker（2.16s）。而 `model_change` 条目就写在文件里（append-only，最后一条赢）。
    *  一次 64KB 的本地读 ~1ms；读不到就返回 null，界面继续等 `state_ready`（不猜）。
+   *  （64KB = remote-session-store.ts 的 REMOTE_SESSION_TAIL_READ_BYTES，同名同语义。）
    */
   async function readLocalSessionModel(path: string): Promise<SessionModelInfo | null> {
     try {
@@ -4536,280 +4239,6 @@ async function findRecentSessionFile(tab: TabInfo): Promise<string | null> {
     }
   }
 
-  async function scheduleRemoteHydrationWork(): Promise<void> {
-    if (activeRemoteHydrations >= REMOTE_SESSION_MAX_CONCURRENT_HYDRATIONS) return;
-    const candidates = [...remoteSessionCache.entries()]
-      .filter(
-        ([, entry]) =>
-          !entry.hydrationPaused &&
-          !entry.hydrating &&
-          // 判据是「还有**没有内容**的行」（排除失败过的），不是「水位还没走完」——
-          // 否则一个永远读不出来的坏文件会让这一项永远排在队里，每轮空跑一次。
-          nextHydrationBatch(entry.sessions, {
-            headLimit: REMOTE_SESSION_HEAD_HYDRATE_LIMIT,
-            batchSize: REMOTE_SESSION_HYDRATE_BATCH_SIZE,
-            attempted: entry.attempted,
-          }).length > 0,
-      )
-      .sort((a, b) => {
-        const aNeedsHead = hydratedCountOf(a[1].sessions) < Math.min(REMOTE_SESSION_HEAD_HYDRATE_LIMIT, a[1].sessions.length) ? 1 : 0;
-        const bNeedsHead = hydratedCountOf(b[1].sessions) < Math.min(REMOTE_SESSION_HEAD_HYDRATE_LIMIT, b[1].sessions.length) ? 1 : 0;
-        if (aNeedsHead !== bNeedsHead) return bNeedsHead - aNeedsHead;
-        if (a[1].priority !== b[1].priority) return b[1].priority - a[1].priority;
-        return b[1].lastRequestedAt - a[1].lastRequestedAt;
-      });
-    for (const [cacheKey, entry] of candidates) {
-      if (activeRemoteHydrations >= REMOTE_SESSION_MAX_CONCURRENT_HYDRATIONS) break;
-      const [remoteKey, remoteCwd] = cacheKey.split("::sessions::");
-      // Profile-first: a server with no open tab (virtual target) has no entry
-      // in the tab registry, but hydration must still run for it.
-      const remote = remoteProfiles.get(remoteKey)
-        ?? listTabs().find((item) => item.remote && stableRemoteKey(item.remote) === remoteKey)?.remote;
-      if (!remote || !remoteCwd) continue;
-      void hydrateRemoteSessionsInBackground(remoteKey, remote, remoteCwd, cacheKey, entry.sessions);
-    }
-  }
-
-  type RemoteSessionListResult =
-    | { ok: true; sessions: SessionEntry[]; diagnostics: { resolvedCwd: string; sessionDir: string; fileCount: number } }
-    | { ok: false; error: string };
-
-  /** List + parse one remote session dir (metadata-only; eager limit 0). */
-  async function listRemoteSessionDir(client: SftpClient, homeDir: string, remoteCwd: string, agentDirOverride?: string): Promise<{ sessions: SessionEntry[]; diagnostics: { resolvedCwd: string; sessionDir: string; fileCount: number } }> {
-    const resolvedCwd = resolveRemotePath(remoteCwd, homeDir);
-    const sessionDir = posixPath.join(remoteAgentDir({ agentDir: agentDirOverride } as RemoteOpts, homeDir), "sessions", encodeCwd(resolvedCwd));
-    // A missing session dir is ROUTINE (pi creates it lazily on the first
-    // session), so it must read as "no sessions yet" — the same semantics the
-    // local SessionIndex gives (`if (!existsSync(dir)) return []`). Without
-    // this the sidebar showed "远程会话加载失败：list: No such file" for a
-    // project that simply has no sessions. Other SFTP failures (auth,
-    // permission, dead channel) still throw and are reported honestly.
-    let items: Awaited<ReturnType<typeof client.list>>;
-    try {
-      items = await client.list(sessionDir);
-    } catch (error) {
-      if (!isSftpMissingPathError(error)) throw error;
-      debugLog("sessions", `remote session dir missing (treated as empty): ${sessionDir}`);
-      return { sessions: [], diagnostics: { resolvedCwd, sessionDir, fileCount: 0 } };
-    }
-    const files = items
-      .filter((item: { name: string; type: string }) => item.type !== "d" && item.name.endsWith(".jsonl"))
-      .sort((a: { modifyTime?: number }, b: { modifyTime?: number }) => (b.modifyTime ?? 0) - (a.modifyTime ?? 0));
-
-    const eager = files.slice(0, REMOTE_SESSION_EAGER_PARSE_LIMIT);
-    const deferred = files.slice(REMOTE_SESSION_EAGER_PARSE_LIMIT);
-
-    const eagerParsed = await Promise.all(eager.map(async (item: { name: string; modifyTime?: number; size?: number }) => {
-      const full = posixPath.join(sessionDir, item.name);
-      try {
-        // Eager limit is 0 today, so this branch is dormant; if re-enabled,
-        // parse cooperatively (never block the event loop on the click path).
-        const raw = await client.get(full);
-        const text = (Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw))).subarray(0, REMOTE_SESSION_READ_BYTE_LIMIT).toString("utf8");
-        const parsed = await parseSessionTextAsync(text, full, {
-          mtime: item.modifyTime ?? 0,
-          size: item.size ?? Buffer.byteLength(text, "utf8"),
-        });
-        return parsed ?? fallbackRemoteSessionEntry(full, item);
-      } catch {
-        return fallbackRemoteSessionEntry(full, item);
-      }
-    }));
-
-    const deferredParsed = deferred.map((item: { name: string; modifyTime?: number; size?: number }) => {
-      const full = posixPath.join(sessionDir, item.name);
-      return fallbackRemoteSessionEntry(full, item);
-    });
-
-    return {
-      sessions: [...eagerParsed, ...deferredParsed].sort((a, b) => b.mtime - a.mtime),
-      diagnostics: {
-        resolvedCwd,
-        sessionDir,
-        fileCount: files.length,
-      },
-    };
-  }
-
-  /**
-   * Non-destructive variant for the background title poll: errors (e.g. a
-   * missing session dir, which is routine) are caught INSIDE the callback so
-   * withSftp never tears down the shared lease — teardown would kill any
-   * in-flight file-tree/read operation on the same connection.
-   */
-  async function remoteListSessionsSoft(remote: RemoteOpts, remoteCwd: string): Promise<RemoteSessionListResult> {
-    try {
-      return await withSftp(remote, async (client, homeDir) => {
-        try {
-          const result = await listRemoteSessionDir(client, homeDir, remoteCwd, remote.agentDir);
-          return { ok: true as const, sessions: result.sessions, diagnostics: result.diagnostics };
-        } catch (error) {
-          return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
-        }
-      });
-    } catch (error) {
-      // Connection-level failure — withSftp already cleaned up the lease.
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
-  }
-
-  async function remoteSessionDiagnosticsSoft(remote: RemoteOpts, remoteCwd: string): Promise<{ resolvedCwd: string; sessionDir: string; fileCount: number } | undefined> {
-    try {
-      return await withSftp(remote, async (client, homeDir) => {
-        try {
-          const resolvedCwd = resolveRemotePath(remoteCwd, homeDir);
-          const sessionDir = posixPath.join(remoteAgentDir(remote, homeDir), "sessions", encodeCwd(resolvedCwd));
-          const items = await client.list(sessionDir);
-          const fileCount = items.filter((item: { name: string; type: string }) => item.type !== "d" && item.name.endsWith(".jsonl")).length;
-          return { resolvedCwd, sessionDir, fileCount };
-        } catch {
-          return undefined;
-        }
-      });
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
-   * The CURRENT name of every listed session, read ON THE SERVER over the SFTP
-   * connection we already hold (one exec channel, one command per batch).
-   *
-   * Why not the file window: a rename is an appended `session_info`, and pi
-   * keeps appending messages after it — in the reported case the entry sat
-   * 3.7 MB before EOF, so no bounded window of the file can see it. Reading
-   * backwards that far over SFTP costs megabytes per file (~1.1 MB/s on the
-   * reference link), while the server's own grep reads local disk
-   * (45 sessions / 357 MB ≈ 0.8 s warm) and sends back a few hundred bytes.
-   *
-   * `null` means the server refused exec (an sftp-only sshd is a real setup):
-   * the caller then keeps its previous head+tail window. It must NEVER be read
-   * as "no session has a name" — see `session-name-lookup.ts`.
-   */
-  async function lookupSessionNamesOnServer(
-    client: SftpClient,
-    sessionDir: string,
-    entries: SessionEntry[],
-  ): Promise<Map<string, SessionNameInfo> | null> {
-    const connection = connectionOf(client);
-    if (!connection) return null;
-    const fileNames = [...new Set(entries.map((entry) => posixPath.basename(entry.path)).filter(Boolean))];
-    if (fileNames.length === 0) return new Map();
-    const result = await execOnConnection(connection, sessionNameLookupCommand(sessionDir, fileNames));
-    if (!result.ok) {
-      debugLog("sessions", `remote name lookup unavailable (${sessionDir}): ${result.error}`);
-      return null;
-    }
-    return parseSessionNameLookup(result.stdout);
-  }
-
-  /**
-   * 水合**指定的一批行**（调用方给出的是「这一行还没有内容」的那些，集合怎么增删都不影响）。
-   * 返回的是这一批水合后的行，调用方按 path 合并回最新列表。
-   *
-   * 首选路径：**一次 exec，服务器本地单遍扫描**（`remote-session-scan.ts`）—— 侧栏要的
-   * ~100 字节由持有文件的机器自己算，整批一个往返、只回 JSON 行原文（实测整个目录 46 KB），
-   * 由本机同一台解析状态机（`SessionParse`）解析。改前是每批 8 个文件：1 次 grep 名字 +
-   * 8 次 128 KiB 头下载（69 个会话 = 9 批 / 3.0–3.7s）。
-   *
-   * 兜底路径（逐文件 SFTP 头 128 KiB [+ 尾 64 KiB]）：扫描不可用（sshd 拒绝 exec / 目录
-   * 硬失败）、某个文件没出现在扫描输出里（列表与扫描之间被删了）、或它标了 B（首条消息
-   * 行超过回传上限）。「读不到 ≠ 不存在」：兜底失败就保留原行，绝不写成空会话。
-   */
-  async function hydrateRemoteSessionRows(
-    remote: RemoteOpts,
-    remoteCwd: string,
-    batch: SessionEntry[],
-  ): Promise<SessionEntry[]> {
-    if (batch.length === 0) return batch;
-    return withSftp(remote, async (client, homeDir) => {
-      const sessionDir = posixPath.join(remoteAgentDir(remote, homeDir), "sessions", encodeCwd(resolveRemotePath(remoteCwd, homeDir)));
-      const batchByBase = new Map(batch.map((entry) => [posixPath.basename(entry.path || ""), entry]));
-      const scan = await scanSessionRows(client, sessionDir, [...batchByBase.values()]);
-      const hydratedRange = await Promise.all(
-        batch.map(async (entry) => {
-          const base = posixPath.basename(entry.path || "");
-          const rec = scan?.get(base);
-          // 扫描命中且能整行给出 → 直接用（name/firstMessage/sessionId 与整份解析同判据）。
-          if (rec) {
-            const entryOut = entryFromScan(entry.path, rec, { mtime: entry.mtime, size: entry.size || 0 });
-            if (entryOut) return entryOut;
-          }
-          // 兜底：SFTP 头 128 KiB [+ 尾 64 KiB]。名字优先来自服务器（当它回答过）。
-          try {
-            const path = entry.path || posixPath.join(sessionDir, base);
-            const headOpts = { readStreamOptions: { start: 0, end: REMOTE_SESSION_READ_BYTE_LIMIT - 1 } } as unknown as Parameters<typeof client.get>[2];
-            const headRaw = await client.get(path, undefined, headOpts);
-            const head = Buffer.isBuffer(headRaw) ? headRaw : Buffer.from(String(headRaw));
-            let text = head.toString("utf8");
-            const names = scan ? null : await lookupSessionNamesOnServer(client, sessionDir, [entry]);
-            const served = names?.get(base);
-            const needFallback = names === null || (served !== undefined && "unreadable" in served);
-            if (needFallback && (entry.size || 0) > REMOTE_SESSION_READ_BYTE_LIMIT) {
-              try {
-                const tailOpts = { readStreamOptions: { start: Math.max(0, entry.size - REMOTE_SESSION_TAIL_READ_BYTES), end: entry.size - 1 } } as unknown as Parameters<typeof client.get>[2];
-                const tailRaw = await client.get(path, undefined, tailOpts);
-                const tail = Buffer.isBuffer(tailRaw) ? tailRaw : Buffer.from(String(tailRaw));
-                text = `${text}
-${tail.toString("utf8")}`;
-              } catch {
-                /* tail read failed — head-only parse still yields the name-less fields */
-              }
-            }
-            const parsed = await parseSessionTextAsync(text, entry.path, {
-              mtime: entry.mtime,
-              size: entry.size || Buffer.byteLength(text, "utf8"),
-            });
-            if (!parsed) return entry;
-            const named = served && !("unreadable" in served) ? served : null;
-            const name = named ? named.name : parsed.name;
-            return { ...parsed, name };
-          } catch {
-            return entry;
-          }
-        }),
-      );
-      return hydratedRange;
-    });
-  }
-
-  /** 一次 exec 的单遍扫描；不可用（exec 被拒 / 硬失败）返回 null，调用方逐文件兜底。 */
-  async function scanSessionRows(
-    client: SftpClient,
-    sessionDir: string,
-    batch: SessionEntry[],
-  ): Promise<Map<string, ScanRecord> | null> {
-    const connection = connectionOf(client);
-    if (!connection) return null;
-    const fileNames = [...new Set(batch.map((entry) => posixPath.basename(entry.path || "")).filter(Boolean))];
-    if (fileNames.length === 0) return new Map();
-    const t0 = Date.now();
-    const result = await execOnConnection(connection, sessionScanCommand(sessionDir, fileNames));
-    if (!result.ok) {
-      debugLog("sessions", `remote session scan unavailable (${sessionDir}): ${result.error}`);
-      return null;
-    }
-    const parsed = parseSessionScan(result.stdout);
-    debugLog("sessions", `remote session scan ${sessionDir}: files=${parsed.size} bytes=${result.stdout.length} ms=${Date.now() - t0}`);
-    return parsed;
-  }
-
-  function fallbackRemoteSessionEntry(
-    fullPath: string,
-    item: { name: string; modifyTime?: number; size?: number },
-  ): SessionEntry {
-    const base = item.name.replace(/\.jsonl$/i, "");
-    const sessionId = base.match(/_([0-9a-f-]+)$/i)?.[1] ?? base;
-    return {
-      path: fullPath,
-      sessionId,
-      mtime: item.modifyTime ?? 0,
-      size: item.size ?? 0,
-      messageCount: 0,
-      firstMessage: "",
-      name: null,
-    };
-  }
 
   // Provision the app-controlled theme file into pi's config BEFORE the window
   // opens so the very first local tab already renders with the app's palette
@@ -4838,6 +4267,19 @@ ${tail.toString("utf8")}`;
   emitTabs();
   emitActive();
 
+  // The remote session store (cache + hydration pipeline, remote-session-store.ts).
+  // Inside whenReady: withSftp / emitRemoteSessionsUpdated / syncRemoteTabTitles
+  // / remoteProfiles are all closure-scoped to this block.
+  remoteSessionStore = new RemoteSessionStore({
+    withSftp,
+    emit: emitRemoteSessionsUpdated,
+    resolveRemote: (remoteKey) =>
+      remoteProfiles.get(remoteKey)
+        ?? listTabs().find((item) => item.remote && stableRemoteKey(item.remote) === remoteKey)?.remote,
+    syncTitles: syncRemoteTabTitles,
+    labelCachePath: join(app.getPath("userData"), "remote-hydration-cache.json"),
+  });
+
   // While the user works in a remote pi tab, pi writes its session file on
   // the server. Light poll of the active remote project's session dir so new
   // sessions get linked to their tab (title + sidebar highlight) and renamed
@@ -4845,7 +4287,17 @@ ${tail.toString("utf8")}`;
   // fs.watch title sync in pty.ts. SSH uses a metadata-only SFTP listing;
   // WSL reads the same dirs directly via \\\\wsl$ UNC (incremental scan).
   remotePollTimer = setInterval(() => {
-    void refreshActiveRemoteTabTitles();
+    // Tab decisions stay here (WSL → SessionIndex forwarder, startPi:false →
+    // shell-only); the store owns cache short-circuit, soft re-list and the
+    // 20s per-server backoff.
+    const t = getActiveTab();
+    if (!t || t.wsl || !t.remote || t.remote.startPi === false) return;
+    void remoteSessionStore.refreshTitlesFor({
+      tabId: t.id,
+      remote: t.remote,
+      remoteKey: t.remoteKey,
+      remoteCwd: t.remoteBrowsePath ?? t.remote.path ?? "~",
+    });
   }, 4000);
 
   // WSL distro status poll: the sidebar's WSL connection dot shows whether a
@@ -4889,89 +4341,6 @@ ${tail.toString("utf8")}`;
   // Back off per server after failures (unreachable host / session dir not
   // created yet) so one dead server can't block polling for others and we
   // don't retry an SSH+SFTP connect every 4s in a tight loop.
-  const remoteRefreshFailures = new Map<string, number>(); // remoteKey -> last failure time
-  async function refreshActiveRemoteTabTitles(): Promise<void> {
-    const t = getActiveTab();
-    if (!t) return;
-    if (t.wsl) {
-      // WSL titles sync through the SessionIndex change forwarder (the
-      // active WSL tab is polled there; onAnyChange routes file-set changes
-      // to emitRemoteSessionsUpdated and mtime-only drift to
-      // syncRemoteTabTitles). Nothing to do here.
-      return;
-    }
-    if (!t.remote || t.remote.startPi === false) return;
-    const targetDir = t.remoteBrowsePath ?? t.remote.path ?? "~";
-    const cacheKey = remoteSessionCacheKey(t.remote, targetDir);
-    // IMPORTANT: read BEFORE getCachedRemoteSessions — that helper deletes the
-    // entry from the Map once it expires, so this must capture it first to
-    // carry names/hydration progress over.
-    const previous = remoteSessionCache.get(cacheKey);
-    const cached = getCachedRemoteSessions(cacheKey);
-    if (cached) {
-      // Cache is fresh (≤12s): sync titles from it and stop. Never re-list
-      // here — that would downgrade the cache to metadata-only and restart
-      // hydration, flashing "正在加载会话信息" on every session. (We do NOT
-      // extend the TTL: letting it expire is what triggers the next re-list,
-      // which discovers the session file pi creates for blank tabs.)
-      syncRemoteTabTitles(t.id, targetDir, cached.sessions);
-      return;
-    }
-    const remoteKey = t.remoteKey ?? buildRemoteKey(t.remote);
-    const lastFailure = remoteRefreshFailures.get(remoteKey) ?? 0;
-    if (Date.now() - lastFailure < 20_000) return;
-    // previous (captured above) may be expired but still holds hydrated
-    // names + progress; carry them over so the sidebar never loses labels.
-    const fresh = await remoteListSessionsSoft(t.remote, targetDir);
-    if (!fresh.ok) {
-      remoteRefreshFailures.set(remoteKey, Date.now());
-      return;
-    }
-    remoteRefreshFailures.delete(remoteKey);
-    const merged = mergeRemoteSessionEntries(fresh.sessions, previous);
-    // Path-set comparison: only new/deleted sessions count as a change for
-    // the renderer. mtime drift on an actively-written session is routine
-    // and must not re-emit the list (that was the "会话一直在刷新" loop).
-    const changed = !previous || !sameSessionPaths(previous.sessions, fresh.sessions);
-    // 水合进度按行（`needsHydration`）派生：mtime 漂移与集合增删都不再重置任何东西。
-    setCachedRemoteSessions(cacheKey, merged, { priority: 1, attempted: previous?.attempted });
-    void scheduleRemoteHydrationWork();
-    if (changed) {
-      emitRemoteSessionsUpdated({
-        tabId: t.id,
-        remoteKey,
-        remoteCwd: targetDir,
-        sessions: merged,
-        hydratedCount: hydratedCountOf(merged),
-        totalCount: merged.length,
-      });
-    } else syncRemoteTabTitles(t.id, targetDir, merged);
-  }
-
-
-  /**
-   * Carry hydrated fields (name, firstMessage, messageCount, size) from a
-   * previous cache entry onto a fresh metadata-only listing. Without this, an
-   * expired cache re-list resets every remote session to "0 条" until
-   * re-hydration completes (a multi-second flicker on every 12s TTL expiry).
-   */
-  function mergeRemoteSessionEntries(fresh: SessionEntry[], previous?: RemoteSessionCacheEntry): SessionEntry[] {
-    if (!previous) return fresh;
-    const oldByPath = new Map(previous.sessions.map((s) => [s.path, s]));
-    return fresh.map((s) => {
-      const old = oldByPath.get(s.path);
-      if (!old) return s;
-      return {
-        ...s,
-        name: s.name ?? old.name,
-        firstMessage: s.firstMessage || old.firstMessage,
-        messageCount: s.messageCount || old.messageCount,
-        size: s.size || old.size,
-        mtime: s.mtime || old.mtime,
-        ...(s.parentSession || old.parentSession ? { parentSession: s.parentSession ?? old.parentSession } : {}),
-      };
-    });
-  }
 
   app.on("activate", () => {
     if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
@@ -4982,7 +4351,7 @@ ${tail.toString("utf8")}`;
 
 app.on("window-all-closed", async () => {
   appQuitting = true;
-  flushHydrationCacheNow();
+  remoteSessionStore.flushLabelCache();
   flushLog();
   lagMonitor?.stop();
   if (remotePollTimer) clearInterval(remotePollTimer);
@@ -4998,6 +4367,7 @@ app.on("window-all-closed", async () => {
 
 app.on("before-quit", async () => {
   appQuitting = true;
+  remoteSessionStore.flushLabelCache();
   flushLog();
   lagMonitor?.stop();
   if (remotePollTimer) clearInterval(remotePollTimer);

@@ -39,7 +39,7 @@ describe("chatStore streaming assembly", () => {
     expect(message.blocks[0]).toMatchObject({ kind: "text", text: "final", done: true });
   });
 
-  it("上游超时掐断的回合：不说是用户、不报模型错、把上一条 prompt 放回输入框", async () => {
+  it("上游超时掐断的回合：不说是用户、报真失败、不回填输入框", async () => {
     // 真机形状：远程链路上 3.3% 的回合被上游 abort/timeout 掐断（abort/timeout 292 次，
     // 与载荷大小无关 ⇒ 链路问题）。正文长度为 0，但 thinking 已经流了一部分（所以有气泡）。
     // app **没有**请求过中断（没有 abort(T)）→ 不能说成「你中断了本轮」。
@@ -60,8 +60,9 @@ describe("chatStore streaming assembly", () => {
     expect(assistant.interruptedBy).toBeUndefined();
     expect(assistant.interrupted).toBeUndefined();
     expect(assistant.error).toBe("This operation was aborted");
-    // 而「重试」不该少：上一条 prompt 回到输入框（不自动重发）。
-    expect(st.restoreInput).toBe("帮我看看这个 bug");
+    // 2026-12-05 用户决定：运行出错**不**把上一条 prompt 填回输入框
+    //（要重试就自己复制或重新说）；restoreInput 只保留发送失败场景。
+    expect(st.restoreInput).toBeUndefined();
   });
 
   it("drops queued deltas when a tab state is cleared", async () => {
@@ -1832,5 +1833,86 @@ describe("模型错误只出现一次（浮层不重复转录里的那一行）"
     expect(after.lastError).toBeUndefined();
     expect(after.messages.find((m) => m.role === "assistant")!.error).toBe(E400);
     expect(after.turn.phase).toBe("failed");
+  });
+});
+
+describe("queued delta 与块内终结事件的竞速（2026-12-05 整段重复的根因）", () => {
+  it("text_delta 排队期间到达 text_end：flush 在前，全文覆盖在后 —— 不重复", async () => {
+    apply([
+      { type: "message_start", message: { id: "as", role: "assistant", content: [] } },
+      { type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } },
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "正文一段。" } },
+      // 同帧排队一个 delta（还没 flush），紧接着 text_end 带全文到达。
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "尾句。" } },
+      { type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "正文一段。尾句。" } },
+    ]);
+    await new Promise((r) => setTimeout(r, 30)); // 让排队的 delta flush
+    const msg = useChatStore.getState().states[T]!.messages.at(-1)!;
+    const block = msg.blocks[0] as { kind: string; text: string; done: boolean };
+    expect(block.text).toBe("正文一段。尾句。");
+    expect(block.done).toBe(true);
+  });
+
+  it("toolcall_delta 排队期间到达 toolcall_end：argsText 是干净全文 JSON", async () => {
+    apply([
+      { type: "message_start", message: { id: "as", role: "assistant", content: [] } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, id: "c1", name: "bash" } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_delta", contentIndex: 1, delta: '{"command"' } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 1, toolCall: { id: "c1", name: "bash", arguments: { command: "npm test" } } } },
+    ]);
+    await new Promise((r) => setTimeout(r, 30));
+    const msg = useChatStore.getState().states[T]!.messages.at(-1)!;
+    const block = msg.blocks[0] as { kind: string; argsText: string };
+    expect(JSON.parse(block.argsText)).toEqual({ command: "npm test" });
+  });
+
+  it("text_end 不再守在屏障外：即使 text_end 先于 flush 到达，也不会把已含的 delta 追加第二遍", async () => {
+    // 真实时序（远程链路）：delta 进队 → 下一帧 flush 前 text_end 落地 →
+    // flush 才跑。旧行为会把 delta 追加到全文尾部（"尾句。尾句。"），直到
+    // message_end 才被权威快照救回来 —— 那段窗口里屏上是重复的。
+    apply([
+      { type: "message_start", message: { id: "as", role: "assistant", content: [] } },
+      { type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 0 } },
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "我" } },
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "们" } },
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "开始。" } },
+      { type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "我们开始。" } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, id: "c1", name: "bash" } },
+      { type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 1, toolCall: { id: "c1", name: "bash", arguments: { command: "ls" } } } },
+      { type: "message_end", message: { id: "as", role: "assistant", content: [
+        { type: "text", text: "我们开始。" },
+        { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } },
+      ] } },
+      { type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command: "ls" } },
+    ]);
+    await new Promise((r) => setTimeout(r, 30));
+    const st = useChatStore.getState().states[T]!;
+    const msg = st.messages.find((m) => m.role === "assistant")!;
+    const text = msg.blocks.filter((b) => b.kind === "text").map((b) => (b as { text: string }).text).join("|");
+    expect(text).toBe("我们开始。");
+    // 工具卡参数也是干净的（toolcall_end 的全文 JSON 没被排队 fragment 追加）。
+    const tool = msg.blocks.find((b) => b.kind === "tool") as { argsText: string };
+    expect(JSON.parse(tool.argsText)).toEqual({ command: "ls" });
+  });
+});
+
+describe("运行出错不回填输入框（2026-12-05 用户决定）", () => {
+  it("上游超时掐断的回合：显示真失败，但不把上一条 prompt 放回输入框", async () => {
+    useChatStore.getState().applyEvent(T, { type: "message_start", message: { id: "u1", role: "user", content: [{ type: "text", text: "帮我看看这个 bug" }] } });
+    useChatStore.getState().applyEvent(T, { type: "message_start", message: { role: "assistant", content: [] } });
+    useChatStore.getState().applyEvent(T, { type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+    useChatStore.getState().applyEvent(T, { type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "…" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    useChatStore.getState().applyEvent(T, {
+      type: "message_end",
+      message: { role: "assistant", content: [], errorMessage: "This operation was aborted", stopReason: "error" },
+    });
+
+    const st = useChatStore.getState().states[T]!;
+    const assistant = st.messages.find((m) => m.role === "assistant")!;
+    expect(assistant.interruptedBy).toBeUndefined();
+    expect(assistant.error).toBe("This operation was aborted");
+    // 用户决定：不再自动回填 —— 输入框保持用户自己的草稿。
+    expect(st.restoreInput).toBeUndefined();
   });
 });

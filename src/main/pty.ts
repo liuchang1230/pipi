@@ -13,7 +13,7 @@ import { app, BrowserWindow } from "electron";
 import * as pty from "node-pty";
 import { existsSync, readFileSync, readdirSync, statSync, watch, mkdirSync, writeFileSync, cpSync, type FSWatcher } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
-import { dirname, join, posix } from "node:path";
+import { dirname, join } from "node:path";
 import { findExe, findExeOrNull, npmGlobalDir } from "./find-exe";
 import { bundledPiPackagePath, globalPiBin } from "./local-pi";
 import { sessionDirFor } from "./session-list";
@@ -121,7 +121,7 @@ function maybeLinkBlankTab(id: string): void {
   let files: string[];
   let dir: string;
   try {
-    dir = sessionDirFor(t.cwd, t.remote?.agentDir);
+    dir = sessionDirFor(t.cwd);
     files = readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
   } catch {
     return;
@@ -800,15 +800,12 @@ export function sanitizeRemoteAgentDir(dir: string | undefined): string | null {
  * override when set (with `~` expanded against the remote home), else the
  * default `~/.pi/agent`. Must mirror the shell-side expansion in the spawn
  * commands (bash expands `~` in `export PI_CODING_AGENT_DIR=~/…` the same way).
+ *
+ * 2026-12-05：实现搬进 pi-dirs.ts（会话目录布局 owner）；同名 re-export
+ * 保留，既有 import（extension-sync / skill-sync / theme-sync / index）不动。
  */
-export function remoteAgentDir(remote: Pick<RemoteOpts, "agentDir">, homeDir: string): string {
-  if (remote.agentDir) {
-    if (remote.agentDir === "~") return homeDir;
-    if (remote.agentDir.startsWith("~/")) return posix.join(homeDir, remote.agentDir.slice(2));
-    return remote.agentDir;
-  }
-  return posix.join(homeDir, ".pi", "agent");
-}
+import { remoteAgentDir } from "./pi-dirs";
+export { remoteAgentDir };
 
 /** 远程身份键（可读形态）的唯一实现在 shared/remote-key.ts（2026-11-28，架构
  *  评审候选 F）；main 侧既有 import 不动。 */

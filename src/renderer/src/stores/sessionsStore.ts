@@ -1,9 +1,11 @@
 // Project + session sidebar state: the project catalog, per-project session
-// lists, hydration progress, batch selection. Setters accept either a direct
-// value or an updater function (mirroring React's Dispatch<SetStateAction>).
-// Session lifecycle (open/delete/batch) is owned here as store actions — the
-// sidebar calls one action instead of threading a 9-item handler object; the
-// "refresh caches after delete" invariant lives next to the delete itself.
+// lists, hydration progress, batch selection.
+//
+// 「事件 → 项目归属」知识全部内化为 store action（applyRemoteSessionsUpdate /
+// applyLocalSessionsUpdate / applyActiveTabSessions / applyProjectScanResult）：
+// cacheId 派生、agentDir 反查、WSL distro 特判、路径归一都只住这里，事件订阅方
+// （SidebarPane / App / RemoteDialog）只负责把 wire 事件转交。UI 披露类 setter
+// （loading/trees/selection/expanded）不属归属推导，保留直通口。
 import { create } from "zustand";
 import { useTabsStore } from "./tabsStore";
 import { useTreeStore, sortFileNodes } from "./treeStore";
@@ -26,6 +28,8 @@ import type {
   RemoteServerGroup,
   SessionItem,
 } from "./types";
+import type { SessionListItem } from "../../../shared/api";
+import { needsHydration as needsHydrationShared } from "../../../shared/session-hydration";
 
 // Moved to remote-servers.ts (pure module); re-exported for existing call sites.
 export { buildRemoteKey, remoteSessionCacheKey };
@@ -86,13 +90,13 @@ export function withSessionNameInLists(
   return changed ? next : lists;
 }
 
+/** Local-path equality: separators and trailing slashes don't change identity
+ *  ("D:\a\b" === "D:/a/b/" for project matching). Owned here so the three
+ *  event-to-project matching sites share one normalization. */
+const normLocalPath = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+
 /** In-flight open guards (module-level, not reactive: never a re-render). */
 const openingSessions = new Set<string>();
-
-/** In-flight auto-connect guards for remote/WSL projects (toggleProject).
- *  Keyed `ssh:<remoteKey>` / `wsl:<distro>` so rapid double-clicks on a
- *  disconnected project create exactly one connection tab. */
-const connectingRemotes = new Set<string>();
 
 interface SessionsState {
   // Project catalog
@@ -116,17 +120,35 @@ interface SessionsState {
   remoteHydration: RemoteHydrationState;
   expandedProjects: Set<string>;
 
-  setSessions: (updater: Updater<SessionItem[]>) => void;
   loadSessions: (cwd?: string) => Promise<void>;
-  setProjectSessions: (updater: Updater<Record<string, SessionItem[]>>) => void;
-  setRemoteSessions: (updater: Updater<Record<string, SessionItem[]>>) => void;
+  /**
+   * 「归属推导」action：main 的背景水合/标题轮询推送（session:remote-updated）。
+   * 三段语义：①远程缓存按 cacheId（remoteKey 优先，退 emitting tab）落盘，
+   * agentDir 反查（项目档案优先，退 tab）；②projectSessions 按
+   * 远程键/distro/tabId 匹配写入；③全量水合完成且同源时清「同步中」。
+   * 视图层只转交事件，不再持有归属知识。
+   */
+  applyRemoteSessionsUpdate: (event: {
+    tabId?: string;
+    remoteKey?: string;
+    remoteCwd: string;
+    sessions: SessionListItem[];
+    hydratedCount?: number;
+    totalCount?: number;
+  }) => void;
+  /** 本地会话目录变化（session:local-updated）→ 按 norm 归一匹配本地项目行。 */
+  applyLocalSessionsUpdate: (cwd: string, sessions: SessionListItem[]) => void;
+  /** 激活标签页附带的热缓存列表（SessionIndex）→ 跳过 session:list 往返。 */
+  applyActiveTabSessions: (cwd: string, sessions: SessionListItem[]) => void;
+  /** 对话框自己扫描出的项目列表（RemoteDialog 添加服务器后的首次 listRemote）。 */
+  applyProjectScanResult: (
+    projectId: string,
+    result: { sessions: SessionListItem[]; error?: string; diagnostics?: RemoteFileDiagnostics },
+  ) => void;
   setProjectLoading: (updater: Updater<Record<string, boolean>>) => void;
   setProjectSessionStatus: (updater: Updater<Record<string, ProjectSessionStatus>>) => void;
-  setProjectErrors: (updater: Updater<Record<string, string | undefined>>) => void;
-  setProjectDiagnostics: (updater: Updater<Record<string, RemoteFileDiagnostics | undefined>>) => void;
   setProjectTrees: (updater: Updater<Record<string, import("./types").FileNode[]>>) => void;
   setSelectedSessions: (updater: Updater<Set<string>>) => void;
-  setRemoteHydration: (updater: Updater<RemoteHydrationState>) => void;
   setExpandedProjects: (updater: Updater<Set<string>>) => void;
 
   // Session lifecycle actions
@@ -227,7 +249,6 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
   remoteHydration: { phase: "idle" },
   expandedProjects: new Set<string>(),
 
-  setSessions: (updater) => set((s) => ({ sessions: apply(s.sessions, updater) })),
   loadSessions: async (cwd) => {
     try {
       const list = (await window.api.session.list(cwd)) as SessionItem[];
@@ -236,15 +257,111 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
       set({ sessions: [] });
     }
   },
-  setProjectSessions: (updater) => set((s) => ({ projectSessions: apply(s.projectSessions, updater) })),
-  setRemoteSessions: (updater) => set((s) => ({ remoteSessions: apply(s.remoteSessions, updater) })),
+
+  applyRemoteSessionsUpdate: (event) => {
+    const { tabId, remoteKey, remoteCwd, sessions, hydratedCount, totalCount } = event;
+    const rows = sessions as SessionItem[];
+    const tabs = useTabsStore.getState().tabs;
+    const allProjects = get().projects;
+    // Which server this event belongs to: the connection profile when main
+    // knows it (tab-independent), else the emitting tab (WSL).
+    const cacheId = remoteKey ?? tabId;
+
+    // ① 远程缓存：agentDir 反查（项目档案 → emitting tab → 空）。
+    set((s) => {
+      if (!cacheId) return s;
+      const agentDir =
+        allProjects.find(
+          (p) => p.type === "remote" && p.path === remoteCwd && buildRemoteKey(p.host, p.user, p.port, p.agentDir) === remoteKey,
+        )?.agentDir ?? tabs.find((t) => t.id === tabId)?.remoteAgentDir ?? "";
+      return { remoteSessions: { ...s.remoteSessions, [remoteSessionCacheKey(cacheId, remoteCwd, agentDir)]: rows } };
+    });
+
+    // ② projectSessions：WSL 按 distro 匹配 emitting tab；SSH 按远程键
+    //    （tab 缺席时用 tabId → tab.remoteKey 兑底）。
+    set((s) => {
+      let changed = false;
+      const next = { ...s.projectSessions };
+      for (const project of allProjects) {
+        if (project.path !== remoteCwd || !project.id) continue;
+        if (project.type === "wsl") {
+          // WSL projects have no remoteKey; match the emitting tab via distro.
+          const matchesTab = !!tabId && tabs.some((t) => t.id === tabId && t.isWsl && t.wslDistro === project.distro);
+          if (matchesTab) {
+            next[project.id] = rows;
+            changed = true;
+          }
+        } else if (project.type === "remote") {
+          if (!project.host || !project.user) continue;
+          const projectRemoteKey = buildRemoteKey(project.host, project.user, project.port, project.agentDir);
+          const matches = remoteKey
+            ? projectRemoteKey === remoteKey
+            : !!tabId && tabs.some((t) => t.id === tabId && t.isRemote && t.remoteKey === projectRemoteKey);
+          if (matches) {
+            next[project.id] = rows;
+            changed = true;
+          }
+        }
+      }
+      return changed ? { projectSessions: next } : s;
+    });
+
+    // ③ 全量水合完成且同源 → 清「同步中」。main 还在补齐时，第一条事件不得
+    //    清掉进度（行还在「同步中」）。
+    const allHydrated =
+      typeof hydratedCount === "number" && typeof totalCount === "number"
+        ? hydratedCount >= totalCount
+        : rows.every((s) => !needsHydrationShared(s));
+    if (!allHydrated) return;
+    const sameTarget = remoteKey
+      ? get().remoteHydration.remoteKey === remoteKey && get().remoteHydration.remoteCwd === remoteCwd
+      : get().remoteHydration.tabId === tabId && get().remoteHydration.remoteCwd === remoteCwd;
+    if (sameTarget) set({ remoteHydration: { phase: "idle" } });
+  },
+
+  applyLocalSessionsUpdate: (cwd, sessions) => {
+    const updated = normLocalPath(cwd);
+    set((s) => {
+      let changed = false;
+      const next = { ...s.projectSessions };
+      for (const p of s.projects) {
+        if (p.type !== "local" || !p.cwd) continue;
+        if (normLocalPath(p.cwd) !== updated) continue;
+        next[p.id] = sessions as SessionItem[];
+        changed = true;
+      }
+      return changed ? { projectSessions: next } : s;
+    });
+  },
+
+  applyActiveTabSessions: (cwd, sessions) => {
+    const rows = sessions as SessionItem[];
+    set((s) => {
+      let changed = false;
+      const next = { ...s.projectSessions };
+      for (const p of s.projects) {
+        if (p.type !== "local" || !p.cwd) continue;
+        if (normLocalPath(p.cwd) !== normLocalPath(cwd)) continue;
+        next[p.id] = rows;
+        changed = true;
+      }
+      const projectSessions = changed ? next : s.projectSessions;
+      return s.sessions === rows ? { projectSessions } : { sessions: rows, projectSessions };
+    });
+  },
+
+  applyProjectScanResult: (projectId, result) => {
+    set((s) => ({
+      projectSessions: { ...s.projectSessions, [projectId]: result.sessions as SessionItem[] },
+      projectErrors: { ...s.projectErrors, [projectId]: result.error },
+      projectDiagnostics: { ...s.projectDiagnostics, [projectId]: result.diagnostics },
+    }));
+  },
+
   setProjectLoading: (updater) => set((s) => ({ projectLoading: apply(s.projectLoading, updater) })),
   setProjectSessionStatus: (updater) => set((s) => ({ projectSessionStatus: apply(s.projectSessionStatus, updater) })),
-  setProjectErrors: (updater) => set((s) => ({ projectErrors: apply(s.projectErrors, updater) })),
-  setProjectDiagnostics: (updater) => set((s) => ({ projectDiagnostics: apply(s.projectDiagnostics, updater) })),
   setProjectTrees: (updater) => set((s) => ({ projectTrees: apply(s.projectTrees, updater) })),
   setSelectedSessions: (updater) => set((s) => ({ selectedSessions: apply(s.selectedSessions, updater) })),
-  setRemoteHydration: (updater) => set((s) => ({ remoteHydration: apply(s.remoteHydration, updater) })),
   setExpandedProjects: (updater) => set((s) => ({ expandedProjects: apply(s.expandedProjects, updater) })),
 
   openSession: async (session, projectCwd) => {
@@ -489,50 +606,19 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
       return;
     }
 
-    // WSL projects: if the distro has no open tab, auto-connect it so the
-    // click actually opens the project (was previously a silent no-op). The
-    // in-flight guard makes rapid double-clicks create exactly one tab
-    // (tabs:update arrives asynchronously, so the `existing` lookup races).
-    let tabId = project.tabId;
-    const tabsState = useTabsStore.getState();
-    const failConnect = (message: string) => {
-      // Roll back the optimistic expansion so a failed connect doesn't leave
-      // the row stuck on the eternal "远程会话加载中…" spinner.
-      set((s) => {
-        const expandedProjects = new Set(s.expandedProjects);
-        expandedProjects.delete(project.key);
-        return {
-          expandedProjects,
-          projectErrors: { ...s.projectErrors, [project.key]: message },
-          projectSessionStatus: { ...s.projectSessionStatus, [project.key]: "error" },
-        };
-      });
-    };
-    if (!tabId && project.host && (project.port ?? 22) === 0) {
-      const guard = `wsl:${project.host}`;
-      if (connectingRemotes.has(guard)) return;
-      connectingRemotes.add(guard);
-      try {
-        tabId = await window.api.tab.create({ cwd: tabsState.cwd || ".", wsl: { distro: project.host, path: project.cwd } });
-        project.tabId = tabId;
-      } catch (error) {
-        failConnect(error instanceof Error ? error.message : String(error));
-        useUiStore.getState().showToast(`WSL ${project.host} 连接失败: ${error instanceof Error ? error.message : String(error)}`, "err");
-        return;
-      } finally {
-        connectingRemotes.delete(guard);
-      }
-    } else if (!tabId && project.host && project.user && (project.port ?? 22) !== 0) {
-      // SSH projects are browsed through the connection PROFILE, never a
-      // shell tab: main resolves file/session calls from
-      // host/user/port/password/agentDir (see resolveTarget). Without a saved
-      // password the probe is what surfaces the login dialog — the sidebar's
-      // server node owns that (and remembers the credential).
-      // Probe on every expansion (not only when no password is saved): a
-      // stale/wrong saved password must surface the login dialog instead of
-      // letting SFTP fail silently into an eternal "正在加载会话信息".
-      // probeIfNeeded skips the round trip when this profile connected seconds
-      // ago, so repeat clicks stay instant.
+    // WSL projects are browsed through the PROFILE target too ({wsl:{distro}}):
+    // \wsl$ reads never needed a tab. The old auto-connect (open a chat tab
+    // for a distro with none) was removed 2026-12-08 — same rule as SSH
+    // projects: sidebar clicks never spawn tabs; only opening a session or
+    // newProjectSession does.
+
+    // SSH projects probe on every expansion (WSL has no credential, so it
+    // skips this): a stale/wrong saved password must surface the login dialog
+    // instead of letting SFTP fail silently into an eternal
+    // "正在加载会话信息". probeIfNeeded skips the round trip when this
+    // profile connected seconds ago, so repeat clicks stay instant.
+    const isWslProject = (project.port ?? 22) === 0;
+    if (!isWslProject && project.host && project.user) {
       const outcome = await useRemoteStore.getState().probeIfNeeded({
         host: project.host,
         user: project.user,
@@ -541,34 +627,37 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
         agentDir: project.agentDir,
       });
       if (!outcome.ok) {
-        failConnect(outcome.needPassword
-          ? `需要登录 ${project.user}@${project.host}：请点击左侧服务器节点输入密码`
-          : outcome.error || `无法连接 ${project.user}@${project.host}`);
+        // Roll back the optimistic expansion so a failed probe doesn't leave
+        // the row stuck on the eternal "远程会话加载中…" spinner.
+        set((s) => {
+          const expandedProjects = new Set(s.expandedProjects);
+          expandedProjects.delete(project.key);
+          return {
+            expandedProjects,
+            projectErrors: { ...s.projectErrors, [project.key]: outcome.needPassword
+              ? `需要登录 ${project.user}@${project.host}：请点击左侧服务器节点输入密码`
+              : outcome.error || `无法连接 ${project.user}@${project.host}` },
+            projectSessionStatus: { ...s.projectSessionStatus, [project.key]: "error" },
+          };
+        });
         return;
       }
     }
 
-    // How the follow-up calls address this project: a live tab when one
-    // exists (WSL distro tabs), else the connection profile.
+    // How the follow-up calls address this project: always the connection
+    // profile (main resolves file/session reads from it; see resolveTarget).
+    // WSL projects have no remoteKey; the profile shape carries the distro.
+    // Sidebar clicks no longer activate tabs (2026-12-08, both for WSL and
+    // for the SSH projects whose expansion used to activate their live tab).
     const profile = projectProfile(project);
     const isWslProfile = "distro" in profile;
-    const target: TargetRef = tabId ?? projectTarget(project);
-    const cacheId = tabId
-      ?? project.remoteKey
+    const target: TargetRef = projectTarget(project);
+    const cacheId = project.remoteKey
       ?? (isWslProfile ? `wsl:${profile.distro}` : buildRemoteKey(project.host, project.user, project.port, project.agentDir));
 
-    if (tabId) {
-      // Set the browse path BEFORE activating: the activation handler reads
-      // getBrowsePath when tabs:active fires, so a stale path would load the
-      // wrong tree and clobber the treeOrigin we set below (pre-existing race,
-      // fixed here by ordering).
-      await window.api.remote.setBrowsePath(tabId, project.cwd);
-      await window.api.tab.activate(tabId);
-    }
     useTabsStore.setState({
       // A profile-backed project has no tab to activate: the middle pane keeps
       // whatever the user had open instead of jumping to a bare shell.
-      ...(tabId ? { activeTab: tabId } : {}),
       isRemote: true,
       remoteDir: project.cwd,
       cwd: project.cwd,
@@ -579,7 +668,6 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
     // async loadTree is still in flight.
     useTreeStore.setState({
       treeOrigin: {
-        tabId,
         remote: isWslProfile ? undefined : profile,
         wsl: isWslProfile ? profile : undefined,
         dirPath: project.cwd,
@@ -662,7 +750,7 @@ export const useSessionsStore = create<SessionsState>()((set, get) => ({
     }
     set((s) => ({ projectLoading: { ...s.projectLoading, [project.key]: true } }));
     set((s) => ({ projectSessionStatus: { ...s.projectSessionStatus, [project.key]: hasCachedSessions ? "ready" : "loading" } }));
-    set({ remoteHydration: { phase: hasCachedSessions ? "hydrating" : "loading", tabId, remoteKey: tabId ? undefined : cacheId, remoteCwd: project.cwd } });
+    set({ remoteHydration: { phase: hasCachedSessions ? "hydrating" : "loading", remoteKey: cacheId, remoteCwd: project.cwd } });
 
     if (!hasCachedSessions) {
       // Bounded like the root listing: this SFTP read runs on the same

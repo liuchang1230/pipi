@@ -149,8 +149,8 @@ describe("observeUiRequest", () => {
     });
 
     it("does not steal an ordinary status key", () => {
-      expect(observeUiRequest("t1", statusFrame("rewind", "3 checkpoints"))).toBe(true);
-      expect(sent).toEqual([{ channel: "tab:rpc-ui-state:t1", payload: { seq: 1, surface: { status: { rewind: "3 checkpoints" }, widgets: {}, title: "" } } }]);
+      expect(observeUiRequest("t1", statusFrame("someext", "3 checkpoints"))).toBe(true);
+      expect(sent).toEqual([{ channel: "tab:rpc-ui-state:t1", payload: { seq: 1, surface: { status: { someext: "3 checkpoints" }, widgets: {}, title: "" } } }]);
     });
   });
 });

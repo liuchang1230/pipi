@@ -6,8 +6,14 @@
  * - Other text → plain <pre>.
  * - Binary → placeholder.
  */
-import { useMemo, useCallback, useState, useEffect, useRef } from "react";
-import hljs from "highlight.js/lib/common";
+import { lazy, Suspense, useMemo, useCallback, useState, useEffect, useRef } from "react";
+const DocumentViewer = lazy(() => import("./DocumentViewer"));
+// 与 Markdown.tsx 共用同一套高亮引擎（rehype-highlight → lowlight → highlight.js）。
+// 此前这里直接 import highlight.js/lib/common —— 同一份 hljs 被打进 bundle 两次
+// （低层各有自己的语言定义），首屏 JS 白担约 300KB。hast 输出用 toHtml 序列化
+// （lowlight 返回 hast 树，不是字符串）。
+import { createLowlight, common } from "lowlight";
+import { toHtml } from "hast-util-to-html";
 import Markdown from "./Markdown";
 import { Icon } from "./components/Icon";
 import { useViewerStore, VIEWER_REFRESH_TASK } from "./stores/viewerStore";
@@ -21,6 +27,7 @@ export interface CurrentFile {
   isBinary: boolean;
   /** Base64 image payload when the file is a previewable raster image. */
   image?: { mimeType: string; base64: string };
+  document?: import("../../shared/document-preview").DocumentPreviewPayload;
   /** Set when the file exceeded the preview cap: content is head+tail only,
    *  and the file is locked read-only (saving would clobber the truncation). */
   truncated?: boolean;
@@ -72,7 +79,7 @@ const EXT_LANG: Record<string, string> = {
   php: "php",
   swift: "swift",
   sql: "sql",
-  dockerfile: "dockerfile",
+  dockerfile: "plaintext", // lowlight common 不含 dockerfile 语言；plaintext 即无高亮
   gitignore: "plaintext",
   lua: "lua",
   r: "r",
@@ -102,13 +109,14 @@ function isImagePath(path: string): boolean {
 }
 
 /** Highlight code text; falls back to auto-detection then plaintext. */
+const lowlight = createLowlight(common);
 function highlightCode(code: string, path: string): string {
   const lang = EXT_LANG[extOf(path)];
   try {
-    if (lang && hljs.getLanguage(lang)) {
-      return hljs.highlight(code, { language: lang }).value;
+    if (lang) {
+      return toHtml(lowlight.highlight(lang, code));
     }
-    return hljs.highlightAuto(code).value;
+    return toHtml(lowlight.highlightAuto(code));
   } catch {
     return escapeHtml(code);
   }
@@ -199,7 +207,7 @@ export default function FileViewer({ file, loading, tabId, onSaved, onToast }: F
     [save],
   );
 
-  const canEdit = !!file && !file.isBinary && !file.error && !loading && !file.truncated;
+  const canEdit = !!file && !file.isBinary && !file.error && !loading && !file.truncated && !file.document && !/\.(csv|xlsx|docx)$/i.test(file.path);
 
   const handleContextMenu = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -346,6 +354,10 @@ export default function FileViewer({ file, loading, tabId, onSaved, onToast }: F
         )}
       </div>
     );
+  }
+
+  if (file.document || /\.csv$/i.test(file.path)) {
+    return <div className="viewer-body">{actions}<Suspense fallback={<div className="viewer-content">加载预览…</div>}><DocumentViewer key={file.path + file.bytes} document={file.document} csv={file.document ? undefined : file.content} truncated={file.truncated} /></Suspense></div>;
   }
 
   if (file.isBinary) {

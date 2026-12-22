@@ -133,7 +133,7 @@ describe("packageDriftText (目标机扩展包 vs 本机已装版本，ADR 0019)
   });
 
   it("mentions extra packages, because the same button would remove them", () => {
-    const text = packageDriftText({ entries: [], extra: ["pi-rewind"] });
+    const text = packageDriftText({ entries: [], extra: ["pi-somepkg"] });
     expect(text).toContain("另有 1 个本机没有的包会被移除");
   });
 });

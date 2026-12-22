@@ -126,9 +126,9 @@ export function RemoteDialog({ onClose }: { onClose: () => void }) {
       for (const p of matchingProjects) {
         ss.setProjectSessionStatus((prev) => ({ ...prev, [p.id]: "loading" }));
         window.api.session.listRemote(target, p.path).then((result) => {
-          ss.setProjectSessions((prev) => ({ ...prev, [p.id]: result.sessions as SessionItem[] }));
-          ss.setProjectErrors((prev) => ({ ...prev, [p.id]: result.error }));
-          ss.setProjectDiagnostics((prev) => ({ ...prev, [p.id]: result.diagnostics }));
+          // Scan result lands through the store action: the dialog owns the
+          // scan, the store owns the three per-project slots.
+          ss.applyProjectScanResult(p.id, result);
           ss.setProjectSessionStatus((prev) => ({ ...prev, [p.id]: result.error ? "error" : result.sessions.length > 0 ? "ready" : "empty" }));
         }).catch(() => {
           ss.setProjectSessionStatus((prev) => ({ ...prev, [p.id]: "error" }));

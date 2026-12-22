@@ -3,6 +3,7 @@
 // pane width). Auto-follow lives here end-to-end: it consumes main's
 // file:autofollow events, debounces them, and routes through the viewer
 // store's race-safe openFile action.
+import { hasModalScope } from "../components/modal-scope";
 import { useCallback, useEffect, useRef, useState } from "react";
 import FileViewer, { type CurrentFile } from "../FileViewer";
 import { useTabsStore } from "../stores/tabsStore";
@@ -14,6 +15,8 @@ import { ChangesView } from "./ChangesView";
 import { useLayoutStore } from "../stores/layoutStore";
 import { resolvedRightWidth, resolvedSidebarWidth, sidebarIsRail } from "./layout-columns";
 import { Icon } from "../components/Icon";
+import { createPortal } from "react-dom";
+import { FileContextMenu } from "../FileDialogs";
 
 /** How often a remote/WSL tree is re-listed while it is the shown origin.
  *  Above the main process's 5s remote-file TTL so most ticks reuse its cache
@@ -52,6 +55,19 @@ export function ViewerPane() {
 
   const [followSettingsState, setFollowSettingsState] = useState<"loading" | "ready" | "error">("loading");
   const [followMenuOpen, setFollowMenuOpen] = useState(false);
+  const [pathMenu, setPathMenu] = useState<{ x: number; y: number } | null>(null);
+  const fileName = currentFile?.path.replace(/\\/g, "/").split("/").pop();
+  const basePath = currentFile?.rootPath ?? currentFile?.remote?.path ?? currentFile?.wsl?.path ?? currentFile?.sourceLabel ?? "";
+  const fullPath = currentFile ? (/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(currentFile.path) ? currentFile.path : `${basePath.replace(/[\\/]$/, "")}/${currentFile.path}`) : "";
+  const revealFile = async () => {
+    if (!currentFile) return;
+    try {
+      const result = await window.api.file.reveal({ tabId: currentFile.tabId, remote: currentFile.remote, wsl: currentFile.wsl, rootPath: currentFile.rootPath, relPath: currentFile.path });
+      if (!result.ok) useUiStore.getState().showToast(result.error, "err");
+    } catch (error) {
+      useUiStore.getState().showToast(error instanceof Error ? error.message : "无法打开所在位置", "err");
+    }
+  };
 
   // 收起/展开的几何变化现在是**一次**的（没有宽度动画），中间面板的
   // ResizeObserver 会在那一帧之后自己 fit 一次 —— 这里不再手动补发 `resize`
@@ -66,7 +82,7 @@ export function ViewerPane() {
     if (!viewerFullscreen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (document.querySelector(".dialog-overlay, .ui-dialog, .qq-dialog")) return;
+      if (hasModalScope()) return;
       useLayoutStore.getState().setViewerFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
@@ -219,11 +235,7 @@ export function ViewerPane() {
   return (
     <aside
       className={`viewer${hidden ? " collapsed" : ""}${viewerFullscreen ? " fullscreen" : ""}`}
-      /* 收起/展开是**瞬时**的：曾经这里有一条 `transition: width 160ms ease`，
-         那 160ms 里中间面板每一帧都在重排（动的是 flex 宽度）—— 长转录的 60 条
-         markdown 重新折行 + xterm 每帧 fit + 预览内容重新折行，用户感知就是
-         「打开/关闭卡顿严重」（2026-10-21）。折中方案（只滑不重排）需要把预览改成
-         覆盖层，代价是中间内容在动画期间被盖住，不值得。 */
+      /* 预览为右侧浮层：打开、关闭或拖宽均不改变聊天区的 flex 几何。 */
       style={{
         width: hidden ? 0 : rightWidth,
         // 全屏时不再占 flex 列，改成覆盖在中栏上（侧栏仍然可见）。
@@ -269,7 +281,14 @@ export function ViewerPane() {
             >变更</button>
           </div>
         )}
-        {!hidden && viewerMode === "viewer" && <span className="viewer-path">{currentFile?.path ?? "（未选择文件）"}</span>}
+        {!hidden && viewerMode === "viewer" && <span className="viewer-path" title={fullPath} onContextMenu={(event) => {
+          if (!currentFile) return;
+          event.preventDefault();
+          setPathMenu({ x: event.clientX, y: event.clientY });
+        }}>{fileName ?? "（未选择文件）"}</span>}
+        {pathMenu && currentFile && createPortal(<FileContextMenu x={pathMenu.x} y={pathMenu.y} onClose={() => setPathMenu(null)} items={[
+          { label: "打开文件所在位置", icon: "folder", onSelect: () => void revealFile() },
+        ]} />, document.body)}
         {!hidden && viewerMode === "viewer" && <div className="viewer-meta">
           <div className="viewer-follow-wrap">
             <button

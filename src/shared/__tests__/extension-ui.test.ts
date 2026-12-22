@@ -199,6 +199,6 @@ describe("treeNavPromptMessage / controlSignalOf — tree nav bridge", () => {
     // 保留 key 上未知的值依旧不是任何信号（只挡在面之外，不做动作）。
     expect(controlSignalOf(frame({ method: "setStatus", statusKey: CONTROL_STATUS_KEY, statusText: "some-future-signal" }))).toBeNull();
     // 非保留 key 即使值长得一样也不是控制信号。
-    expect(controlSignalOf(frame({ method: "setStatus", statusKey: "rewind", statusText: CONTROL_TREE_NAV_FAILED }))).toBeNull();
+    expect(controlSignalOf(frame({ method: "setStatus", statusKey: "someext", statusText: CONTROL_TREE_NAV_FAILED }))).toBeNull();
   });
 });

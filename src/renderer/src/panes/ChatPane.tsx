@@ -1,3 +1,8 @@
+import { useLayoutStore } from "../stores/layoutStore";
+import { resolvedRightWidth } from "./layout-columns";
+import { hasModalScope } from "../components/modal-scope";
+import { createComposerSubmission } from "./composer-submission";
+import { ContextUsageRing, ComposerAction, composerIsRunning } from "../components/ComposerControls";
 /**
  * ChatPane: native chat view for RPC-backed pi tabs.
  *
@@ -6,6 +11,7 @@
  * direct deletion are native browser behavior. A "终端视图" button falls
  * back to the full TUI (same tab id) for anything that needs it.
  */
+import { attachmentContext, MAX_ATTACHMENTS, MAX_TEXT_CHARS, readComposerAttachment, type ComposerAttachment } from "../composer-attachments";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import Markdown from "../Markdown";
@@ -26,6 +32,11 @@ import {
   updateResultText,
 } from "../pi-drift-text";
 import { piDriftAction } from "../../../shared/pi-drift";
+import { decodeBackendState } from "../../../shared/backend-state";
+import { Suspense, lazy } from "react";
+// 会话树对话框（1982 行 + 图谱计算）：只在打开时解析。它在 ChatPane 里条件
+// 渲染（treeOpen && <TreeDialog/>），lazy + Suspense(null) 不改任何行为。
+const TreeDialog = lazy(() => import("../dialogs/TreeDialog").then((m) => ({ default: m.TreeDialog })));
 import { UiDialog, handleFireAndForget, type UiRequest } from "../dialogs/UiDialog";
 import {
   QuestionnaireDialog,
@@ -37,7 +48,6 @@ import {
   type QAnswer,
   type QQuestion,
 } from "../dialogs/QuestionnaireDialog";
-import { TreeDialog } from "../dialogs/TreeDialog";
 import { CHAT_MARKDOWN_MAX_CHARS, MessageView, fmtTokens } from "./transcript/messages";
 import { useEdgeFade } from "./edge-fade";
 import { RECALL_IDLE, recallEntries, recallStep, type RecallState } from "./prompt-recall";
@@ -293,6 +303,7 @@ const ChatTimeline = memo(function ChatTimeline({
   /** 窗口之外的历史去哪看：会话树（同一个文件、同一个页引擎、成熟的分段「加载更早」）。 */
   onOpenTree: () => void;
 }) {
+  const previewOverlap = useLayoutStore(resolvedRightWidth);
   const timeline = useChatStore(useShallow((s) => {
     const st = s.states[tabId];
     // Zustand selectors must return a stable snapshot while the async session
@@ -595,7 +606,7 @@ const ChatTimeline = memo(function ChatTimeline({
   );
 
   return (
-    <div className="chat-pane-transcript">
+    <div className="chat-pane-transcript" style={{ "--chat-preview-overlap": `${previewOverlap}px` } as React.CSSProperties}>
       {/* 上滚手势先暂停跟随；滚动完成由视口判断是否回到底部。 */}
       <div
         className="chat-scroll edge-fade"
@@ -835,12 +846,23 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     };
   }));
   const activeTab = useTabsStore((s) => s.activeTab);
-  const [input, setInput] = useState("");
+  const submissionRef = useRef(createComposerSubmission());
+  const [input, setInputState] = useState("");
   /** Mirror of `input` for callbacks registered once (extension_ui_request):
    *  an extension's set_editor_text arrives long after the commit that opened
    *  the frame, so reading the state variable inside that closure would test a
    *  stale draft. */
   const inputRef = useRef("");
+  const setInput = useCallback((value: React.SetStateAction<string>) => {
+    const next = typeof value === "function" ? value(inputRef.current) : value;
+    submissionRef.current.edited();
+    inputRef.current = next;
+    setInputState(next);
+  }, []);
+  useEffect(() => {
+    submissionRef.current.activate();
+    return () => submissionRef.current.dispose();
+  }, []);
   /** ↑/↓ 回溯历史提问的游标（panes/prompt-recall.ts）。 */
   const recallRef = useRef<RecallState>(RECALL_IDLE);
   /** fork / clone / new 成功后置位：下一次 get_state 带回的新会话文件要同步给标签页记录。 */
@@ -859,7 +881,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
   const extensionTitle = titleOf(extensionSurface);
   const [uiReq, setUiReq] = useState<UiRequest | null>(null);
   /**
-   * 停在会话树操作栏里的那条提问（而不是叠加层）。2026-10-16：pi-rewind 在
+   * 停在会话树操作栏里的那条提问（而不是叠加层）。2026-10-16：扩展在
    * `session_before_tree` 里弹的「Restore Options」以前是整屏叠加层，既把会话树
    * 挤成两层窗口，又**吃掉**后面树上的点击（实测那个像素上站的是
    * dialog-overlay）。现在导航等待期间到达的对话框直接画进树窗口的操作栏，
@@ -941,6 +963,8 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
   const [mentionFiles, setMentionFiles] = useState<FileMention[]>([]);
   const [mentionsLoading, setMentionsLoading] = useState(false);
   const [attachingFiles, setAttachingFiles] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<ComposerAttachment[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const mentionRequestRef = useRef(0);
   const mentionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const attachingFilesRef = useRef(false);
@@ -998,7 +1022,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     }
     const focusInput = () => {
       const ta = taRef.current;
-      if (!ta || ta.disabled) return;
+      if (!ta || ta.disabled || hasModalScope()) return;
       ta.focus();
       wasActive.current = true;
     };
@@ -1312,14 +1336,11 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           sessionSwitchPendingRef.current = false;
           void window.api.tab.sessionSwitched(tabId, switchedTo);
         }
-        const data = event.data as {
-          model?: { name?: string; id?: string; provider?: string } | null;
-          thinkingLevel?: string | null;
-          steeringMode?: string;
-          followUpMode?: string;
-          autoCompactionEnabled?: boolean;
-          modelFallbackMessage?: string | null;
-        } | undefined;
+        // Wire shape owner: shared/backend-state.ts（ADR 0028 后半刀）。
+        // 同一分支服务两个后端：RPC/pi 原生只报 4 字段，SDK worker 报全量。
+        const data = decodeBackendState(event.data);
+        // 准入谓词照旧：decode 产出的缺席字段不参与判断（RPC 帧天生无
+        // steeringMode 等），与旧行内断言的字段集合一致。
         if (data && (data.model || data.thinkingLevel || data.steeringMode || data.followUpMode || data.autoCompactionEnabled !== undefined)) {
           // SDK backend only: pi failed to restore the session's model
           // (e.g. its provider lost auth) and fell back to the default —
@@ -1920,7 +1941,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     ta.style.height = `${Math.min(Math.max(ta.scrollHeight + borderExtra + 2, 40), 180)}px`;
   };
 
-  const runBuiltinSlash = async (text: string): Promise<boolean> => {
+  const executeBuiltinSlash = async (text: string, commit: () => void): Promise<boolean> => {
     const m = text.match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
     if (!m) return false;
     const name = m[1];
@@ -1941,11 +1962,10 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         sessionSwitchPendingRef.current = true;
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
-        setInput("");
+        commit();
         return true;
       }
       case "compact": {
-        setInput("");
         // Mark it BEFORE the RPC goes out: pi emits compaction_start on the tick
         // it accepts the command, and `reason` is "manual" for BOTH a user
         // /compact and the guard's own ctx.compact() — this flag is the only way
@@ -1953,17 +1973,17 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         useChatStore.getState().expectManualCompact(tabId);
         // A dropped compact used to look identical to a successful one: the
         // boolean rpcSend returns was ignored and the turn just never compacted.
-        void window.api.tab.rpcSend(tabId, { type: "compact" }).then((sent) => {
-          if (!sent) useUiStore.getState().showToast("压缩失败：会话已断开", "err");
-        });
+        const sent = await window.api.tab.rpcSend(tabId, { type: "compact" });
+        if (sent) commit();
+        else useUiStore.getState().showToast("压缩失败：会话已断开", "err");
         return true;
       }
       case "tree":
-        setInput("");
+        commit();
         setTreeOpen(true);
         return true;
       case "model":
-        setInput("");
+        commit();
         setSessionMenuOpen(false);
         setModelMenuOpen(true);
         setModelView("providers");
@@ -1976,13 +1996,16 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           return true;
         }
         const res = await window.api.tab.rpcRequest(tabId, { type: "set_session_name", name: args }, 15000);
-        if (!res.success) useUiStore.getState().showToast(res.error ?? "设置会话名失败", "err");
+        if (!res.success) {
+          useUiStore.getState().showToast(res.error ?? "设置会话名失败", "err");
+          return true;
+        }
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
-        setInput("");
+        commit();
         return true;
       }
       case "session": {
-        setInput("");
+        commit();
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
         const st = useChatStore.getState().states[tabId];
         const bits = [st?.sessionName || "未命名会话", st?.modelName || "未选模型", st?.thinkingLevel || "thinking:-"];
@@ -2008,12 +2031,11 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         sessionSwitchPendingRef.current = true;
         void window.api.tab.rpcSend(tabId, { type: "get_state" });
         void window.api.tab.rpcSend(tabId, { type: "get_session_stats" });
-        setInput("");
+        commit();
         useUiStore.getState().showToast("已克隆到新会话", "ok");
         return true;
       }
       case "copy": {
-        setInput("");
         const st = useChatStore.getState().states[tabId];
         const lastAssistant = [...(st?.messages ?? [])].reverse().find((m) => m.role === "assistant");
         const text = lastAssistant?.blocks
@@ -2027,6 +2049,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         }
         try {
           await navigator.clipboard.writeText(text);
+          commit();
           useUiStore.getState().showToast("已复制上一条助手消息", "ok");
         } catch {
           useUiStore.getState().showToast("复制失败", "err");
@@ -2034,16 +2057,15 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         return true;
       }
       case "fork":
-        setInput("");
+        commit();
         setTreeOpen(true);
         useUiStore.getState().showToast("在会话树中选择一条用户消息后可创建新分支", "ok");
         return true;
       case "settings":
-        setInput("");
+        commit();
         useUiStore.getState().openAppDialog("model-config");
         return true;
       case "export": {
-        setInput("");
         // RPC/SDK both support export_html; default path = session dir + name.
         const st = useChatStore.getState().states[tabId];
         const base = st?.sessionName || st?.modelName || "session";
@@ -2054,6 +2076,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           30000,
         );
         if (res.success) {
+          commit();
           const p = (res.data as { path?: string } | undefined)?.path;
           useUiStore.getState().showToast(`已导出：${p ?? "HTML"}`, "ok");
         } else {
@@ -2062,7 +2085,6 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         return true;
       }
       case "reload": {
-        setInput("");
         const tabMode = useTabsStore.getState().tabs.find((tab) => tab.id === tabId)?.mode;
         // `reload` is an SDK session operation, not a pi RPC protocol
         // command. Sending it through the remote/WSL RPC transport makes pi
@@ -2075,6 +2097,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         }
         const res = await window.api.tab.rpcRequest(tabId, { type: "reload" }, 30000);
         if (res.success) {
+          commit();
           useUiStore.getState().showToast("已重新加载扩展 / 技能 / 模板", "ok");
           // Commands may have changed — refresh the slash menu cache.
           invalidateCommands(tabId);
@@ -2094,7 +2117,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         return true;
       }
       case "resume":
-        setInput("");
+        commit();
         // Open the tree dialog (session history) — resume = navigate to a
         // past point; switching to a different session file is available via
         // the sidebar session list.
@@ -2106,27 +2129,35 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     }
   };
 
+  const runBuiltinSlash = async (text: string): Promise<boolean> => {
+    try {
+      return await submissionRef.current.run(
+        (commit) => executeBuiltinSlash(text, commit),
+        () => setInput(""),
+      );
+    } catch (error) {
+      useUiStore.getState().showToast(`命令执行失败：${error instanceof Error ? error.message : String(error)}`, "err");
+      return true;
+    }
+  };
+
   const send = async () => {
     const text = input.trim();
-    if (!text || state?.exited) return;
+    if ((!text && pendingAttachments.length === 0) || state?.exited || attachingFilesRef.current || submissionRef.current.busy) return;
     const now = Date.now();
     if (now - lastSendAtRef.current < 300) return; // double-fire guard
     lastSendAtRef.current = now;
-    if (await runBuiltinSlash(text)) {
+    if (pendingAttachments.length === 0 && await runBuiltinSlash(text)) {
       setSlashOpen(false);
-      requestAnimationFrame(() => {
-        if (taRef.current) taRef.current.style.height = "auto";
-        taRef.current?.focus();
-      });
       return;
     }
     if (attachingFilesRef.current) return;
     attachingFilesRef.current = true;
     setAttachingFiles(true);
     const mentionedPaths = fileMentionPaths(text);
-    const attachments: string[] = [];
-    const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
-    let attachmentChars = 0;
+    const attachments: string[] = [attachmentContext(pendingAttachments)];
+    const images = pendingAttachments.flatMap((file) => file.image ? [file.image] : []);
+    let attachmentChars = pendingAttachments.reduce((total, file) => total + (file.content?.length ?? 0), 0);
     try {
     for (const path of mentionedPaths.slice(0, 8)) {
       const result = await window.api.file.read(tabId, path, undefined, true);
@@ -2154,7 +2185,9 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     // the expanded <file> context, matching the native TUI's UX.
     logViewport(`SEND chars=${text.length}`);
     bumpSendEpoch();
-    useChatStore.getState().sendPrompt(tabId, `${text}${attachments.join("")}`, images.length ? images : undefined, text);
+    const visibleText = [text, ...pendingAttachments.map((file) => `[附件：${file.name}]`)].filter(Boolean).join("\n");
+    useChatStore.getState().sendPrompt(tabId, `${text || "请查看附件。"}${attachments.join("")}`, images.length ? images : undefined, visibleText);
+    setPendingAttachments([]);
     setInput((current) => current === input ? "" : current);
     // The extension's awaited text was about the draft that just went out;
     // keeping the hint up offers to paste it into an empty box for no reason.
@@ -2168,13 +2201,14 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       setAttachingFiles(false);
     }
     requestAnimationFrame(() => {
-      if (taRef.current) taRef.current.style.height = "auto";
-      taRef.current?.focus();
+      if (!activeRef.current || document.activeElement !== taRef.current) return;
+      grow();
     });
   };
 
   /** Insert a slash command token, or execute simple builtins immediately. */
   const insertCommand = async (cmd: SessionCommand) => {
+    if (submissionRef.current.busy || attachingFilesRef.current) return;
     if (cmd.supportedInChat === false) {
       useUiStore.getState().showToast(`/${cmd.name} 仅支持原生 pi TUI`, "err");
       setSlashOpen(false);
@@ -2187,10 +2221,6 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
       const handled = await runBuiltinSlash(`/${cmd.name}`);
       if (handled) {
         setSlashOpen(false);
-        requestAnimationFrame(() => {
-          taRef.current?.focus();
-          grow();
-        });
         return;
       }
     }
@@ -2377,30 +2407,44 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
     }
   };
 
-  const onPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
-    for (const item of items) {
-      if (item.type.startsWith("image/")) {
-        const file = item.getAsFile();
-        if (!file) continue;
-        const buf = new Uint8Array(await file.arrayBuffer());
-        let bin = "";
-        for (let i = 0; i < buf.length; i += 0x8000) {
-          bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  const addAttachments = async (files: File[]) => {
+    if (exited || attachingFilesRef.current || files.length === 0) return;
+    attachingFilesRef.current = true;
+    setAttachingFiles(true);
+    try {
+      const additions: ComposerAttachment[] = [];
+      let textChars = pendingAttachments.reduce((n, file) => n + (file.content?.length ?? 0), 0);
+      for (const file of files) {
+        if (pendingAttachments.length + additions.length >= MAX_ATTACHMENTS) {
+          useUiStore.getState().showToast(`最多添加 ${MAX_ATTACHMENTS} 个附件`, "err");
+          break;
         }
-        images.push({ type: "image", data: btoa(bin), mimeType: file.type });
+        try {
+          const attachment = await readComposerAttachment(file);
+          const chars = attachment.content?.length ?? 0;
+          if (textChars + chars > MAX_TEXT_CHARS) throw new Error("附件文本总量超过 120,000 字符限制");
+          textChars += chars;
+          additions.push(attachment);
+        } catch (error) {
+          useUiStore.getState().showToast(error instanceof Error ? error.message : String(error), "err");
+        }
       }
-    }
-    if (images.length > 0) {
-      e.preventDefault();
-      const text = input.trim();
-      bumpSendEpoch();
-      useChatStore.getState().sendPrompt(tabId, text || "（图片）", images);
-      setInput("");
+      setPendingAttachments((current) => [...current, ...additions]);
+    } finally {
+      attachingFilesRef.current = false;
+      setAttachingFiles(false);
       taRef.current?.focus();
     }
+  };
+
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(e.clipboardData.items)
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void addAttachments(files);
   };
 
   const switchToTerminal = async () => {
@@ -2459,17 +2503,6 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
             >
               <Icon name="folder" /> {project.short}
             </button>
-          )}
-          {/* pi's setTitle (an extension declaring "which session am I in",
-              e.g. pi-rewind's checkpoint marker). It goes in the LEFT group
-              next to the project, not in the header's right side
-              (tree/terminal buttons): everything on the right is an action.
-              Rendered only when an extension declared one — an always-present
-              empty element would be a hole in the header. */}
-          {extensionTitle && (
-            <span className="chat-ext-title" title={extensionTitle}>
-              {extensionTitle}
-            </span>
           )}
           <span className="chat-model-switch-wrap">
             <button
@@ -2652,6 +2685,8 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
             )}
           </span>
         </div>
+
+        {extensionTitle && <span className="chat-ext-title" title={extensionTitle}>{extensionTitle}</span>}
         <div className="chat-header-right">
           <button className="chat-header-btn" onClick={() => setTreeOpen(true)} title="会话分支（fork）">
             分支
@@ -2760,6 +2795,18 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
             </button>
           </div>
         )}
+        <div className="chat-composer">
+        {pendingAttachments.length > 0 && (
+          <div className="chat-attachments" aria-label="待发送附件">
+            {pendingAttachments.map((file) => (
+              <div className="chat-attachment" key={file.id}>
+                {file.image && <img src={`data:${file.image.mimeType};base64,${file.image.data}`} alt={file.name} />}
+                <span title={file.name}>{file.name}</span>
+                <button type="button" aria-label={`移除 ${file.name}`} disabled={attachingFiles} onClick={() => setPendingAttachments((current) => current.filter((item) => item.id !== file.id))}>×</button>
+              </div>
+            ))}
+          </div>
+        )}
         <textarea
           ref={taRef}
           className="chat-textarea"
@@ -2796,35 +2843,30 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
           rows={1}
           spellCheck={false}
         />
+        <div className="chat-composer-toolbar">
+          <input ref={fileInputRef} type="file" multiple hidden onChange={(event) => {
+            const files = Array.from(event.target.files ?? []);
+            event.target.value = "";
+            void addAttachments(files);
+          }} />
+          <button type="button" className="chat-add-attachment" aria-label="添加图片或文本文件" title="添加图片或文本文件（每个最多 10MB）" disabled={exited || attachingFiles} onClick={() => fileInputRef.current?.click()}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+          </button>
         <div className="chat-input-bar">
-          {/* 只在有数时画：没有用量时那行字（「首轮对话后显示」）不回答任何问题。
-              常驻内容只留上下文占用（它回答「会不会被压缩」）；输入/输出/缓存放进
-              title —— 要查的人悬停一次就有。 */}
-          {stats && (stats.tokens?.input || stats.tokens?.output || stats.context?.percent) && (
-            <span
-              className="chat-input-stats"
-              title={(() => {
-                const t = stats.tokens;
-                const fmt = (n?: number) => (n ? `${n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n)}` : "0");
-                return `${t ? `输入 ↑${fmt(t.input)} · 输出 ↓${fmt(t.output)}${t.cacheRead ? ` · 缓存读取 ${fmt(t.cacheRead)}` : ""}` : "用量将在首轮对话后显示"}${
-                  typeof stats.context?.percent === "number" ? ` · 上下文 ${stats.context.percent.toFixed(1)}%` : ""
-                }`;
-              })()}
-            >
-              {typeof stats.context?.percent === "number" && stats.context.percent > 0 ? `${stats.context.percent.toFixed(1)}%` : ""}
-            </span>
-          )}
+          <ContextUsageRing stats={stats} />
           {/* 扩展声明的 status 紧跟用量：两者都是本会话的事实（◆ 3 checkpoints 与
               ↑…↓… · 缓存… · 26.5% 是一句话的两半）。 */}
           <ExtensionStatusChips surface={extensionSurface} />
-          {isStreaming && (
-            <button className="chat-btn stop" onClick={() => useChatStore.getState().abort(tabId)} disabled={phase === "cancelling"}>
-              {phase === "cancelling" ? "正在停止…" : "■ 停止"}
-            </button>
-          )}
-          <button className="chat-btn send" onClick={send} disabled={!input.trim() || exited || attachingFiles}>
-            发送
-          </button>
+          <ComposerAction
+            running={composerIsRunning(phase, isStreaming)}
+            cancelling={phase === "cancelling"}
+            sendDisabled={(!input.trim() && pendingAttachments.length === 0) || attachingFiles}
+            exited={exited}
+            onSend={() => void send()}
+            onStop={() => useChatStore.getState().abort(tabId)}
+          />
+        </div>
+        </div>
         </div>
         <ExtensionUiZone surface={extensionSurface} placement="belowEditor" />
       </div>
@@ -2842,6 +2884,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
         />
       )}
       {treeOpen && (
+        <Suspense fallback={null}>
         <TreeDialog
           tabId={tabId}
           onClose={() => setTreeOpen(false)}
@@ -2879,6 +2922,7 @@ export const ChatView = memo(function ChatView({ tabId, active = true }: { tabId
             }
           }}
         />
+        </Suspense>
       )}
     </div>
   );

@@ -13,7 +13,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  *        [--label <文本>] [--replace] [--request <id>]
  *
  * 取消回执（2026-10-16）：`ctx.navigateTree` 返回 `{cancelled:true}` 时（用户在
- * session_before_tree 里选了「取消导航」，或 pi-rewind 的「↩ 撤销上次回退」），
+ * session_before_tree 里选了「取消导航」），
  * 光发一条 notify 是不够的 —— 聊天界面的会话树窗口读不到它，只能等 60s 兜底
  * 超时才解锁（实测 59.8s；本地 SDK 那条路有 navigate_tree 响应帧，308ms）。所以
  * 这里额外发一条**控制信号**：

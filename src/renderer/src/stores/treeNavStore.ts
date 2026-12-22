@@ -3,7 +3,7 @@
  *
  * 为什么是 store，而不是从 TreeDialog 通过 props 回调报给 ChatPane：
  * **必须在发请求之前就是真值**。用 props/state 传会晚一帧（React 状态要等下一次
- * render），而导航请求一发出，pi-rewind 的 `session_before_tree` 提问可能紧接着
+ * render），而导航请求一发出，扩展的 `session_before_tree` 提问可能紧接着
  * 就到了 —— 那一刻 ChatPane 读到 false，于是这条提问被画成**叠加层**而不是停靠进
  * 树窗口的操作栏（2026-10-16 实测：改主意换目标后第二条 Restore Options 落在叠加
  * 层，没人回答，pi 卡在那里，窗口一直不关）。store 是同步可读的，没有这一帧的时差。

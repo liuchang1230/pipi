@@ -71,7 +71,6 @@ import modelSyncSource from "./extensions/pipi-model-sync.ts?raw";
 import approvalGateSource from "./extensions/pipi-approval-gate.ts?raw";
 import askUserQuestionSource from "./extensions/pipi-ask-user-question.ts?raw";
 import contextGuardSource from "./extensions/pipi-context-guard.ts?raw";
-import capabilitiesSource from "./extensions/pipi-capabilities.ts?raw";
 import analystAgentSource from "./agents/analyst.md?raw";
 import globalInstructionsSource from "./agents/global-instructions.md?raw";
 
@@ -96,9 +95,6 @@ export const SHIPPED_EXTENSIONS: ShippedExtension[] = [
   { fileName: "pipi-approval-gate.ts", content: approvalGateSource },
   { fileName: "pipi-ask-user-question.ts", content: askUserQuestionSource },
   { fileName: "pipi-context-guard.ts", content: contextGuardSource },
-  // 能力清单：只读、原子写、绝不抛（见该文件头）。它是能力体检的事实来源，
-  // 因此必须随包分发到本机与远端/WSL（ADR 0005 的同一条通路）。
-  { fileName: "pipi-capabilities.ts", content: capabilitiesSource },
 ];
 
 /** Everything the app installs into <agentHome>/extensions: our own extension
@@ -243,6 +239,16 @@ export const RETIRED_FILES: RetiredFile[] = [
     fileName: "scout-and-plan.md",
     sha256: "eaed55dbd1e23f3b66fd703e01bd6aaf16d8c8cbec2b98105b9ece78aa805353",
     markers: ["先侦察再规划"],
+  },
+  // 能力清单（2026-12-06 退役）：pipi-capabilities.ts 在 session_start 写
+  // pipi-capabilities.json，供能力体检的「工具面 / 技能 / pi 运行时」三行读。
+  // 用户裁定该清单是无人读的被动计数（同 2026-11-05 撤掉「27 扩展」徽标的理由），
+  // 能力体检保留 models.json / web-search.json 两行（ADR 0023 补记）。
+  {
+    dir: "extensions",
+    fileName: "pipi-capabilities.ts",
+    sha256: "3a1b2fc80dda89ddd7a2f18e8f784658f27e9c909178659bb24d610e6287346b",
+    markers: ["pipi-capabilities.json", "CAPABILITIES_FILE"],
   },
 ];
 

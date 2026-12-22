@@ -30,7 +30,9 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { decideCmdRouting, queueAtCapacity } from "./sdk-queue";
+import { localSessionDir } from "../pi-dirs";
 import { DEGRADED_UI_MEMBERS, type ExtensionUiFrameSpec } from "../../shared/extension-ui";
+import type { BackendState } from "../../shared/backend-state";
 
 // --- Undici worker polyfill ------------------------------------------------
 // undici 8.x (a pi-coding-agent dep) reads `markAsUncloneable` off
@@ -153,11 +155,6 @@ type HostMessage = OpenRequest | CmdRequest | UiResponseRequest | CloseRequest |
 const runtimes = new Map<string, ModelRuntimeT>();
 const initPromises = new Map<string, Promise<void>>();
 
-function encodeCwd(cwd: string): string {
-  const stripped = cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
-  return `--${stripped}--`;
-}
-
 async function ensureSharedInfra(agentDir: string): Promise<void> {
   let initPromise = initPromises.get(agentDir);
   if (!initPromise) {
@@ -170,7 +167,7 @@ async function ensureSharedInfra(agentDir: string): Promise<void> {
       runtimes.set(agentDir, runtime);
       // Warm the model registry so get_available_models is instant later.
       void runtime.refresh({ signal: AbortSignal.timeout(15_000) }).catch(() => {});
-      // Theme singleton: extensions (e.g. pi-rewind's ui helpers) call
+      // Theme singleton: extensions call
       // theme.fg(...) via the global Proxy, which throws "Cannot read
       // properties of undefined (reading 'fg')" unless initTheme() ran.
       // RPC mode gets this from main.js; the SDK worker must do it itself.
@@ -271,7 +268,7 @@ function createExtensionUIContext(ts: TabSession) {
   };
   return {
     get theme() {
-      // Extensions read ctx.ui.theme (e.g. pi-rewind: theme.fg(...)). initTheme
+      // Extensions read ctx.ui.theme (theme.fg(...) etc.). initTheme
       // stores the resolved theme on globalThis under this symbol; return it
       // so extensions see the SAME theme instance the worker initialized.
       const t = (globalThis as Record<symbol, unknown>)[
@@ -473,8 +470,9 @@ async function handleCommand(ts: TabSession, command: Record<string, unknown>): 
       if (!result.cancelled) await rebindSession(ts);
       return success(id, "new_session", result);
     }
-    case "get_state":
-      return success(id, "get_state", {
+    case "get_state": {
+      // 形状由 shared/backend-state.ts 钉住：多一个字段/改一个字段名 = 编译错。
+      const state: BackendState = {
         model: session.model,
         thinkingLevel: session.thinkingLevel,
         isStreaming: session.isStreaming,
@@ -492,7 +490,9 @@ async function handleCommand(ts: TabSession, command: Record<string, unknown>): 
         // fallback default model while the TUI prints a banner for the same
         // session. Frontend clears it on the next get_state without the flag.
         modelFallbackMessage: ts.runtime.modelFallbackMessage,
-      });
+      };
+      return success(id, "get_state", state);
+    }
     case "set_model": {
       const models = session.modelRuntime.getAvailableSnapshot();
       const model = models.find((m) => m.provider === command.provider && m.id === command.modelId);
@@ -683,7 +683,7 @@ async function openTab(req: OpenRequest): Promise<void> {
     const sessionStartedAt = performance.now();
     // SessionManager defaults to ~/.pi/agent/sessions. Pass the profile's
     // session directory explicitly so SDK tabs do not resume another profile.
-    const sessionDir = join(req.agentDir, "sessions", encodeCwd(req.cwd));
+    const sessionDir = localSessionDir(req.agentDir, req.cwd);
     const sessionManager = req.sessionPath
       ? SessionManager.open(req.sessionPath, sessionDir, req.cwd)
       : req.continueRecent

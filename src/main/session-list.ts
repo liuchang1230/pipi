@@ -9,9 +9,10 @@
  * The cwd is encoded by pi as the path with separators replaced by "--".
  * We mirror that encoding to locate the session directory.
  */
-import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { localSessionDir, sessionsRoot } from "./pi-dirs";
 
 export interface SessionEntry {
   path: string;
@@ -25,21 +26,15 @@ export interface SessionEntry {
   parentSession?: string;
 }
 
-/** Encode a cwd the way pi does (mirrors session-manager.js:245).
- *  1. strip a leading "/" or "\"
- *  2. replace every "/", "\", ":" with "-"
- *  3. wrap with leading/trailing "--"
- *  e.g. "D:/其余文件/项目/agent" -> "--D-其余文件-项目-agent--"
- *       "C:\\Users\\chang"      -> "--C-Users-chang--"
- */
-export function encodeCwd(cwd: string): string {
-  const stripped = cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
-  return `--${stripped}--`;
-}
+/** Encode a cwd the way pi does (mirrors session-manager.js:245) —
+ *  see pi-dirs.ts (the owner, 2026-12-05). Kept as a re-export so existing
+ *  imports (tests, session-index, index.ts) stay one-word stable. */
+export { encodeCwd } from "./pi-dirs";
 
-/** The session directory for a given cwd. */
+/** The session directory for a given cwd — pi-dirs.localSessionDir with the
+ *  default local agentDir applied. */
 export function sessionDirFor(cwd: string, agentDir = join(homedir(), ".pi", "agent")): string {
-  return join(agentDir, "sessions", encodeCwd(cwd));
+  return localSessionDir(agentDir, cwd);
 }
 
 function decodeCwd(encoded: string): string | null {
@@ -271,7 +266,7 @@ function mostRecentSession(cwd: string, agentDir?: string): SessionEntry | null 
 }
 
 export function listLocalProjects(agentDir = join(homedir(), ".pi", "agent")): string[] {
-  const root = join(agentDir, "sessions");
+  const root = sessionsRoot(agentDir);
   if (!existsSync(root)) return [];
   const projects = readdirSync(root)
     .map((name) => decodeCwd(name))

@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import { useTasksStore } from "./tasksStore";
 import { useTabsStore } from "./tabsStore";
-import { useTreeStore } from "./treeStore";
+import { useTreeStore, treeRevealPathOf } from "./treeStore";
 import { useUiStore } from "./uiStore";
 import { useLayoutStore } from "./layoutStore";
 import { targetOfOrigin, type RemoteProfileTarget, type TargetRef, type WslProfileTarget } from "./remote-target";
@@ -149,6 +149,7 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
           bytes: res.bytes,
           isBinary: res.isBinary,
           image: res.image,
+          document: res.document,
           truncated: res.truncated,
           followed,
           tabId,
@@ -164,8 +165,15 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
       useLayoutStore.getState().setViewerCollapsed(false);
       // Highlight the file in the left tree (expand ancestors so it's
       // visible) — the user must know which file the preview shows.
-      void useTreeStore.getState().revealPath(relPath);
-      useTreeStore.getState().setPreviewPath(relPath);
+      // 树寻址翻译：远程/WSL 树的节点是绝对 linux 路径，聊天链接解析出的
+      // 相对路径要先拼上树的根（见 treeRevealPathOf）。
+      const treePath = treeRevealPathOf(
+        relPath,
+        useTreeStore.getState().treeOrigin,
+        useTabsStore.getState().remoteDir,
+      );
+      void useTreeStore.getState().revealPath(treePath);
+      useTreeStore.getState().setPreviewPath(treePath);
     } catch (error) {
       if (seq === openReq.seq) {
         useUiStore.getState().showToast(error instanceof Error ? error.message : "读取文件失败", "err", {
@@ -214,6 +222,7 @@ export const useViewerStore = create<ViewerState>()((set, get) => ({
           bytes: res.bytes,
           isBinary: res.isBinary,
           image: res.image,
+          document: res.document,
           truncated: res.truncated,
           // Keep the pin: refresh is the user re-reading, not a follow event.
           followed: cur.followed,

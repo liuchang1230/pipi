@@ -15,6 +15,7 @@ export type IconName =
   | "folder-open"
   | "file"
   | "file-text"
+  | "file-code"
   | "globe"
   | "penguin"
   | "pencil"
@@ -73,6 +74,15 @@ const PATHS: Record<IconName, ReactNode> = {
       <path d="M10 9H8" />
       <path d="M16 13H8" />
       <path d="M16 17H8" />
+    </>
+  ),
+  // Lucide "file-code"
+  "file-code": (
+    <>
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+      <path d="M10 12.5 8 15l2 2.5" />
+      <path d="m14 12.5 2 2.5-2 2.5" />
     </>
   ),
   // Lucide "globe"

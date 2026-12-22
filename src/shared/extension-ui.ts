@@ -84,10 +84,8 @@ export function isDialogUiMethod(method: unknown): boolean {
  * 界面面，因此也永远不会被画成一个状态芯片。
  *
  * 为什么需要它（2026-10-16 实测）：远程/WSL 的会话树导航走 `/pipi-tree-nav`
- * 提示词桥，没有 `navigate_tree` 响应帧；pi-rewind 在 `session_before_tree` 里
- * 取消导航时（「取消导航」/「↩ 撤销上次回退」）只发一条 notify，app 读不到，
- * 于是树窗口要等满 60s 兜底超时才解锁（实测 59.8s；本地 SDK 那条路有响应帧，
- * 308ms）。见 scripts/diagnose-tree-dock.mjs。
+ * 提示词桥，没有 `navigate_tree` 响应帧；扩展在 `session_before_tree` 里取消导航
+ * 时只发一条 notify，app 读不到，于是树窗口要等满 60s 兜底超时才解锁。
  */
 export const CONTROL_STATUS_KEY = "pipi-control";
 

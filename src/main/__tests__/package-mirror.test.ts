@@ -14,7 +14,7 @@ import { DEFAULT_PACKAGE_MIRROR_SETTINGS, normalizePackageMirror } from "../../s
 
 describe("specToSource", () => {
   it("formats the exact pi-install source form", () => {
-    expect(specToSource({ name: "pi-rewind", version: "0.5.0" })).toBe("npm:pi-rewind@0.5.0");
+    expect(specToSource({ name: "pi-somepkg", version: "0.5.0" })).toBe("npm:pi-somepkg@0.5.0");
     expect(specToSource({ name: "@juicesharp/rpiv-ask-user-question", version: "2.12.0" })).toBe(
       "npm:@juicesharp/rpiv-ask-user-question@2.12.0",
     );
@@ -25,7 +25,7 @@ describe("readLocalPackages", () => {
   it("names from settings.json × versions from npm/package.json (the real shape: pi install records no versions)", () => {
     const specs = readLocalPackages(join2(base, "a"));
     expect(specs).toEqual([
-      { name: "pi-rewind", version: "0.5.0" },
+      { name: "pi-somepkg", version: "0.5.0" },
       { name: "pi-web-access", version: "0.37.0" },
     ]);
   });
@@ -39,8 +39,8 @@ describe("readLocalPackages", () => {
 
 describe("parseRemoteDeps", () => {
   it("reads the dependencies block out of shell-noisy output", () => {
-    const noisy = `some motd\n{"name":"pi-extensions","dependencies":{"pi-rewind":"^0.5.0"}}\ntrailing`;
-    expect(parseRemoteDeps(noisy)).toEqual([{ name: "pi-rewind", range: "^0.5.0" }]);
+    const noisy = `some motd\n{"name":"pi-extensions","dependencies":{"pi-somepkg":"^0.5.0"}}\ntrailing`;
+    expect(parseRemoteDeps(noisy)).toEqual([{ name: "pi-somepkg", range: "^0.5.0" }]);
   });
 
   it("returns empty when nothing parseable is present (probe came back empty)", () => {
@@ -52,20 +52,20 @@ describe("parseRemoteDeps", () => {
 
 describe("planMirror", () => {
   const wanted: MirrorSpec[] = [
-    { name: "pi-rewind", version: "0.5.0" },
+    { name: "pi-somepkg", version: "0.5.0" },
     { name: "pi-web-access", version: "0.37.0" },
     { name: "pi-subagents", version: "0.76.1" },
   ];
 
   it("installs everything when the remote has nothing", () => {
     const plan = planMirror(wanted, []);
-    expect(plan.install.map((s) => s.name).sort()).toEqual(["pi-rewind", "pi-subagents", "pi-web-access"]);
+    expect(plan.install.map((s) => s.name).sort()).toEqual(["pi-somepkg", "pi-subagents", "pi-web-access"]);
     expect(plan.remove).toEqual([]);
   });
 
   it("treats range prefixes as agreement — a converged remote is a no-op", () => {
     const installed: RemotePkg[] = [
-      { name: "pi-rewind", range: "^0.5.0" },
+      { name: "pi-somepkg", range: "^0.5.0" },
       { name: "pi-web-access", range: "0.37.0" },
       { name: "pi-subagents", range: "~0.76.1" },
     ];
@@ -74,12 +74,12 @@ describe("planMirror", () => {
 
   it("upgrades when the pinned major differs, removes packages the local machine dropped", () => {
     const installed: RemotePkg[] = [
-      { name: "pi-rewind", range: "^0.4.0" }, // older → reinstall
+      { name: "pi-somepkg", range: "^0.4.0" }, // older → reinstall
       { name: "pi-web-access", range: "0.37.0" }, // agree → keep
       { name: "context-mode", range: "^1.0.162" }, // dropped locally → remove
     ];
     const plan = planMirror(wanted, installed);
-    expect(plan.install.map((s) => s.name)).toEqual(["pi-rewind", "pi-subagents"]);
+    expect(plan.install.map((s) => s.name)).toEqual(["pi-somepkg", "pi-subagents"]);
     expect(plan.remove).toEqual(["context-mode"]);
   });
 
@@ -94,7 +94,7 @@ describe("planMirror", () => {
 describe("buildMirrorScript", () => {
   it("runs pi through the interactive shell, removes first, ends with the sentinel", () => {
     const script = buildMirrorScript({
-      install: [{ name: "pi-rewind", version: "0.5.0" }],
+      install: [{ name: "pi-somepkg", version: "0.5.0" }],
       remove: ["context-mode"],
     });
     const lines = script.split("\n");
@@ -103,8 +103,8 @@ describe("buildMirrorScript", () => {
     // `"$P" install …` with a resolved path exits 127 on
     // `/usr/bin/env: 'node': No such file or directory`).
     expect(lines[0]).toBe("bash -ic 'pi remove npm:context-mode' >/dev/null 2>&1 || true");
-    expect(lines[1]).toContain("bash -ic 'pi install npm:pi-rewind@0.5.0'");
-    expect(lines[1]).toContain("bash -ic 'pi install npm:pi-rewind@0.5.0 --registry=https://registry.npmmirror.com'");
+    expect(lines[1]).toContain("bash -ic 'pi install npm:pi-somepkg@0.5.0'");
+    expect(lines[1]).toContain("bash -ic 'pi install npm:pi-somepkg@0.5.0 --registry=https://registry.npmmirror.com'");
     expect(lines[2]).toBe("echo PIPI_MIRROR_DONE");
   });
 
@@ -119,7 +119,7 @@ describe("buildMirrorScript", () => {
     // `wslInnerCommand("sh -s")`. Quotes are therefore fine in the script, and
     // the property worth pinning is that the payload stays OUT of argv.
     const script = buildMirrorScript({
-      install: [{ name: "pi-rewind", version: "0.5.0" }],
+      install: [{ name: "pi-somepkg", version: "0.5.0" }],
       remove: ["x"],
     });
     expect(script).not.toContain("sh -s");
@@ -149,11 +149,11 @@ writeFileSync(
   join2(base, "a", "settings.json"),
   // The real shape: `pi install` records `npm:name` WITHOUT a version; the
   // installed version lives in npm/package.json's dependencies (with ^/~).
-  JSON.stringify({ packages: ["npm:pi-rewind", "npm:pi-web-access", "npm:context-mode", "git:github.com/x/y"] }),
+  JSON.stringify({ packages: ["npm:pi-somepkg", "npm:pi-web-access", "npm:context-mode", "git:github.com/x/y"] }),
 );
 writeFileSync(
   join2(base, "a", "npm", "package.json"),
-  JSON.stringify({ dependencies: { "pi-rewind": "^0.5.0", "pi-web-access": "0.37.0" } }),
+  JSON.stringify({ dependencies: { "pi-somepkg": "^0.5.0", "pi-web-access": "0.37.0" } }),
 );
 mkdirSync(join2(base, "broken"), { recursive: true });
 writeFileSync(join2(base, "broken", "settings.json"), "{nope");
@@ -201,16 +201,16 @@ describe("describePackageDrift (本机 pin × 远端已装 → 给用户看的�
     const drift = describePackageDrift(local, [
       { name: "pi-web-access", range: "^0.40.0" },
       { name: "pi-subagents", range: "^0.78.0" },
-      { name: "pi-rewind", range: "^0.5.0" },
+      { name: "pi-somepkg", range: "^0.5.0" },
     ]);
-    expect(drift.extra).toEqual(["pi-rewind"]);
+    expect(drift.extra).toEqual(["pi-somepkg"]);
   });
 
   it("agrees with planMirror: everything it lists is something the apply would change", () => {
     // The button's promise is "what the banner lists is what clicking does".
     const installed = [
       { name: "pi-web-access", range: "^0.35.0" },
-      { name: "pi-rewind", range: "^0.5.0" },
+      { name: "pi-somepkg", range: "^0.5.0" },
     ];
     const drift = describePackageDrift(local, installed);
     const plan = planMirror(local, installed);
@@ -226,11 +226,11 @@ describe("probeRemotePackages (只读)", () => {
     const calls: Array<{ command: string; timeoutMs?: number }> = [];
     const run = async (options: { command: string; timeoutMs?: number }) => {
       calls.push(options);
-      return { ok: true, code: 0, stdout: '{"dependencies":{"pi-rewind":"^0.5.0"}}', stderr: "" };
+      return { ok: true, code: 0, stdout: '{"dependencies":{"pi-somepkg":"^0.5.0"}}', stderr: "" };
     };
     const result = await probeRemotePackages(run, { agentHome: "/srv/pi" });
     expect(result.ok).toBe(true);
-    expect(result.packages).toEqual([{ name: "pi-rewind", range: "^0.5.0" }]);
+    expect(result.packages).toEqual([{ name: "pi-somepkg", range: "^0.5.0" }]);
     expect(calls[0]!.command).toBe('cat "/srv/pi/npm/package.json" 2>/dev/null || true');
   });
 

@@ -3,7 +3,7 @@
 // writes (which never hit main's mutation handlers) show up immediately,
 // while plain loadTree keeps using the main-process TTL cache.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useTreeStore, sortFileNodes, mergeRelistedNodes, __resetTreeRefreshClock } from "../treeStore";
+import { useTreeStore, sortFileNodes, mergeRelistedNodes, __resetTreeRefreshClock, treeRevealPathOf } from "../treeStore";
 import { useTabsStore } from "../tabsStore";
 import type { FileNode } from "../types";
 
@@ -483,5 +483,58 @@ describe("treeStore status ownership", () => {
     for (const p of pending) p.resolve(nodes);
     await Promise.all([first, poll]);
     expect(useTreeStore.getState().fileTreeStatus).toBe("idle");
+  });
+});
+
+describe("revealPath（2026-12-05：聊天文件链接 → 树跳转/亮起）", () => {
+  it("把折叠的祖先写进 expanded 并逐层拉取子节点（旧行为只调 expandDir，被守卫挡回）", async () => {
+    const api = makeApi();
+    api.file.list.mockResolvedValue([
+      { name: "src", path: "src", type: "directory" as const, children: [] },
+    ] as FileNode[]);
+    api.file.listDirChildren.mockResolvedValue([
+      { name: "deep", path: "src/deep", type: "directory" as const, children: [] },
+    ] as FileNode[]);
+    await useTreeStore.getState().loadTree(undefined, "t1", undefined, { isRemote: false });
+    expect(useTreeStore.getState().expanded.size).toBe(0);
+
+    await useTreeStore.getState().revealPath("src/deep/file.py");
+    expect([...useTreeStore.getState().expanded]).toContain("src");
+    expect(api.file.listDirChildren).toHaveBeenCalled();
+  });
+
+  it("绝对路径（远程/WSL 树）的祖先带前导 /，能匹配上树节点", async () => {
+    const api = makeApi();
+    api.file.list.mockResolvedValue([
+      { name: "src", path: "/data/proj/src", type: "directory" as const, children: [] },
+    ] as FileNode[]);
+    api.file.listDirChildren.mockResolvedValue([] as FileNode[]);
+    await useTreeStore.getState().loadTree("/data/proj", "t1", undefined, { isRemote: true });
+    await useTreeStore.getState().revealPath("/data/proj/src/a.py");
+    const expanded = [...useTreeStore.getState().expanded];
+    expect(expanded).toContain("/data/proj/src");
+    // 旧实现拼出的 "data/proj/src"（丢前导斜杠）永远匹配不上节点。
+    expect(expanded).not.toContain("data/proj/src");
+  });
+});
+
+describe("treeRevealPathOf（2026-12-21：远程树的相对链接寻址翻译）", () => {
+  it("远程/WSL 树：相对路径拼上树的根（dirPath 或 remoteDir）", () => {
+    const origin = { isRemote: true, dirPath: "/data/liuchang/accs_ws" };
+    expect(treeRevealPathOf("src/a.py", origin, null)).toBe("/data/liuchang/accs_ws/src/a.py");
+    expect(treeRevealPathOf("src/a.py", { isRemote: true, dirPath: undefined }, "/data/p")).toBe("/data/p/src/a.py");
+  });
+
+  it("远程树的绝对路径（模型常写）与本地树原样返回", () => {
+    const origin = { isRemote: true, dirPath: "/data/p" };
+    expect(treeRevealPathOf("/data/p/src/a.py", origin, null)).toBe("/data/p/src/a.py");
+    expect(treeRevealPathOf("src/a.py", { isRemote: false, dirPath: "/x" }, "/x")).toBe("src/a.py");
+    // 本地预览（rootPath）走根相对，不翻译
+    expect(treeRevealPathOf("src/a.py", { isRemote: true, rootPath: "D:/p" }, null)).toBe("src/a.py");
+  });
+
+  it("无根可拼（缺 dirPath 与 remoteDir）原样返回，绝不产出半截相对路径", () => {
+    expect(treeRevealPathOf("src/a.py", { isRemote: true, dirPath: undefined }, null)).toBe("src/a.py");
+    expect(treeRevealPathOf("src/a.py", null, "/data/p")).toBe("src/a.py");
   });
 });

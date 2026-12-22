@@ -1,3 +1,4 @@
+import { useModalScope } from "./modal-scope";
 import { useMemo, useRef } from "react";
 import type * as React from "react";
 
@@ -108,7 +109,8 @@ export function createOverlayHandlers(
  * Spread it on the overlay. Nothing is needed on the inner panel: it never equals
  * `currentTarget`, so presses inside the dialog cannot arm.
  */
-export function useOverlayDismiss(onDismiss: () => void): OverlayDismissHandlers {
+export function useOverlayDismiss(onDismiss: () => void, enabled = true): OverlayDismissHandlers & { ref: ReturnType<typeof useModalScope> } {
+  const ref = useModalScope(onDismiss, enabled);
   // A ref, not state: arming must not re-render the dialog (a re-render between
   // press and release would also replace the handlers mid-gesture).
   const gesture = useRef<BackdropGesture | null>(null);
@@ -116,5 +118,6 @@ export function useOverlayDismiss(onDismiss: () => void): OverlayDismissHandlers
   // Latest callback without re-creating the handlers: callers pass inline arrows.
   const dismissRef = useRef(onDismiss);
   dismissRef.current = onDismiss;
-  return useMemo(() => createOverlayHandlers(gesture.current!, () => dismissRef.current), []);
+  const handlers = useMemo(() => createOverlayHandlers(gesture.current!, () => dismissRef.current), []);
+  return { ...handlers, ref };
 }

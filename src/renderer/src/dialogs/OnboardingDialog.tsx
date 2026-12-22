@@ -1,3 +1,4 @@
+import { useModalScope } from "../components/modal-scope";
 import { useEffect, useRef, useState } from "react";
 
 type Step = 0 | 1 | 2;
@@ -28,6 +29,7 @@ export function OnboardingDialog({
   const [step, setStep] = useState<Step>(0);
   const [addingProject, setAddingProject] = useState(false);
   const primaryRef = useRef<HTMLButtonElement>(null);
+  const modalRef = useModalScope(onSkip, open);
 
   useEffect(() => {
     if (!open) return;
@@ -48,7 +50,7 @@ export function OnboardingDialog({
   };
 
   return (
-    <div className="dialog-overlay onboarding-overlay" role="presentation">
+    <div ref={modalRef} className="dialog-overlay onboarding-overlay" role="presentation">
       <div className="dialog onboarding-dialog" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
         <div className="onboarding-topline">
           <div className="onboarding-brand">pipi</div>

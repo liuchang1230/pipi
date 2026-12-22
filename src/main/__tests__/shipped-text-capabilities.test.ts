@@ -20,6 +20,10 @@
 // tests pin the other half — that the wording and the mechanism agree, because
 // the manifest cannot see the bundle. They assert against the bytes the app
 // writes to disk (SHIPPED_*), not against the source modules.
+//
+// 2026-12-06: the capability-inventory extension is retired here too (user
+// ruling: a passive counter nobody reads). The retired spec lives in
+// RETIRED_FILES (extension-sync.test.ts); this file pins the shipped bundle.
 import { describe, expect, it } from "vitest";
 import { SHIPPED_SKILL_FILES } from "../skill-sync";
 import { SHIPPED_AGENT_FILES, SHIPPED_EXTENSION_FILES, SHIPPED_GLOBAL_FILES } from "../extension-sync";
@@ -40,8 +44,8 @@ const SUBAGENT_NAMES = ["reviewer", "scout", "analyst"];
 describe("the shipped text and the shipped mechanism agree", () => {
   it("a shipped skill only names sub-agents the app can actually run", () => {
     // After ADR 0013 the app does not ship the sub-agent TOOLS (the curated
-    // `pi-subagents` package is ensured instead) and ships only the brief that has
-    // no upstream counterpart (`analyst`). What a shipped skill may name is
+    // `pi-subagents` package is ensured instead) and ships only the brief that
+    // has no upstream counterpart (`analyst`). What a shipped skill may name is
     // therefore: a role the curated package provides, or the analyst brief we
     // ship — and it must keep its "what if there is no tool" wording (next test).
     const shippedBriefs = new Set(SHIPPED_AGENT_FILES.map((f) => f.relPath.replace(/\.md$/, "")));
@@ -60,6 +64,9 @@ describe("the shipped text and the shipped mechanism agree", () => {
     // delegation tree or model-sync extension is in RETIRED_FILES).
     expect(SHIPPED_EXTENSION_FILES.some((f) => f.relPath.startsWith("delegation/"))).toBe(false);
     expect(SHIPPED_EXTENSION_FILES.some((f) => f.relPath === "pipi-subagent-model.ts")).toBe(false);
+    // The capability-inventory extension is retired (2026-12-06): the passive
+    // tool/command counter nobody reads no longer ships.
+    expect(SHIPPED_EXTENSION_FILES.some((f) => f.relPath === "pipi-capabilities.ts")).toBe(false);
     // reviewer/scout are deliberately NOT ours any more: shipping them shadowed
     // the package's maintained briefs — the duplication ADR 0013 removed.
     expect(SHIPPED_AGENT_FILES.map((f) => f.relPath)).toEqual(["analyst.md"]);

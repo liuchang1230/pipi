@@ -33,6 +33,7 @@ export interface FileReadResult {
   bytes: number;
   isBinary: boolean;
   /** Set when the file is a previewable raster image (base64 payload). */
+  document?: import("./document-preview").DocumentPreviewPayload;
   image?: ImagePreview;
   /** Set when the file exceeded the preview cap: content is head+tail only. */
   truncated?: boolean;

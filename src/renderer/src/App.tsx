@@ -20,16 +20,22 @@
  * self-contained component, so App itself still never re-renders.
  */
 import { useEffect, useRef, useState, useCallback } from "react";
+import { Suspense, lazy } from "react";
 import { SidebarPane } from "./panes/SidebarPane";
-import { TerminalPane } from "./panes/TerminalPane";
 import { ViewerPane } from "./panes/ViewerPane";
-import { ModelConfigDialog } from "./dialogs/ModelConfigDialog";
 import { PiInstallDialog } from "./dialogs/PiInstallDialog";
 import { OnboardingDialog } from "./dialogs/OnboardingDialog";
-import { RemoteDialog } from "./dialogs/RemoteDialog";
 import { EmployeeDialog } from "./dialogs/EmployeeDialog";
 import { RemoteDirPicker } from "./dialogs/RemoteDirPicker";
-import { RemotePasswordDialog } from "./dialogs/RemotePasswordDialog";
+
+// Code-split the heavies: xterm (~0.5MB) and the two biggest dialogs only get
+// parsed when actually shown — browsing chat never pays for them. Chunk loads
+// are local-file fast, and a dialog click's ~60-100ms parse is bounded by the
+// Suspense fallback instead of a boot-time longtask.
+const TerminalPane = lazy(() => import("./panes/TerminalPane").then((m) => ({ default: m.TerminalPane })));
+const ModelConfigDialog = lazy(() => import("./dialogs/ModelConfigDialog").then((m) => ({ default: m.ModelConfigDialog })));
+const RemoteDialog = lazy(() => import("./dialogs/RemoteDialog").then((m) => ({ default: m.RemoteDialog })));
+const RemotePasswordDialog = lazy(() => import("./dialogs/RemotePasswordDialog").then((m) => ({ default: m.RemotePasswordDialog })));
 import { serverProfile, type RemoteProfileTarget, type TargetRef } from "./stores/remote-target";
 import { pickServerTerminalTab } from "./stores/remote-servers";
 import { useRemoteStore } from "./stores/remoteStore";
@@ -55,6 +61,7 @@ import {
 import { isPiDriftActionable, piDriftAction } from "../../shared/pi-drift";
 import { FailureCenter } from "./components/FailureCenter";
 import { ConfirmHost } from "./components/ConfirmHost";
+import { LinkContextMenuHost } from "./link-context-menu";
 import { useLayoutStore } from "./stores/layoutStore";
 import { LEFT_MIN, RIGHT_MIN, leftWidthLimit, resolvedRightWidth, resolvedSidebarWidth, rightWidthLimit, sidebarIsRail } from "./panes/layout-columns";
 import type { RemoteServerGroup, SessionItem, RemoteHistoryItem } from "./stores/types";
@@ -130,6 +137,7 @@ function RightPaneResizer({ onMouseDown }: { onMouseDown: (e: React.MouseEvent) 
   return (
     <div
       className="pane-resizer right-resizer"
+      style={{ right: collapsed ? 0 : width }}
       onMouseDown={onMouseDown}
       onClick={() => {
         // Clicking the (now empty) edge brings the collapsed viewer back.
@@ -151,7 +159,8 @@ function RemoteLoginDialogHost() {
   const busy = useRemoteStore((s) => s.loginBusy);
   if (!request) return null;
   return (
-    <RemotePasswordDialog
+    <Suspense fallback={null}>
+      <RemotePasswordDialog
       request={request}
       busy={busy}
       onSubmit={(password, remember) => {
@@ -165,7 +174,8 @@ function RemoteLoginDialogHost() {
         })();
       }}
       onCancel={() => useRemoteStore.getState().dismissLogin()}
-    />
+      />
+    </Suspense>
   );
 }
 
@@ -476,21 +486,8 @@ export default function App() {
         const sessionsStore = useSessionsStore.getState();
         if (payloadSessions) {
           // Main attached a warm cached list (SessionIndex) — skip the
-          // session:list round-trip entirely.
-          sessionsStore.setSessions(payloadSessions);
-          const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
-          const allProjects = sessionsStore.projects;
-          sessionsStore.setProjectSessions((prev) => {
-            let changed = false;
-            const next = { ...prev };
-            for (const p of allProjects) {
-              if (p.type !== "local" || !p.cwd) continue;
-              if (norm(p.cwd) !== norm(c)) continue;
-              next[p.id] = payloadSessions as SessionItem[];
-              changed = true;
-            }
-            return changed ? next : prev;
-          });
+          // session:list round-trip entirely. 归属推导在 store（applyLocalSessionsUpdate）。
+          sessionsStore.applyActiveTabSessions(c, payloadSessions);
         } else {
           void sessionsStore.loadSessions(c);
         }
@@ -682,46 +679,14 @@ export default function App() {
     setShowRemotePicker(true);
   }, [connectRemoteProfile]);
 
-  /** Connect a WSL distro: activate its tab if open, otherwise create one. */
-  /** In-flight WSL connects: a double-click must not open two tabs for one
-   *  distro (tabs:update arrives async, so the `existing` lookup races). */
-  const wslConnectingRef = useRef<Set<string>>(new Set());
-  const connectWslDistro = useCallback(async (distro: string) => {
-    const tabsState = useTabsStore.getState();
-    const existing = tabsState.tabs.find((t) => t.isWsl && t.wslDistro === distro);
-    if (existing) {
-      await window.api.tab.activate(existing.id);
-      tabsState.setActiveTab(existing.id);
-      return;
-    }
-    if (wslConnectingRef.current.has(distro)) return; // already connecting
-    wslConnectingRef.current.add(distro);
-    useWslStore.getState().setConnecting(distro, true);
-    try {
-      await window.api.tab.create({ cwd: tabsState.cwd || ".", wsl: { distro } });
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      useWslStore.getState().recordFailure(distro, message);
-      useUiStore.getState().showToast(`WSL ${distro} 连接失败: ${message}`, "err");
-    } finally {
-      wslConnectingRef.current.delete(distro);
-      useWslStore.getState().setConnecting(distro, false);
-    }
-  }, []);
-
-  /** WSL connection node +: open the dir picker rooted at that distro's home. */
+  /** WSL connection node +: open the dir picker rooted at that distro's home.
+   *  Browses through the PROFILE target ({wsl:{distro}}) — no tab. The distro
+   *  node click is a disclosure toggle (SidebarPane), so this + is the only
+   *  entry this section has into main; it needs no tab either (\wsl$ reads
+   *  resolve from the profile, same as SSH). */
   const addWslProject = useCallback(async (distro: string) => {
-    // Use the created tab id directly (tabs state updates asynchronously, so
-    // a find() right after create() could miss the new tab).
-    try {
-      const tabs = useTabsStore.getState().tabs;
-      const existing = tabs.find((t) => t.isWsl && t.wslDistro === distro);
-      const id = existing?.id ?? await window.api.tab.create({ cwd: useTabsStore.getState().cwd || ".", wsl: { distro } });
-      pickerTargetRef.current = id;
-      setShowRemotePicker(true);
-    } catch (e) {
-      useUiStore.getState().showToast(`WSL ${distro} 连接失败: ${e instanceof Error ? e.message : String(e)}`, "err");
-    }
+    pickerTargetRef.current = { wsl: { distro } };
+    setShowRemotePicker(true);
   }, []);
 
   // --- Horizontal pane resizers (left/right widths → layoutStore) ---------
@@ -771,7 +736,7 @@ export default function App() {
       if (leftPaneDragRef.current) {
         // 左栏也要守中栏保底；上界随右栏当前有效宽度走。
         const s = useLayoutStore.getState();
-        const limit = leftWidthLimit(window.innerWidth, resolvedRightWidth(s));
+        const limit = leftWidthLimit(window.innerWidth, 0);
         pendingPaneWidthsRef.current.left = Math.max(LEFT_MIN, Math.min(limit, e.clientX));
       }
       if (rightPaneDragRef.current && !useLayoutStore.getState().viewerCollapsed) {
@@ -809,14 +774,15 @@ export default function App() {
         onConnectServer={handleConnectServer}
         onOpenServerTerminal={(server) => void handleOpenServerTerminal(server)}
         onAddRemoteProjectForServer={(server) => void handleAddRemoteProjectForServer(server)}
-        onWslConnect={(distro) => void connectWslDistro(distro)}
         onAddWslProject={(distro) => void addWslProject(distro)}
       />
 
       <LeftPaneResizer onMouseDown={onLeftPaneResizerDown} />
 
-      {/* Middle: tabs + terminal */}
-      <TerminalPane theme={theme} onShowRemote={() => setShowRemote(true)} onShowModels={() => setShowModelConfig(true)} />
+      {/* Middle: tabs + terminal (xterm parses on first use, not at boot) */}
+      <Suspense fallback={<div className="lazy-pane-fallback" />}>
+        <TerminalPane theme={theme} onShowRemote={() => setShowRemote(true)} onShowModels={() => setShowModelConfig(true)} />
+      </Suspense>
 
       <RightPaneResizer onMouseDown={onRightPaneResizerDown} />
 
@@ -830,11 +796,19 @@ export default function App() {
         onSkip={skipOnboarding}
         onComplete={completeOnboarding}
       />
-      {modelConfigOpen && <ModelConfigDialog onClose={closeModelConfig} />}
+      {modelConfigOpen && (
+        <Suspense fallback={null}>
+          <ModelConfigDialog onClose={closeModelConfig} />
+        </Suspense>
+      )}
       <EmployeeDialog />
       {/* pi agent auto-install progress — main-driven, self-contained. */}
       <PiInstallDialog />
-      {showRemote && <RemoteDialog onClose={() => setShowRemote(false)} />}
+      {showRemote && (
+        <Suspense fallback={null}>
+          <RemoteDialog onClose={() => setShowRemote(false)} />
+        </Suspense>
+      )}
       {showRemotePicker && pickerTargetRef.current && (
         <RemoteDirPicker
           target={pickerTargetRef.current}
@@ -849,6 +823,8 @@ export default function App() {
       <FailureCenter />
       <BusyPill />
       <UpdateBanner />
+      {/* Markdown 文件链接的右键菜单（全局一份，见 link-context-menu.tsx） */}
+      <LinkContextMenuHost />
     </div>
   );
 }

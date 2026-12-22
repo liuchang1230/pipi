@@ -19,7 +19,7 @@ describe("dockPhase", () => {
 describe("docksPrompt", () => {
   const frame = { reqId: "r1", method: "select" };
 
-  it("导航等待期间到达的对话框停靠到操作栏（pi-rewind 的 Restore Options）", () => {
+  it("导航等待期间到达的对话框停靠到操作栏（扩展的 Restore Options 等）", () => {
     expect(docksPrompt({ treeOpen: true, navigating: true, dockedId: null, ...frame })).toBe(true);
   });
 

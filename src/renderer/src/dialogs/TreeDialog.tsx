@@ -51,6 +51,7 @@ import { useTabsStore } from "../stores/tabsStore";
 import { useChatStore } from "../stores/chatStore";
 import { buildTreeFromEntries, type TreeEntry, type TreeNode } from "../../../shared/tree-build";
 import { indexToolCalls } from "../../../shared/tree-index";
+import { editToolPath, indexTurnEdits, type TurnEditInfo } from "../../../shared/tree-edits";
 import { projectEntry, type SessionPageCursor, type SessionPageDegradation } from "../../../shared/session-page";
 import { restoreScrollTop, type ScrollAnchor } from "../../../shared/scroll-anchor";
 import { isInternalProbeId } from "../../../shared/transcript";
@@ -64,6 +65,7 @@ import type { UiRequest } from "./UiDialog";
 import { createEntriesSlot, ENTRIES_STALL_MS } from "./tree-poll-guard";
 import { useTreeNavStore } from "../stores/treeNavStore";
 import { parseEditArgs } from "../components/DiffView";
+import { modalOwnsElement } from "../components/modal-scope";
 import { useOverlayDismiss } from "../components/overlay-dismiss";
 import { fetchCommands } from "../commands";
 
@@ -120,9 +122,8 @@ function formatToolCall(name: string, args: unknown): string {
 // --- flattening (mirrors TreeSelectorComponent.flattenTree) -----------------
 
 // --- entry display (mirrors getEntryDisplayText) ----------------------------
-
-/** Tools that mutate files — their nodes are rollback checkpoints. */
-const EDIT_TOOLS = new Set(["edit", "apply_patch", "write_file", "write"]);
+// 改文件的工具（edit / apply_patch / write_file / write）已挪到 shared/tree-edits.ts：
+// 「哪些回合动了文件」的索引（indexTurnEdits）与回退点共用同一口径。
 
 /** RPC `get_entries` batches arrive as raw pi entries; the dialog only ever renders
  *  projected ones (see shared/session-page.ts), so both sources agree on one shape. */
@@ -155,11 +156,7 @@ function withDeadline<T>(promise: Promise<T>, ms: number, label: string): Promis
 }
 
 function isEditToolCall(tc: { name: string; args: unknown } | undefined): { path?: string } | null {
-  if (!tc || !EDIT_TOOLS.has(tc.name)) return null;
-  const args = (tc.args ?? {}) as { path?: unknown; filePath?: unknown };
-  if (typeof args.path === "string") return { path: args.path };
-  if (typeof args.filePath === "string") return { path: args.filePath };
-  return {};
+  return editToolPath(tc);
 }
 
 function entryDisplay(node: TreeNode, toolCalls: Map<string, { name: string; args: unknown }>): { label: string; cls: string; text: string } {
@@ -345,6 +342,7 @@ const TreeRow = memo(function TreeRow({
   folded,
   leafId,
   editPoint,
+  turnEdit,
   dimmed,
   onSelect,
   onToggleFold,
@@ -359,6 +357,8 @@ const TreeRow = memo(function TreeRow({
   folded: Set<string>;
   leafId: string | null;
   editPoint: { path?: string } | undefined;
+  /** 本回合（到这条消息为止）聚合出的文件改动；undefined = 这个回合没动文件。 */
+  turnEdit: TurnEditInfo | undefined;
   /** 点选点亮激活时，本行不在选中路径上（当前行除外）→ 压暗。 */
   dimmed: boolean;
   onSelect: (id: string) => void;
@@ -407,6 +407,14 @@ const TreeRow = memo(function TreeRow({
       )}
       {row.node.label && <span className="tree-branch-tag">[{row.node.label}]</span>}
       {editPoint && <span className="tree-cp-tag" title={`回退点：此节点后文件已变更（${editPoint.path ?? "未知路径"}），可回退到此状态`}>⤺</span>}
+      {turnEdit && (
+        <span
+          className="tree-turn-edit"
+          title={`这个回合修改了 ${turnEdit.count} 个文件：${turnEdit.paths.join("、") || "（路径未知）"}`}
+        >
+          ✎ {turnEdit.paths.length > 0 ? turnEdit.paths.length : turnEdit.count}
+        </span>
+      )}
       {ts && <span className="tree-time" title={e.timestamp}>{ts}</span>}
       {row.isCurrent && <span className="tree-leaf-tag">当前</span>}
       <button
@@ -787,7 +795,7 @@ export function TreeDialog({
             useUiStore.getState().showToast(`导航失败: ${String(event.error ?? "未知错误")}`, "err");
           } else {
             // Success: session.navigateTree resolved — any extension prompt
-            // (e.g. pi-rewind's "Restore Options" during session_before_tree)
+            // (e.g. an extension's restore prompt during session_before_tree)
             // was answered as part of it. Finish immediately instead of
             // relying on the leaf-change poll, which never fires when the
             // target's parent equals the current leaf. Only a
@@ -937,6 +945,11 @@ export function TreeDialog({
     }
     return m;
   }, [toolCalls]);
+  // 哪些回合改了文件（2026-12-05 用户反馈：◆ N checkpoints 没用，文件改动
+  // 应该直接看得到）。编辑标记提升到回合所有者行（user / 有正文的 AI 回复），
+  // 默认视图把工具行折进回合，只有这些行看得见——聚合必须落在看得见的行上。
+  // 纯函数见 shared/tree-edits.ts。
+  const turnEdits = useMemo(() => indexTurnEdits(tree), [tree]);
   const selectedEditPath = selected?.entry.type === "message" && selected.entry.message?.role === "toolResult"
     ? editPoints.get((selected.entry.message as { toolCallId?: string }).toolCallId ?? "")?.path ?? null
     : null;
@@ -1335,7 +1348,7 @@ export function TreeDialog({
     setNavPhase("navigating");
     setNavigatingId(targetId);
     setNavStartedAt(Date.now());
-    // 同步置位（不是等状态回传）：请求一发出，pi-rewind 的提问可能紧接着就到，
+    // 同步置位（不是等状态回传）：请求一发出，扩展的提问可能紧接着就到，
     // 那一刻 ChatPane 必须已经知道「这是会话树导航的提问」。
     setNavPending(true);
     // SDK tabs navigate via the native `navigate_tree` RPC: a direct session
@@ -1408,9 +1421,9 @@ export function TreeDialog({
           .catch(() => releaseEntriesSlot());
       }
       // The timeout is a backstop for a worker that never answers. A human
-      // answering an extension prompt during navigation (e.g. pi-rewind's
-      // "Restore Options") can legitimately extend the wait, so give plain
-      // navigation a generous 60s (summarize runs a model call: 180s).
+      // answering an extension prompt during navigation can legitimately
+      // extend the wait, so give plain navigation a generous 60s (summarize
+      // runs a model call: 180s).
       if (Date.now() - started > (summarize ? 180_000 : 60_000)) {
         clearInterval(timer);
         pendingNavTimer.current = null;
@@ -1503,8 +1516,8 @@ export function TreeDialog({
   };
 
   /**
-   * 我们自己的扩展发来的控制信号：pi 那边导航已经被取消（pi-rewind 的
-   * 「取消导航」/「↩ 撤销上次回退」）。远端/WSL 的导航走 `/pipi-tree-nav` 提示词桥，
+   * 我们自己的扩展发来的控制信号：pi 那边导航已经被取消（扩展在
+   * session_before_tree 里选了「取消导航」）。远端/WSL 的导航走 `/pipi-tree-nav` 提示词桥，
    * 没有 `navigate_tree` 响应帧可等，唯一能抄近路的信号就是这条（真机实测：没有它
    * 时要等满 60s 兜底超时，59.8s；本地 SDK 有响应帧，308ms）。
    * 走 onControl 而不是 onRpcEvent：它不是 pi 协议帧。
@@ -1675,6 +1688,7 @@ export function TreeDialog({
   // Chinese IME candidate window from moving the selection or closing.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!modalOwnsElement(searchRef.current)) return;
       // 等待中不再锁键盘（不锁的原则见 tree-dock.ts）：只有「选摘要 / 写提示词」
       // 两相（问题在屏幕上、等你回答）才不插手。有一个提问停在操作栏里时，Enter
       // 让给它（免得两边都把它当「确认」）。
@@ -1878,6 +1892,7 @@ export function TreeDialog({
                     const cp = e.type === "message" && e.message?.role === "toolResult"
                       ? editPoints.get((e.message as { toolCallId?: string }).toolCallId ?? "")
                       : undefined;
+                    const turnEdit = turnEdits.get(e.id);
                     return (
                       <TreeRow
                         key={e.id}
@@ -1889,6 +1904,7 @@ export function TreeDialog({
                         folded={folded}
                         leafId={leafId}
                         editPoint={cp}
+                        turnEdit={turnEdit}
                         dimmed={highlightVisible && !f.isCurrent && !(graphById.get(e.id)?.selPath ?? false)}
                         onSelect={selectRow}
                         onToggleFold={toggleFold}

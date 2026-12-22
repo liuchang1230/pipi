@@ -270,7 +270,7 @@ describe("toggleProject (explorer orchestration)", () => {
     expect(api.file.list).toHaveBeenCalled();
   });
 
-  it("remote project with cached tree+sessions takes the fast path", async () => {
+  it("remote project with cached tree+sessions takes the fast path (no tab: the row browses through its profile)", async () => {
     const api = makeApi();
     api.remote.getInfo.mockResolvedValue({ host: "h", user: "u", port: 22, password: "p", path: "/r" });
     useSessionsStore.setState({
@@ -283,14 +283,21 @@ describe("toggleProject (explorer orchestration)", () => {
       tabId: "t-conn", host: "h", user: "u", port: 22, password: "p", sessions: [],
     };
     await useSessionsStore.getState().toggleProject(remoteProject);
-    expect(api.tab.activate).toHaveBeenCalledWith("t-conn");
-    expect(api.session.setRemoteHydrationPaused).toHaveBeenCalledWith("t-conn", "/r", false);
-    expect(api.session.prioritizeRemote).toHaveBeenCalledWith("t-conn", "/r", 2);
+    // 2026-12-08：展开不再激活标签（旧行为拿 tabId 激活连接上第一个标签，
+    // 把读者从正在读的会话甩走）——行通过 profile 寻址，中间页不动。
+    expect(api.tab.activate).not.toHaveBeenCalled();
+    expect(api.remote.setBrowsePath).not.toHaveBeenCalled();
+    expect(api.session.setRemoteHydrationPaused).toHaveBeenCalledWith(
+      { remote: expect.objectContaining({ host: "h", user: "u", port: 22 }) }, "/r", false,
+    );
+    expect(api.session.prioritizeRemote).toHaveBeenCalledWith(
+      { remote: expect.objectContaining({ host: "h", user: "u", port: 22 }) }, "/r", 2,
+    );
     // Cached tree shown immediately (no file.list for the fast path).
     expect(api.file.list).not.toHaveBeenCalled();
-    // A tab-backed project still records its connection profile on the origin,
-    // so later file reads/mutations stay addressable if the tab goes away.
-    expect(useTreeStore.getState().treeOrigin).toEqual(expect.objectContaining({ tabId: "t-conn", dirPath: "/r", isRemote: true }));
+    // The origin records the connection profile, so later file reads/mutations
+    // stay addressable without any tab.
+    expect(useTreeStore.getState().treeOrigin).toEqual(expect.objectContaining({ dirPath: "/r", isRemote: true, remote: expect.objectContaining({ host: "h", user: "u" }) }));
     const tabs = useTabsStore.getState();
     expect(tabs.isRemote).toBe(true);
     expect(tabs.remoteDir).toBe("/r");
@@ -411,16 +418,26 @@ describe("toggleProject (explorer orchestration)", () => {
     expect(api.session.list).not.toHaveBeenCalled();
   });
 
-  it("WSL project without an open tab auto-connects the distro", async () => {
+  it("WSL project expands through the profile target (no tab, no auto-connect)", async () => {
     const api = makeApi();
     const wslProject = {
       key: "wp", label: "WP", cwd: "/w/proj", type: "remote" as const,
       host: "Ubuntu", user: "", port: 0, sessions: [],
     };
     await useSessionsStore.getState().toggleProject(wslProject);
-    expect(api.tab.create).toHaveBeenCalledWith({ cwd: "/proj", wsl: { distro: "Ubuntu", path: "/w/proj" } });
-    expect(api.remote.setBrowsePath).toHaveBeenCalledWith("tab-1", "/w/proj");
-    expect(useTreeStore.getState().treeOrigin).toEqual(expect.objectContaining({ tabId: "tab-1", dirPath: "/w/proj", isRemote: true }));
+    // \wsl$ reads resolve from {wsl:{distro,path}}: sidebar clicks never
+    // spawn tabs (2026-12-08, same rule as SSH). The middle pane keeps
+    // whatever the user had open.
+    expect(api.tab.create).not.toHaveBeenCalled();
+    expect(api.tab.activate).not.toHaveBeenCalled();
+    expect(api.remote.setBrowsePath).not.toHaveBeenCalled();
+    expect(api.session.listRemote).toHaveBeenCalledWith({ wsl: { distro: "Ubuntu", path: "/w/proj" } }, "/w/proj");
+    expect(api.file.list).toHaveBeenCalledWith({ wsl: { distro: "Ubuntu", path: "/w/proj" } }, "/w/proj");
+    expect(useTreeStore.getState().treeOrigin).toEqual(expect.objectContaining({ dirPath: "/w/proj", isRemote: true, wsl: { distro: "Ubuntu", path: "/w/proj" } }));
+    const tabs = useTabsStore.getState();
+    expect(tabs.isRemote).toBe(true);
+    expect(tabs.remoteDir).toBe("/w/proj");
+    expect(tabs.remoteLabel).toBe("WSL Ubuntu");
   });
 
   it("SSH project without an open tab browses through the connection profile (no tab at all)", async () => {
@@ -447,24 +464,7 @@ describe("toggleProject (explorer orchestration)", () => {
     }));
   });
 
-  it("SSH project without a saved password asks for login instead of spawning a tab", async () => {
-    const api = makeApi();
-    api.remote.probe.mockResolvedValue({ status: "need-password", key: "u@h:22" });
-    const sshProject = {
-      key: "sp", label: "SP", cwd: "/r", type: "remote" as const,
-      host: "h", user: "u", port: 22, sessions: [],
-    };
-    useSessionsStore.setState({ expandedProjects: new Set() });
-    await useSessionsStore.getState().toggleProject(sshProject);
-    expect(api.tab.create).not.toHaveBeenCalled();
-    const s = useSessionsStore.getState();
-    // No eternal spinner: expansion reverted and the row says what to do.
-    expect(s.expandedProjects.has("sp")).toBe(false);
-    expect(s.projectSessionStatus.sp).toBe("error");
-    expect(s.projectErrors.sp).toContain("需要登录");
-  });
-
-  it("re-probes a project that HAS a saved password (stale password must not hide behind a green dot)", async () => {
+  it("SSH project expansion probes the profile (stale password surfaces the login dialog, not an eternal spinner)", async () => {
     const api = makeApi();
     api.remote.probe.mockResolvedValue({ status: "need-password", key: "u@h:22" });
     const sshProject = {
@@ -482,7 +482,7 @@ describe("toggleProject (explorer orchestration)", () => {
     expect(s.projectErrors.sp).toContain("需要登录");
   });
 
-  it("a failed probe rolls back expansion and marks the project as error", async () => {
+  it("a failed SSH probe rolls back expansion and marks the project as error (no eternal spinner)", async () => {
     const api = makeApi();
     api.remote.probe.mockResolvedValue({ status: "failed", error: "connection refused", key: "u@h:22" });
     const sshProject = {
@@ -497,7 +497,7 @@ describe("toggleProject (explorer orchestration)", () => {
     expect(s.projectErrors.sp).toContain("connection refused");
   });
 
-  it("a failed probe does not latch the project: retrying probes again", async () => {
+  it("a failed SSH probe does not latch the project: retrying probes again, then the list loads", async () => {
     const api = makeApi();
     api.remote.probe
       .mockResolvedValueOnce({ status: "failed", error: "boom", key: "u@h:22" })

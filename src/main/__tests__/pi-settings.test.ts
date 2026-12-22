@@ -60,14 +60,14 @@ describe("mergePackageSources", () => {
   it("keeps what the user already had, in their order, and adds only the missing curated package", () => {
     // The user already has one of the two curated packages: the merge adds the
     // missing one after THEIR entries and never re-adds what is there.
-    const mine = ["npm:pi-rewind@0.5.0", "npm:pi-subagents"];
+    const mine = ["npm:pi-somepkg@0.5.0", "npm:pi-subagents"];
     const { settings, added } = mergePackageSources({ packages: mine }, CURATED_AGENT_PACKAGES);
     expect(added).toEqual(["npm:pi-web-access"]);
     expect(settings.packages).toEqual([...mine, "npm:pi-web-access"]);
   });
 
   it("adds nothing when every curated package is already listed", () => {
-    const mine = ["npm:pi-rewind@0.5.0", ...CURATED_AGENT_PACKAGES];
+    const mine = ["npm:pi-somepkg@0.5.0", ...CURATED_AGENT_PACKAGES];
     const { settings, added } = mergePackageSources({ packages: mine }, CURATED_AGENT_PACKAGES);
     expect(added).toEqual([]);
     expect(settings.packages).toEqual(mine);
@@ -94,14 +94,14 @@ describe("ensureCuratedPackages", () => {
     const home = tempHome();
     writeFileSync(
       join(home, "settings.json"),
-      JSON.stringify({ model: "x/y", packages: ["npm:pi-rewind@0.5.0"], theme: "dark" }, null, 2),
+      JSON.stringify({ model: "x/y", packages: ["npm:pi-somepkg@0.5.0"], theme: "dark" }, null, 2),
       "utf8",
     );
     expect(ensureCuratedPackages(home)).toEqual([...CURATED_AGENT_PACKAGES]);
     const after = readSettings(home);
     expect(after).toEqual({
       model: "x/y",
-      packages: ["npm:pi-rewind@0.5.0", ...CURATED_AGENT_PACKAGES],
+      packages: ["npm:pi-somepkg@0.5.0", ...CURATED_AGENT_PACKAGES],
       theme: "dark",
     });
     // Idempotent: the second startup must not rewrite the file at all.
@@ -238,7 +238,7 @@ describe("mergeSubagentOverrides (the 「子代理模型」 pin)", () => {
   it("keeps everything the user has in that file — our keys and theirs", () => {
     const before = {
       theme: "pipi-light/pipi-dark",
-      packages: ["npm:pi-rewind"],
+      packages: ["npm:pi-somepkg"],
       subagents: {
         defaultModel: "cheap",
         agentOverrides: {
@@ -250,7 +250,7 @@ describe("mergeSubagentOverrides (the 「子代理模型」 pin)", () => {
     const { settings } = mergeSubagentOverrides(before as Record<string, unknown>, pin);
     const subagents = settings.subagents as Record<string, unknown>;
     expect(settings.theme).toBe("pipi-light/pipi-dark");
-    expect(settings.packages).toEqual(["npm:pi-rewind"]);
+    expect(settings.packages).toEqual(["npm:pi-somepkg"]);
     expect(subagents.defaultModel).toBe("cheap");
     expect((subagents.agentOverrides as Record<string, unknown>).oracle).toEqual({ model: "their-own" });
     // Their extra field on a role we own survives; only `model` is ours.

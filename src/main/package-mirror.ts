@@ -3,7 +3,7 @@
  * `packages` 里的自装扩展包，镜像到远程/WSL 目标机。
  *
  * 为什么存在：pipi 的远程会话此前只带 app 自有内容（扩展/技能/agents，见
- * content-sync.ts 四通道），用户的第三方包（pi-rewind、pi-web-access、
+ * content-sync.ts 四通道），用户的第三方包（pi-web-access、
  * pi-subagents…）一律不 traveling —— ADR 0009 刻意划的界：用户扩展包归用户管，
  * app 不提议、不代劳。2026-10-07 用户明确拍板要这批包跟着上远程（他要的正是
  * 「远程 = 本机的镜像」体验），于是边界收窄为：
@@ -55,7 +55,7 @@ export interface RemotePkg {
   range: string;
 }
 
-/** `npm:pi-rewind@0.5.0` —— pi install 接受的确切来源形态。 */
+/** `npm:pi-web-access@0.48.0` —— pi install 接受的确切来源形态。 */
 export function specToSource(spec: MirrorSpec): string {
   return `npm:${spec.name}@${spec.version}`;
 }

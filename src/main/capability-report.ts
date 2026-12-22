@@ -1,17 +1,18 @@
 /**
  * 能力体检的主进程半边：把一个 target 的 agent 目录读成事实。
  *
- * 缝（seam）只有一条：`readPreview(relPath)`。本机 / WSL(UNC) / SFTP 三个 adapter
- * 都由 target-fs 提供，所以这里不出现任何传输分支 —— 三种目标的行为差别只剩
- * 「读得到 / 读不到」，而读不到会带着分类（not-found / denied / transport）
- * 变成报表上的一句人话（见 docs/invariants.md「读不到 ≠ 不存在」）。
+ * 2026-12-06 收窄：清单文件（pipi-capabilities.json）退役后只读两份文件
+ * （models.json / web-search.json），仍走同一条 `readPreview(relPath)` 缝。
+ * 本机 / WSL(UNC) / SFTP 三个 adapter 都由 target-fs 提供，所以这里不出现任何
+ * 传输分支 —— 三种目标的行为差别只剩「读得到 / 读不到」，而读不到会带着分类
+ * （not-found / denied / transport）变成报表上的一句人话（见 docs/invariants.md
+ * 「读不到 ≠ 不存在」）。
  *
  * 为什么读文件而不调用既有健康模块：`PiDrift` / `PackageDrift` / `SearchConfig`
  * 各自只回答一个维度，而且远端那份缓存挂在渲染层。能力体检要的是**目标机上
- * 的当场事实**，文件是三种传输都能取到的东西；扩展写清单的那条路同时也是
- * 「这台机器上 pi 真的跑起来了」的证据。
+ * 的当场事实**，文件是三种传输都能取到的东西。
  */
-import { buildCapabilityReport, parseInventory, CAPABILITY_INVENTORY_FILE, type CapabilityReport } from "../shared/capabilities";
+import { buildCapabilityReport, type CapabilityReport } from "../shared/capabilities";
 import { isTargetFsError } from "./target-fs";
 
 /** 只需要读一个文本文件的能力；TargetFs 自然满足，测试用假件。 */
@@ -23,7 +24,7 @@ export interface InspectInput {
   target: { kind: string; label: string };
   fs: CapabilityFileReader;
   /** 覆盖读取的文件名（测试用）；默认是真实布局。 */
-  files?: { inventory?: string; models?: string; search?: string };
+  files?: { models?: string; search?: string };
   now?: number;
 }
 
@@ -84,30 +85,18 @@ export function describeSearch(raw: unknown): { configured: boolean; provider?: 
   return { configured: Boolean(provider) || hasKey, provider };
 }
 
-/** 一次体检：三份文件 → 一份报表。任何一份读不到都不影响其它行。 */
+/** 一次体检：两份文件 → 一份报表。任何一份读不到都不影响其它行。 */
 export async function inspectCapabilities(input: InspectInput): Promise<CapabilityReport> {
-  const inventoryFile = input.files?.inventory ?? CAPABILITY_INVENTORY_FILE;
   const modelsFile = input.files?.models ?? "models.json";
   const searchFile = input.files?.search ?? "web-search.json";
 
-  const [inventoryRead, modelsRead, searchRead] = await Promise.all([
-    readTargetJson(input.fs, inventoryFile),
+  const [modelsRead, searchRead] = await Promise.all([
     readTargetJson(input.fs, modelsFile),
     readTargetJson(input.fs, searchFile),
   ]);
 
-  const inventory = inventoryRead.ok ? parseInventory(inventoryRead.value) : null;
-  const inventoryProblem = inventoryRead.ok
-    ? inventory
-      ? undefined
-      : `${inventoryFile} 的内容无法识别（版本不匹配或字段缺失）`
-    : // `readTargetJson` 已经把文件名写进原因了；这里不再叠一遭。
-      inventoryRead.problem;
-
   return buildCapabilityReport({
     target: input.target,
-    inventory,
-    inventoryProblem,
     models: modelsRead.ok
       ? { count: countModels(modelsRead.value) }
       : { count: 0, problem: `读取不到模型配置：${modelsRead.problem}` },

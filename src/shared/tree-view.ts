@@ -48,7 +48,8 @@ function normalizeText(s: string): string {
   return s.replace(/[\n\t]/g, " ").trim();
 }
 
-function textOfContent(content: unknown): string {
+/** 拼出消息的正文文本（text 块相连）。tree-edits.ts 也要判「有没有正文」，共享一份。 */
+export function textOfContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
     return content

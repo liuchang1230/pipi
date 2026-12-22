@@ -30,6 +30,29 @@ export interface TreeOrigin {
   isRemote: boolean;
 }
 
+/**
+ * 打开文件时要「展开/亮起」的**树寻址路径**。
+ *
+ * 远程/WSL 树的节点路径是**绝对 linux 路径**（target-fs 的 project()：列表输入
+ * 绝对 → 输出绝对），而聊天链接 / 自动跟随解析出的相对路径是「标签 cwd 相对」
+ * —— 不翻译就永远匹配不上树行（2026-12-21 用户「文件链接点击后左侧树不跳转、
+ * 不亮起」的远程半边：上一刀修了 revealPath 自身，但相对链接在远程树上仍对不上）。
+ * 本地树（含 rootPath 预览）的节点路径本来就是根相对，原样返回。
+ */
+export function treeRevealPathOf(
+  relPath: string,
+  origin: Pick<TreeOrigin, "isRemote" | "rootPath" | "dirPath"> | null | undefined,
+  remoteDir: string | null | undefined,
+): string {
+  if (!origin?.isRemote || origin.rootPath) return relPath;
+  if (relPath.startsWith("/")) return relPath;
+  const base = origin.dirPath ?? remoteDir ?? "";
+  // 基座必须是**绝对路径**才拼：它若本身是 "~" 形式（home 直开的标签）或相对，
+  // 拼出来的路径与树节点的绝对寻址永远对不上，反而制造垃圾路径。
+  if (!base || !(base.startsWith("/") || /^[A-Za-z]:[\\/]/.test(base))) return relPath;
+  return `${base.replace(/\/+$/, "")}/${relPath}`;
+}
+
 interface TreeState {
   tree: FileNode[];
   expanded: Set<string>;
@@ -197,12 +220,27 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
   revealPath: async (relPath) => {
     // Expand every ancestor directory so the file's row becomes visible
     // (deep files live inside collapsed branches by default).
-    const parts = relPath.split("/");
+    //
+    // 两个曾让这个函数整体失效的缺陷（2026-12-05 用户报告：聊天里的文件
+    // 链接点击后右侧打开了，左侧树既不跳转也不亮起）：
+    //  1. 只调 expandDir、从不把祖先写进 `expanded` —— 而 expandDir 的守卫
+    //     恰恰要求目录已展开（`!cur.expanded.has(relDir)` 直接 return），
+    //     于是折叠分支里的任何文件都被静默跳过；
+    //  2. 远程/WSL 树的节点路径是**绝对 linux 路径**（/data/…），拼祖先时
+    //     丢了前导 `/`，findNode 永远匹配不上。
+    // 先把祖先全部标成 expanded，再逐层拉取子节点 —— 与 SidebarPane 的
+    // refreshTree(expandPath) 同一顺序。
+    const parts = relPath.split("/").filter(Boolean);
     parts.pop(); // drop the file name
-    let cur = "";
-    for (const part of parts) {
-      cur = cur ? `${cur}/${part}` : part;
-      if (cur) await get().expandDir(cur, true).catch(() => {});
+    if (parts.length === 0) return;
+    const absolute = relPath.startsWith("/");
+    const ancestors: string[] = [];
+    for (let i = 1; i <= parts.length; i++) {
+      ancestors.push(`${absolute ? "/" : ""}${parts.slice(0, i).join("/")}`);
+    }
+    set((st) => ({ expanded: new Set([...st.expanded, ...ancestors]) }));
+    for (const dir of ancestors) {
+      await get().expandDir(dir, true).catch(() => {});
     }
   },
   setTree: (updater) => set((s) => ({ tree: apply(s.tree, updater) })),

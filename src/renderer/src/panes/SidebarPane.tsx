@@ -55,11 +55,10 @@ interface SidebarPaneProps {
   onConnectServer: (server: RemoteServerGroup) => Promise<boolean> | void;
   onOpenServerTerminal: (server: RemoteServerGroup) => void;
   onAddRemoteProjectForServer: (server: RemoteServerGroup) => void;
-  onWslConnect: (distro: string) => void;
   onAddWslProject: (distro: string) => void;
 }
 
-export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemoteServer, onConnectServer, onOpenServerTerminal, onAddRemoteProjectForServer, onWslConnect, onAddWslProject }: SidebarPaneProps) {
+export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemoteServer, onConnectServer, onOpenServerTerminal, onAddRemoteProjectForServer, onAddWslProject }: SidebarPaneProps) {
   // --- Tab context (drives active states) ---
   const isRemote = useTabsStore((s) => s.isRemote);
   const cwd = useTabsStore((s) => s.cwd);
@@ -83,21 +82,18 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   // --- Sessions / projects slice ---
   const projects = useSessionsStore((s) => s.projects);
   const projectSessions = useSessionsStore((s) => s.projectSessions);
-  const setProjectSessions = useSessionsStore((s) => s.setProjectSessions);
   const projectLoading = useSessionsStore((s) => s.projectLoading);
   const projectSessionStatus = useSessionsStore((s) => s.projectSessionStatus);
   const projectErrors = useSessionsStore((s) => s.projectErrors);
   const projectDiagnostics = useSessionsStore((s) => s.projectDiagnostics);
   const remoteSessions = useSessionsStore((s) => s.remoteSessions);
   const remoteHistory = useSessionsStore((s) => s.remoteHistory);
-  const setRemoteSessions = useSessionsStore((s) => s.setRemoteSessions);
   const remoteHydration = useSessionsStore((s) => s.remoteHydration);
   const remoteConnectionStatus = useRemoteStore((s) => s.byKey);
-  // WSL dot inputs: main's running poll + renderer-side connect lifecycle.
+  // WSL dot inputs: main's running poll + a sticky failure from the picker
+  // path (the node click itself is a disclosure toggle — it connects nothing).
   const wslDistroRunning = useWslStore((s) => s.distroRunning);
-  const wslConnecting = useWslStore((s) => s.connecting);
   const wslLastErrors = useWslStore((s) => s.lastError);
-  const setRemoteHydration = useSessionsStore((s) => s.setRemoteHydration);
   const expandedProjects = useSessionsStore((s) => s.expandedProjects);
   const selectedSessions = useSessionsStore((s) => s.selectedSessions);
   const setSelectedSessions = useSessionsStore((s) => s.setSelectedSessions);
@@ -158,83 +154,23 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
   const overlayDismiss = useOverlayDismiss(() => setRenameTarget(null));
 
   // --- Remote hydration: main's background hydration → per-project caches ---
+  // 归属推导（cacheId 派生、agentDir 反查、WSL distro 特判、同步中判定）全部
+  // 住 store（applyRemoteSessionsUpdate / applyLocalSessionsUpdate）；这里只转交。
   useEffect(() => {
-    const off = window.api.session.onRemoteUpdated(({ tabId, remoteKey, remoteCwd, sessions, hydratedCount, totalCount }) => {
-      // Which server this event belongs to: the connection profile when main
-      // knows it (tab-independent), else the emitting tab (WSL).
-      const cacheId = remoteKey ?? tabId;
-      setRemoteSessions((prev) => {
-        if (!cacheId) return prev;
-        const agentDir = projects.find((p) => p.type === "remote" && p.path === remoteCwd && buildRemoteKey(p.host, p.user, p.port, p.agentDir) === remoteKey)?.agentDir
-          ?? tabs.find((t) => t.id === tabId)?.remoteAgentDir
-          ?? "";
-        return { ...prev, [remoteSessionCacheKey(cacheId, remoteCwd, agentDir)]: sessions as SessionItem[] };
-      });
-      setProjectSessions((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const project of projects) {
-          if (project.path !== remoteCwd || !project.id) continue;
-          if (project.type === "wsl") {
-            // WSL projects have no remoteKey; match the emitting tab via distro.
-            const matchesTab = !!tabId && tabs.some((t) => t.id === tabId && t.isWsl && t.wslDistro === project.distro);
-            if (matchesTab) {
-              next[project.id] = sessions as SessionItem[];
-              changed = true;
-            }
-          } else if (project.type === "remote") {
-            if (!project.host || !project.user) continue;
-            const projectRemoteKey = buildRemoteKey(project.host, project.user, project.port, project.agentDir);
-            const matches = remoteKey
-              ? projectRemoteKey === remoteKey
-              : !!tabId && tabs.some((t) => t.id === tabId && t.isRemote && t.remoteKey === projectRemoteKey);
-            if (matches) {
-              next[project.id] = sessions as SessionItem[];
-              changed = true;
-            }
-          }
-        }
-        return changed ? next : prev;
-      });
-      setRemoteHydration((prev) => {
-        // The main process keeps hydrating in batches of 4 after the first
-        // pass (head 5 → +4 each) — the FIRST event must not clear the
-        // "正在补全远程会话信息" state while rows still say 同步中. Clear
-        // only when every session in this event is hydrated, and this event
-        // is still ours (profile/tab + cwd match).
-        const allHydrated = typeof hydratedCount === "number" && typeof totalCount === "number"
-          ? hydratedCount >= totalCount
-          : (sessions as SessionItem[]).every((s) => !(s.name === null && s.firstMessage === "" && s.messageCount === 0));
-        if (!allHydrated) return prev;
-        const sameTarget = remoteKey
-          ? prev.remoteKey === remoteKey && prev.remoteCwd === remoteCwd
-          : prev.tabId === tabId && prev.remoteCwd === remoteCwd;
-        return sameTarget ? { phase: "idle" } : prev;
-      });
+    const off = window.api.session.onRemoteUpdated((event) => {
+      useSessionsStore.getState().applyRemoteSessionsUpdate(event);
     });
     return off;
-  }, [projects, setProjectSessions, setRemoteHydration, setRemoteSessions, tabs]);
+  }, []);
 
   // --- Live local session sync: main polls the active project's session dir
   //     while pi writes, so sidebar counts/timestamps stay fresh. ---
   useEffect(() => {
-    const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
-    const off = window.api.session.onLocalUpdated(({ cwd: updatedCwd, sessions }) => {
-      const updated = norm(updatedCwd);
-      setProjectSessions((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const p of projects) {
-          if (p.type !== "local" || !p.cwd) continue;
-          if (norm(p.cwd) !== updated) continue;
-          next[p.id] = sessions as SessionItem[];
-          changed = true;
-        }
-        return changed ? next : prev;
-      });
+    const off = window.api.session.onLocalUpdated(({ cwd, sessions }) => {
+      useSessionsStore.getState().applyLocalSessionsUpdate(cwd, sessions);
     });
     return off;
-  }, [projects, setProjectSessions]);
+  }, []);
 
   // --- Sidebar vertical resizer (sidebarSplit is this pane's local state) ---
   const sidebarDragRef = useRef(false);
@@ -635,15 +571,17 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
             user: "",
             port: 0,
             sessions: projectSessions[p.id] ?? (tab ? (remoteSessions[remoteSessionCacheKey(tab.id, p.path!)] ?? []) : []),
-            disabled: !wslTab,
+            // WSL browsing uses the distro profile, not an open pi tab
+            // (ADR 0035). No tab does not mean the project is unavailable.
+            disabled: false,
             error: projectErrors[p.id],
             hydrationPhase: "idle" as const,
             diagnostics: projectDiagnostics[p.id],
           };
         });
-      return { distro, tabId: wslTab?.id, connected: !!wslTab, dot: wslDotFor({ distro, hasTab: !!wslTab, distroRunning: wslDistroRunning[distro], connecting: !!wslConnecting[distro], lastError: wslLastErrors[distro] }), projects: projs };
+      return { distro, tabId: wslTab?.id, connected: !!wslTab, dot: wslDotFor({ distro, hasTab: !!wslTab, distroRunning: wslDistroRunning[distro], lastError: wslLastErrors[distro] }), projects: projs };
     });
-  }, [tabs, projects, projectSessions, remoteSessions, projectErrors, projectDiagnostics, wslDistroRunning, wslConnecting, wslLastErrors]);
+  }, [tabs, projects, projectSessions, remoteSessions, projectErrors, projectDiagnostics, wslDistroRunning, wslLastErrors]);
 
   // The session (if any) the active tab is linked to — drives the "current
   // session" highlight in the left sidebar when switching middle tabs.
@@ -735,7 +673,6 @@ export function SidebarPane({ theme, toggleTheme, onNewLocalProject, onAddRemote
         localProjectGroups={localProjectGroups}
         remoteServers={remoteServers}
         wslConnections={wslConnections}
-        onWslConnect={onWslConnect}
         onAddWslProject={onAddWslProject}
         isRemote={isRemote}
         cwd={cwd}
@@ -884,7 +821,6 @@ interface SidebarProps {
   localProjectGroups: ProjectGroup[];
   remoteServers: RemoteServerGroup[];
   wslConnections: WslConnectionGroup[];
-  onWslConnect: (distro: string) => void;
   onAddWslProject: (distro: string) => void;
   isRemote: boolean;
   cwd: string;
@@ -966,7 +902,6 @@ const Sidebar = memo(function Sidebar({
   renderTree,
   onTreeCtx,
   wslConnections,
-  onWslConnect,
   onAddWslProject,
 }: SidebarProps) {
   // Stable per-section active predicates (memoized) so the memoized section
@@ -1077,7 +1012,6 @@ const Sidebar = memo(function Sidebar({
             onHandleSessionCtx={onHandleSessionCtx}
             onSelectAllSessions={onSelectAllSessions}
             onToggleSessionSelect={onToggleSessionSelect}
-            onWslConnect={onWslConnect}
             onAddWslProject={onAddWslProject}
           />
         </div>
@@ -1216,8 +1150,8 @@ const ProjectItem = memo(function ProjectItem({
           // The row is a DISCLOSURE toggle (ADR 0020): collapsing it hides the
           // session rows and touches nothing else — in particular it must not
           // activate a tab, or "collapse the list" would switch the middle pane.
-          // WSL / server projects: clicking a disconnected project auto-connects
-          // its host (handled inside toggleProject) rather than no-op.
+          // WSL projects browse by profile without a tab; SSH availability
+          // and probing are handled inside toggleProject.
           if (!disabled || isWslSection || isRemoteSection) onToggleProject(project);
         }}
         title={disabled ? `未连接：${isWslSection ? project.host : `${project.user}@${project.host}`}` : isWslSection ? `🐧 ${project.host}:${project.cwd}` : isRemoteSection ? `${project.user}@${project.host}:${project.cwd}` : project.cwd}
@@ -1358,18 +1292,20 @@ interface WslConnectionSectionProps {
   onHandleSessionCtx?: (e: React.MouseEvent, session: SessionItem, project?: ProjectGroup) => void;
   onSelectAllSessions: (sessions: SessionItem[]) => void;
   onToggleSessionSelect: (path: string) => void;
-  onWslConnect: (distro: string) => void;
   onAddWslProject: (distro: string) => void;
 }
 
 /** WSL sidebar section: each distro is a connection node with a + that opens
- *  the folder picker; projects (folders) hang beneath it. */
+ *  the folder picker; projects (folders) hang beneath it. The row is a pure
+ *  DISCLOSURE toggle (2026-12-08，与 SSH 服务器节点同构)：点击只展开/收起项目
+ *  列表，不建也不激活标签 —— 会话/文件读取走 profile 目标，本来就不需要标签；
+ *  点节点却冒出聊天标签曾是纯副作用（用户「点 WSL 却开了聊天窗口」）。 */
 const WslConnectionSection = memo(function WslConnectionSection({
   title, titleIcon, emptyText, connections, expandedProjects, projectLoading,
   projectSessionStatus, selectedSessions, activeSessionPath, isProjectActive,
   onToggleProject, onDeleteProject, onNewProjectSession, onOpenRemoteSession,
   onDeleteSession, onHandleSessionCtx, onSelectAllSessions, onToggleSessionSelect,
-  onWslConnect, onAddWslProject,
+  onAddWslProject,
 }: WslConnectionSectionProps) {
   const [openConnections, setOpenConnections] = useState<Set<string>>(new Set());
   const toggleConnection = (distro: string) => {
@@ -1389,19 +1325,13 @@ const WslConnectionSection = memo(function WslConnectionSection({
           <div key={conn.distro} className="wsl-connection">
             <div
               className={`project-row${conn.connected ? " wsl-connected" : ""}`}
-              onClick={() => {
-                if (!conn.connected) { void onWslConnect(conn.distro); return; }
-                // Connected: activate the tab AND toggle the project list.
-                void onWslConnect(conn.distro);
-                toggleConnection(conn.distro);
-              }}
-              title={conn.connected ? `🐧 ${conn.distro}（点击收起/展开）` : `连接 ${conn.distro}`}
+              onClick={() => toggleConnection(conn.distro)}
+              title={`${conn.distro}（点击展开/收起项目）`}
             >
               <span className="tree-chevron">{isOpen ? "▾" : "▸"}</span>
               <span className="project-icon"><Icon name="penguin" /></span>
               <span className="project-name">{conn.distro}</span>
               <span className={`server-state-dot ${conn.dot.cls}`} title={conn.dot.label} role="img" aria-label={conn.dot.label} />
-              {!conn.connected && <span className="wsl-connect-hint">连接</span>}
               <button
                 className="row-action"
                 onClick={(e) => { e.stopPropagation(); void onAddWslProject(conn.distro); }}

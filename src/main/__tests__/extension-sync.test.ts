@@ -49,6 +49,11 @@ describe("the shipped bundle", () => {
     // The model-sync extension that served the retired env mechanism goes too.
     expect(relPaths).not.toContain("pipi-subagent-model.ts");
     expect(RETIRED_FILES.map((spec) => spec.fileName)).toContain("pipi-subagent-model.ts");
+    // The capability-inventory extension is retired too (2026-12-06, ADR 0023
+    // 补记): the passive counter nobody reads no longer ships, and the copy an
+    // earlier app version wrote must be DELETED on upgrade like the others.
+    expect(relPaths).not.toContain("pipi-capabilities.ts");
+    expect(RETIRED_FILES.map((spec) => spec.fileName)).toContain("pipi-capabilities.ts");
     expect(relPaths).toHaveLength(SHIPPED_EXTENSIONS.length);
     expect(relPaths.filter((p) => p.startsWith("delegation/"))).toEqual([]);
     // Stopping the shipment is only half of it: pi loads any .ts under

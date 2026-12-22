@@ -37,12 +37,12 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import {
   createSessionParse,
-  encodeCwd,
   feedSessionBytes,
   sessionParseEntry,
   type SessionEntry,
   type SessionParse,
 } from "./session-list";
+import { localSessionDir, resolveWslLinuxPath, wslSessionDir, wslToWinPathCompat } from "./pi-dirs";
 
 const POLL_INTERVAL_MS = 4000;
 /** 增量读的切片：一次 `await` 覆盖 1MB（与 `parseSessionTextAsync` 的协作粒度同量级）。 */
@@ -97,7 +97,7 @@ export type WslHomeResolver = (distro: string) => Promise<string>;
  *  no UNC). */
 export type WslPathMapper = (distro: string, home: string) => string;
 
-const defaultWslPathMapper: WslPathMapper = (distro, home) => wslToWinPathCompat(distro, home);
+const defaultWslPathMapper: WslPathMapper = wslToWinPathCompat;
 
 interface DirSnapshotEntry {
   path: string;
@@ -437,18 +437,13 @@ export class SessionIndex {
   private async dirFor(target: SessionTarget, cwd: string): Promise<string> {
     if (target.kind === "local") {
       // 员工变体用 target 自带的 agentDir（与宿主的 this.agentDir 无关）。
-      return join(target.agentDir ?? this.agentDir, "sessions", encodeCwd(cwd));
+      return localSessionDir(target.agentDir ?? this.agentDir, cwd);
     }
     const home = await this.resolveWslHome(target.distro);
-    const resolvedCwd = resolveWslPathCompat(home, cwd);
-    // 会话根的 Linux 基座：员工变体 = target 自带 agentDir（发行版内的 ~ 或
-    // 绝对路径）；宿主变体 = <home>/.pi/agent。mapper 只负责 Linux → Windows
-    // 的世界映射（UNC / 测试假根），`.pi/agent/sessions` 的层次关系由这里表达。
-    const baseLinux = target.agentDir
-      ? resolveWslPathCompat(home, target.agentDir.replace(/\/+$/, ""))
-      : `${home.replace(/\/+$/, "")}/.pi/agent`;
-    const root = this.mapWslPaths(target.distro, baseLinux);
-    return join(root, "sessions", encodeCwd(resolvedCwd));
+    const resolvedCwd = resolveWslLinuxPath(home, cwd);
+    // 会话根的 Linux 基座与 Linux→Windows 映射都在 pi-dirs.wslSessionDir
+    // （布局 owner）；这里只负责问 home、喂 mapper（注入测试靠它喂假根）。
+    return wslSessionDir(target.distro, home, resolvedCwd, target.agentDir, this.mapWslPaths);
   }
 
   private emitIfChanged(target: SessionTarget, cwd: string, prev: SessionEntry[] | undefined, next: SessionEntry[]): void {
@@ -478,16 +473,4 @@ export class SessionIndex {
       }
     }
   }
-}
-
-function resolveWslPathCompat(home: string, linuxPath: string): string {
-  const p = linuxPath.trim();
-  if (p === "~" || p === "") return home;
-  if (p.startsWith("~/")) return home + "/" + p.slice(2);
-  return p;
-}
-
-function wslToWinPathCompat(distro: string, linuxPath: string): string {
-  const parts = linuxPath.trim().replace(/\//g, "\\").replace(/^\\/, "");
-  return `\\\\wsl$\\${distro}\\${parts}`.replace(/\\+$/, "");
 }

@@ -7,7 +7,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTabsStore } from "../stores/tabsStore";
 import { useSessionsStore } from "../stores/sessionsStore";
 import { useUiStore } from "../stores/uiStore";
-import { CapabilitiesDialog } from "./CapabilitiesDialog";
 import { formatTokens, specForModel } from "../../../shared/model-specs";
 import { MODEL_PRESETS, type ModelPreset } from "../../../shared/model-presets";
 import { SEARCH_PRESETS, type SearchPreset, type WebSearchStatus } from "../../../shared/search-presets";
@@ -152,9 +151,6 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
   );
   // User-package mirror: also a global setting (does not depend on the target).
   const [packageMirror, setPackageMirror] = useState(false);
-  /** 能力体检：从聊天头搬来（2026-11-05）。它是**诊断**，低频；头部每个永久按钮
-   *  都该是动作，而不是「可能要看一眼」的信息。 */
-  const [capOpen, setCapOpen] = useState(false);
   /** 子代理工具面（ADR 0019 决策 3）：全局设置，要动的是本机 pi 的
    *  `subagents.disabledFeatures`，所以默认关、显式打开。 */
   const [trimSubagentTools, setTrimSubagentTools] = useState(false);
@@ -694,35 +690,15 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
                 disabled={!approvalLoaded || busyAction !== null}
                 onChange={(e) => void handlePackageMirrorChange(e.target.checked)}
               />
-              同步本机已装的扩展包到远程/WSL（pi-rewind、pi-web-access、pi-subagents 等）
+              同步本机已装的扩展包到远程/WSL（pi-web-access、pi-subagents 等）
             </label>
             <span className="dialog-hint">
 版本取自本机（不追新）；只动远程 pi 包目录，凭据不过境；新开远程会话时生效。
             </span>
           </div>
 
-          {/* 能力体检（ADR 0023）：回答「这个 agent 现在缺什么」。默认只列需要处理的
-              行；全部正常时只有一行摘要。低频诊断，所以从聊天头搬到这里。 */}
-          <div className={`dialog-section settings-panel${tab === "advanced" ? " active" : ""}`}>
-            <div className="dialog-action-row">
-              <div className="dialog-action-text">
-                <div className="dialog-action-title">能力体检</div>
-                <div className="dialog-hint">
-                  {activeTab
-                    ? "当前会话这个 agent 能做什么：运行时 / 工具面 / 技能 / 模型 / 联网。只列需要处理的项。"
-                    : "先打开一个会话：体检读的是那个会话所属运行环境的清单，没有会话就没有可体检的对象。"}
-                </div>
-              </div>
-              <button
-                className="btn"
-                disabled={!activeTab}
-                title={activeTab ? "打开能力体检" : "先打开一个会话"}
-                onClick={() => setCapOpen(true)}
-              >
-                打开
-              </button>
-            </div>
-          </div>
+          {/* 能力体检入口已退役（2026-12-06，ADR 0023 补记）：清单扩展无人读，
+              独立面析已删；models/search 事实仍由设置页各行直接呈现。 */}
 
           {/* 联网搜索（ADR 0018）：pi-web-access 随 app 确保安装，这里只负责默认
               provider 与 BYOK 预设。装好即自动联网（模型自己选工具），无需授权。 */}
@@ -1148,9 +1124,8 @@ export function ModelConfigDialog({ onClose }: { onClose: () => void }) {
           >{editingModel ? "更新" : "保存"}</button>
         </div>
       </div>
-      {/* 能力体检是它自己的模态层：叠在设置之上。backdrop 点击落在它的遮罩上，
-          不会同时命中设置对话框的遮罩（target 不是 currentTarget）。 */}
-      {capOpen && activeTab && <CapabilitiesDialog tabId={activeTab} onClose={() => setCapOpen(false)} />}
+      {/* 能力体检已退役（2026-12-06）：清单扩展无人读，能力体检收窄为
+          models.json / web-search.json 两行报表，不再有独立面板。 */}
     </div>
   );
 }

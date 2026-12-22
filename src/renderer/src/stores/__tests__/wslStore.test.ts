@@ -1,22 +1,16 @@
 // WSL sidebar dot: pure derivation tests. The store itself is trivial state
-// plumbing; what must hold is the priority mapping (tab > connecting >
-// distro-running > failure > idle) and the failure lifecycle (sticky until a
-// poll contradicts it, cleared by a successful connect path).
+// plumbing; what must hold is the priority mapping (tab > distro-running >
+// failure > idle) and the failure lifecycle (sticky until a poll contradicts
+// it, cleared by a successful connect path).
 import { describe, expect, it, beforeEach } from "vitest";
 import { useWslStore, wslConnectionStatus, wslDotFor } from "../wslStore";
 
 describe("wslConnectionStatus", () => {
   it("an open tab beats everything — even a failed poll", () => {
-    expect(wslConnectionStatus({ hasTab: true, distroRunning: false, connecting: false })).toBe("connected");
+    expect(wslConnectionStatus({ hasTab: true, distroRunning: false })).toBe("connected");
   });
 
-  it("connecting pulses while the tab.create is in flight", () => {
-    expect(wslConnectionStatus({ hasTab: false, connecting: true })).toBe("connecting");
-    // Connecting beats "not running" — the poll may lag behind the spawn.
-    expect(wslConnectionStatus({ hasTab: false, connecting: true, distroRunning: false })).toBe("connecting");
-  });
-
-  it("a running distro with no tab reads running (green, enterable)", () => {
+  it("a running distro with no tab reads running (green, projects browsable)", () => {
     expect(wslConnectionStatus({ hasTab: false, distroRunning: true })).toBe("running");
   });
 
@@ -39,9 +33,8 @@ describe("wslDotFor", () => {
     expect(dot.label).toBe("Debian 连接失败：spawn failed");
   });
 
-  it("a sticky failure does not mask a live tab or an active connect", () => {
+  it("a sticky failure does not mask a live tab", () => {
     expect(wslDotFor({ distro: "Debian", hasTab: true, lastError: "x" }).cls).toBe("connected");
-    expect(wslDotFor({ distro: "Debian", hasTab: false, connecting: true, lastError: "x" }).cls).toBe("connecting");
   });
 
   it("idle distro shows the hollow dot with 未运行", () => {
@@ -53,7 +46,7 @@ describe("wslDotFor", () => {
 
 describe("useWslStore", () => {
   beforeEach(() => {
-    useWslStore.setState({ distroRunning: {}, lastError: {}, connecting: {} });
+    useWslStore.setState({ distroRunning: {}, lastError: {} });
   });
 
   it("applyStatusEvent records running state per distro", () => {
@@ -73,12 +66,5 @@ describe("useWslStore", () => {
     useWslStore.getState().recordFailure("Ubuntu", "exit 1");
     useWslStore.getState().applyStatusEvent({ distro: "Ubuntu", running: false });
     expect(useWslStore.getState().lastError.Ubuntu).toBe("exit 1");
-  });
-
-  it("setConnecting toggles the in-flight marker on and off", () => {
-    useWslStore.getState().setConnecting("Ubuntu", true);
-    expect(useWslStore.getState().connecting.Ubuntu).toBe(true);
-    useWslStore.getState().setConnecting("Ubuntu", false);
-    expect(useWslStore.getState().connecting.Ubuntu).toBeUndefined();
   });
 });
