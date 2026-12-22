@@ -55,6 +55,9 @@ function ThinkingBlock({ block, onLayoutChange, turnActive }: { block: Extract<C
   useLayoutEffect(() => {
     onLayoutChange?.();
   }, [onLayoutChange, open, truncated, showFull]);
+  // Match the terminal: signature-only blocks and empty streaming placeholders
+  // have no visible thinking text. Keep hooks above this conditional return.
+  if (!block.text.trim()) return null;
   return (
     <details className="chat-thinking" open={open} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
       <summary>{streaming ? "思考中…" : `思考过程 · ${block.text.length.toLocaleString()} 字`}</summary>

@@ -1,6 +1,6 @@
 {
   "name": "pipi",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Desktop AI app fully compatible with pi agent and its extensions",
   "author": "pipi team",
   "homepage": "https://github.com/",
@@ -33,7 +33,7 @@
     "diagnose:viewer-toggle": "node scripts/diagnose-viewer-toggle.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
     "@silvia-odwyer/photon-node": "0.3.4",
     "@xterm/addon-fit": "^0.12.0-beta.292",
     "@xterm/xterm": "^6.1.0-beta.292",
